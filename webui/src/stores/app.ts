@@ -24,7 +24,7 @@ export const appStore = reactive({
   selectedDebugAction: '',
   appearance: {
     mode: 'system',
-    accent: '#8561bd',
+    accent: '#0b57d0',
     pureBlack: false,
     sidebarPinned: false,
   } as UiAppearance,
@@ -33,6 +33,7 @@ export const appStore = reactive({
 
 let toastIdSeq = 1
 let stateSub: SseSubscription | null = null
+let mediaQueryBound = false
 
 export function pushToast(
   text: string,
@@ -43,18 +44,166 @@ export function pushToast(
   window.setTimeout(() => {
     const idx = appStore.toasts.findIndex((t) => t.id === id)
     if (idx !== -1) appStore.toasts.splice(idx, 1)
-  }, 3400)
+  }, 3600)
+}
+
+export function dismissToast(id: number): void {
+  const idx = appStore.toasts.findIndex((t) => t.id === id)
+  if (idx !== -1) appStore.toasts.splice(idx, 1)
+}
+
+/**
+ * Convert #RRGGBB seed hex into perceptual OKLCH { l, c, h } so we can
+ * synthesize a complete Google Material Design 3 (Material You) tonal scheme.
+ */
+function hexToOklch(hex: string): { l: number; c: number; h: number } {
+  const clean = hex.replace('#', '').trim()
+  const full =
+    clean.length === 3
+      ? clean
+          .split('')
+          .map((ch) => ch + ch)
+          .join('')
+      : clean.padEnd(6, '0').slice(0, 6)
+
+  const r8 = Number.parseInt(full.slice(0, 2), 16) / 255
+  const g8 = Number.parseInt(full.slice(2, 4), 16) / 255
+  const b8 = Number.parseInt(full.slice(4, 6), 16) / 255
+
+  const toLinear = (v: number) =>
+    v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4
+
+  const r = toLinear(Number.isFinite(r8) ? r8 : 0.04)
+  const g = toLinear(Number.isFinite(g8) ? g8 : 0.34)
+  const b = toLinear(Number.isFinite(b8) ? b8 : 0.82)
+
+  const l_ = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+  const m_ = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+  const s_ = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+
+  const L = 0.2104542553 * l_ + 0.793617785 * m_ - 0.0040720468 * s_
+  const a = 1.9779984951 * l_ - 2.428592205 * m_ + 0.4505937099 * s_
+  const bVal = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.808675766 * s_
+
+  const C = Math.hypot(a, bVal)
+  let H = (Math.atan2(bVal, a) * 180) / Math.PI
+  if (H < 0) H += 360
+
+  return { l: L, c: C, h: Number.isFinite(H) ? H : 258 }
+}
+
+function tone(l: number, c: number, h: number): string {
+  return `oklch(${(l * 100).toFixed(1)}% ${c.toFixed(4)} ${h.toFixed(1)})`
 }
 
 export function applyAppearanceToDom(app: UiAppearance): void {
   const root = document.documentElement
-  root.style.setProperty('--primary', app.accent || '#8561bd')
+  const seedHex = app.accent || '#0b57d0'
+  const { c: rawC, h } = hexToOklch(seedHex)
+  const pChroma = Math.max(0.135, Math.min(0.2, rawC))
+  const sChroma = 0.034
+  const tHue = (h + 56) % 360
+  const tChroma = 0.068
 
-  const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches
-  const isDark = app.mode === 'dark' || (app.mode === 'system' && prefersDark)
+  const mql = window.matchMedia('(prefers-color-scheme: dark)')
+  if (!mediaQueryBound) {
+    mediaQueryBound = true
+    mql.addEventListener('change', () => {
+      if (appStore.appearance.mode === 'system') {
+        applyAppearanceToDom(appStore.appearance)
+      }
+    })
+  }
+
+  const isDark = app.mode === 'dark' || (app.mode === 'system' && mql.matches)
+  const isOled = isDark && app.pureBlack
 
   root.classList.toggle('dark', isDark)
-  root.classList.toggle('oled', isDark && app.pureBlack)
+  root.classList.toggle('oled', isOled)
+
+  const vars: Record<string, string> = isDark
+    ? {
+        '--md-sys-color-primary': tone(0.8, pChroma * 0.76, h),
+        '--md-sys-color-on-primary': tone(0.23, pChroma * 0.48, h),
+        '--md-sys-color-primary-container': tone(0.34, pChroma * 0.65, h),
+        '--md-sys-color-on-primary-container': tone(0.91, pChroma * 0.32, h),
+        '--md-sys-color-secondary': tone(0.81, sChroma, h),
+        '--md-sys-color-on-secondary': tone(0.24, sChroma * 0.9, h),
+        '--md-sys-color-secondary-container': tone(0.34, sChroma * 1.1, h),
+        '--md-sys-color-on-secondary-container': tone(0.91, sChroma * 0.85, h),
+        '--md-sys-color-tertiary': tone(0.82, tChroma, tHue),
+        '--md-sys-color-on-tertiary': tone(0.24, tChroma * 0.75, tHue),
+        '--md-sys-color-tertiary-container': tone(0.35, tChroma * 0.85, tHue),
+        '--md-sys-color-on-tertiary-container': tone(0.91, tChroma * 0.55, tHue),
+        '--md-sys-color-error': '#f2b8b5',
+        '--md-sys-color-on-error': '#601410',
+        '--md-sys-color-error-container': '#8c1d18',
+        '--md-sys-color-on-error-container': '#f9dedc',
+        '--md-sys-color-surface': isOled ? '#000000' : tone(0.155, 0.007, h),
+        '--md-sys-color-surface-dim': isOled ? '#000000' : tone(0.14, 0.007, h),
+        '--md-sys-color-surface-bright': tone(0.28, 0.01, h),
+        '--md-sys-color-surface-container-lowest': isOled
+          ? '#000000'
+          : tone(0.12, 0.006, h),
+        '--md-sys-color-surface-container-low': isOled
+          ? tone(0.145, 0.007, h)
+          : tone(0.19, 0.008, h),
+        '--md-sys-color-surface-container': isOled
+          ? tone(0.18, 0.009, h)
+          : tone(0.218, 0.01, h),
+        '--md-sys-color-surface-container-high': isOled
+          ? tone(0.22, 0.011, h)
+          : tone(0.255, 0.012, h),
+        '--md-sys-color-surface-container-highest': isOled
+          ? tone(0.26, 0.013, h)
+          : tone(0.295, 0.014, h),
+        '--md-sys-color-on-surface': tone(0.92, 0.007, h),
+        '--md-sys-color-surface-variant': tone(0.31, 0.018, h),
+        '--md-sys-color-on-surface-variant': tone(0.79, 0.016, h),
+        '--md-sys-color-outline': tone(0.61, 0.016, h),
+        '--md-sys-color-outline-variant': tone(0.34, 0.016, h),
+        '--md-sys-color-inverse-surface': tone(0.91, 0.008, h),
+        '--md-sys-color-inverse-on-surface': tone(0.22, 0.01, h),
+        '--md-sys-color-inverse-primary': tone(0.45, pChroma, h),
+      }
+    : {
+        '--md-sys-color-primary': tone(0.46, pChroma, h),
+        '--md-sys-color-on-primary': '#ffffff',
+        '--md-sys-color-primary-container': tone(0.905, pChroma * 0.34, h),
+        '--md-sys-color-on-primary-container': tone(0.2, pChroma * 0.45, h),
+        '--md-sys-color-secondary': tone(0.45, sChroma * 1.1, h),
+        '--md-sys-color-on-secondary': '#ffffff',
+        '--md-sys-color-secondary-container': tone(0.91, sChroma, h),
+        '--md-sys-color-on-secondary-container': tone(0.21, sChroma * 1.05, h),
+        '--md-sys-color-tertiary': tone(0.45, tChroma * 1.05, tHue),
+        '--md-sys-color-on-tertiary': '#ffffff',
+        '--md-sys-color-tertiary-container': tone(0.91, tChroma * 0.65, tHue),
+        '--md-sys-color-on-tertiary-container': tone(0.21, tChroma * 0.75, tHue),
+        '--md-sys-color-error': '#b3261e',
+        '--md-sys-color-on-error': '#ffffff',
+        '--md-sys-color-error-container': '#f9dedc',
+        '--md-sys-color-on-error-container': '#410e0b',
+        '--md-sys-color-surface': tone(0.985, 0.005, h),
+        '--md-sys-color-surface-dim': tone(0.88, 0.008, h),
+        '--md-sys-color-surface-bright': tone(0.988, 0.004, h),
+        '--md-sys-color-surface-container-lowest': '#ffffff',
+        '--md-sys-color-surface-container-low': tone(0.964, 0.007, h),
+        '--md-sys-color-surface-container': tone(0.944, 0.009, h),
+        '--md-sys-color-surface-container-high': tone(0.924, 0.011, h),
+        '--md-sys-color-surface-container-highest': tone(0.9, 0.013, h),
+        '--md-sys-color-on-surface': tone(0.19, 0.01, h),
+        '--md-sys-color-surface-variant': tone(0.905, 0.016, h),
+        '--md-sys-color-on-surface-variant': tone(0.39, 0.018, h),
+        '--md-sys-color-outline': tone(0.54, 0.018, h),
+        '--md-sys-color-outline-variant': tone(0.82, 0.014, h),
+        '--md-sys-color-inverse-surface': tone(0.24, 0.01, h),
+        '--md-sys-color-inverse-on-surface': tone(0.95, 0.006, h),
+        '--md-sys-color-inverse-primary': tone(0.8, pChroma * 0.76, h),
+      }
+
+  for (const [k, v] of Object.entries(vars)) {
+    root.style.setProperty(k, v)
+  }
 }
 
 export async function loadPublicAppearance(): Promise<void> {
@@ -62,11 +211,11 @@ export async function loadPublicAppearance(): Promise<void> {
     const res = await apiFetch<{ appearance: UiAppearance }>('/api/ui/public')
     if (res.appearance) {
       Object.assign(appStore.appearance, res.appearance)
-      applyAppearanceToDom(appStore.appearance)
     }
   } catch {
-    applyAppearanceToDom(appStore.appearance)
+    // fallback to default MD3 seed
   }
+  applyAppearanceToDom(appStore.appearance)
 }
 
 export async function saveAppearance(next: Partial<UiAppearance>): Promise<void> {
