@@ -111,17 +111,26 @@ pub fn spawn_ws_client_worker(
                     let role = cfg.role;
                     let out_ev = out_tx.clone();
                     let ev_task = tokio::spawn(async move {
-                        if !role.pushes_events() {
-                            return;
-                        }
-                        while let Ok(ev) = event_rx.recv().await {
-                            if let Some(shaped) = shape_event_for_adapter(&ev, fmt, report_self)
-                                && out_ev
-                                    .send(WsMessage::Text(shaped.to_string().into()))
-                                    .await
-                                    .is_err()
-                            {
-                                break;
+                        let mut ping_ticker = tokio::time::interval(Duration::from_secs(30));
+                        ping_ticker.tick().await;
+                        loop {
+                            tokio::select! {
+                                _ = ping_ticker.tick() => {
+                                    if out_ev.send(WsMessage::Ping(Vec::new().into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                res = event_rx.recv(), if role.pushes_events() => {
+                                    let Ok(ev) = res else { continue };
+                                    if let Some(shaped) = shape_event_for_adapter(&ev, fmt, report_self)
+                                        && out_ev
+                                            .send(WsMessage::Text(shaped.to_string().into()))
+                                            .await
+                                            .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
                             }
                         }
                     });

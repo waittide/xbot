@@ -26,7 +26,7 @@ impl Default for UiAppearance {
     fn default() -> Self {
         Self {
             mode: "system".to_string(),
-            accent: "#8561bd".to_string(),
+            accent: "#0b57d0".to_string(),
             pure_black: false,
             sidebar_pinned: false,
         }

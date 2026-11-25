@@ -283,11 +283,12 @@ impl BotContext {
     }
 
     fn next_sequence(&self) -> i32 {
-        let cur = self.seq_counter.fetch_add(1, Ordering::Relaxed);
-        if cur >= 9_900_000 {
-            self.seq_counter.store(5_000_000, Ordering::Relaxed);
-        }
-        cur
+        self.seq_counter
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                let next = if cur >= 9_900_000 { 5_000_000 } else { cur + 1 };
+                Some(next)
+            })
+            .unwrap_or(5_000_000)
     }
 
     pub async fn connect(self: &Arc<Self>) -> Result<()> {
@@ -702,10 +703,10 @@ impl BotContext {
             (ks.uin, ks.uid.clone(), nick)
         };
         self.register_identity(uin, &uid);
-        self.online.store(true, Ordering::Relaxed);
+        let already_online = self.online.swap(true, Ordering::Relaxed);
 
-        // Start 270s SsoHeartBeat loop
-        if let Some(shut_tx) = self.shutdown_tx.lock().await.clone() {
+        // Start 270s SsoHeartBeat loop once per online transition
+        if !already_online && let Some(shut_tx) = self.shutdown_tx.lock().await.clone() {
             let ctx_hb = Arc::clone(self);
             let mut shut_hb = shut_tx.subscribe();
             tokio::spawn(async move {

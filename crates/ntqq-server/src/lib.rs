@@ -29,6 +29,9 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
 
     let (auth, bootstrap_pwd) = AuthService::load_or_init(&config_dir)?;
     let manager = BotManager::new(data_dir.clone(), config_dir.clone());
+    manager
+        .set_sign_url(Some(auth.get_global_config().sign_url))
+        .await;
     manager.restore_saved_accounts().await;
 
     let bind_addr = format!("{}:{}", opts.host, opts.port);

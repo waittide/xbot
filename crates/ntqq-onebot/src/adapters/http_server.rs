@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
-use axum::extract::{Path, Query, State, WebSocketUpgrade};
+use axum::extract::{DefaultBodyLimit, Path, Query, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -84,6 +84,7 @@ pub async fn spawn_http_server(
         .route("/", get(handle_root_get).post(handle_root_post))
         .route("/_events", get(handle_sse_events))
         .route("/{action}", get(handle_action_get).post(handle_action_post))
+        .layer(DefaultBodyLimit::max(cfg.max_payload_bytes))
         .with_state(state);
 
     let base = cfg.path.trim_end_matches('/');

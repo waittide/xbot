@@ -70,6 +70,7 @@ pub struct BotManager {
     state_tx: broadcast::Sender<Value>,
     debug_tx: broadcast::Sender<DebugWireFrame>,
     sandbox_uin_seq: AtomicI64,
+    sign_url: tokio::sync::RwLock<Option<String>>,
 }
 
 impl BotManager {
@@ -87,7 +88,21 @@ impl BotManager {
             state_tx,
             debug_tx,
             sandbox_uin_seq: AtomicI64::new(100_861_001),
+            sign_url: tokio::sync::RwLock::new(None),
         })
+    }
+
+    pub async fn set_sign_url(&self, url: Option<String>) {
+        let cleaned = url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        *self.sign_url.write().await = cleaned;
+    }
+
+    async fn make_bot_config(&self, protocol: Protocols) -> BotConfig {
+        BotConfig {
+            protocol,
+            sign_url: self.sign_url.read().await.clone(),
+            ..Default::default()
+        }
     }
 
     pub fn subscribe_state(&self) -> broadcast::Receiver<Value> {
@@ -164,7 +179,8 @@ impl BotManager {
                 continue;
             }
             let uin = ks.uin;
-            let bot = BotContext::new(BotConfig::default(), ks, BotRuntimeMode::Network);
+            let cfg = self.make_bot_config(Protocols::Linux).await;
+            let bot = BotContext::new(cfg, ks, BotRuntimeMode::Network);
             if let Ok(managed) = self.register_bot_instance(uin, bot).await {
                 tracing::info!(uin = %uin, "Loaded saved account keystore (ready to connect)");
                 let _ = managed;
@@ -265,10 +281,7 @@ impl BotManager {
             "win" | "windows" => Protocols::Windows,
             _ => Protocols::Linux,
         };
-        let cfg = BotConfig {
-            protocol,
-            ..Default::default()
-        };
+        let cfg = self.make_bot_config(protocol).await;
         let ks = BotKeystore::new_random();
         let bot = BotContext::new(cfg, ks, BotRuntimeMode::Network);
 
@@ -276,6 +289,11 @@ impl BotManager {
             .fetch_qrcode()
             .await
             .map_err(|e| format!("获取 NTQQ 登录二维码失败: {e}"))?;
+
+        if self.qr_sessions.len() >= 16 {
+            self.qr_sessions
+                .retain(|_, v| v.state == "waiting_scan" || v.state == "scanned");
+        }
 
         let session_id = format!("qr_{}", rand::random::<u32>());
         let png_b64 = if qr_res.qr_png.is_empty() {
@@ -302,6 +320,7 @@ impl BotManager {
         let mgr = Arc::clone(self);
         let sid = session_id.clone();
         tokio::spawn(async move {
+            let mut terminated = false;
             for _ in 0..60 {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 match bot.query_qrcode_and_finalize().await {
@@ -331,6 +350,7 @@ impl BotManager {
                             let ks = bot.keystore.read().await.clone();
                             mgr.save_keystore(uin, &ks);
                             let _ = mgr.register_bot_instance(uin, Arc::clone(&bot)).await;
+                            terminated = true;
                             break;
                         }
                         if matches!(
@@ -338,6 +358,7 @@ impl BotManager {
                             QrCodeState::Expired | QrCodeState::Canceled | QrCodeState::Invalid
                         ) {
                             bot.shutdown().await;
+                            terminated = true;
                             break;
                         }
                     }
@@ -352,9 +373,22 @@ impl BotManager {
                                 .send(json!({ "resource": "qrcode", "data": cloned }));
                         }
                         bot.shutdown().await;
+                        terminated = true;
                         break;
                     }
                 }
+            }
+
+            if !terminated {
+                if let Some(mut entry) = mgr.qr_sessions.get_mut(&sid) {
+                    entry.state = "expired".to_string();
+                    let cloned = entry.clone();
+                    drop(entry);
+                    let _ = mgr
+                        .state_tx
+                        .send(json!({ "resource": "qrcode", "data": cloned }));
+                }
+                bot.shutdown().await;
             }
         });
 

@@ -530,6 +530,7 @@ async fn post_global_config(
     Json(cfg): Json<GlobalGatewayConfig>,
 ) -> Json<Value> {
     let saved = st.auth.set_global_config(cfg);
+    st.manager.set_sign_url(Some(saved.sign_url.clone())).await;
     Json(json!({ "success": true, "config": saved }))
 }
 
@@ -914,7 +915,7 @@ async fn get_avatar(State(st): State<Arc<AppState>>, Path(uin): Path<String>) ->
     let svg = format!(
         "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 80 80'>\
          <defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'>\
-         <stop offset='0%' stop-color='#8561bd'/><stop offset='100%' stop-color='#6366f1'/>\
+         <stop offset='0%' stop-color='#0b57d0'/><stop offset='100%' stop-color='#6750a4'/>\
          </linearGradient></defs>\
          <rect width='80' height='80' rx='40' fill='url(#g)'/>\
          <text x='50%' y='54%' dominant-baseline='middle' text-anchor='middle' \

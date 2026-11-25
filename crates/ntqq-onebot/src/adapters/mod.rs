@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::broadcast;
 
@@ -27,10 +28,12 @@ pub fn check_access_token(expected: &str, provided: Option<&str>) -> bool {
         .or_else(|| raw.strip_prefix("Token "))
         .unwrap_or(raw)
         .trim();
-    if token.len() != expected.len() {
-        return false;
-    }
-    token.as_bytes().ct_eq(expected.as_bytes()).into()
+    let token_digest = Sha256::digest(token.as_bytes());
+    let expected_digest = Sha256::digest(expected.as_bytes());
+    token_digest
+        .as_slice()
+        .ct_eq(expected_digest.as_slice())
+        .into()
 }
 
 pub fn now_unix_ms() -> i64 {
@@ -230,5 +233,23 @@ impl AdapterManager {
         }
 
         errors
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_access_token;
+
+    #[test]
+    fn test_check_access_token_constant_time() {
+        assert!(check_access_token("", None));
+        assert!(check_access_token("secret123", Some("Bearer secret123")));
+        assert!(check_access_token("secret123", Some("Token secret123")));
+        assert!(!check_access_token("secret123", None));
+        assert!(!check_access_token("secret123", Some("short")));
+        assert!(!check_access_token(
+            "secret123",
+            Some("much_longer_wrong_token_value")
+        ));
     }
 }

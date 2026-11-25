@@ -81,20 +81,26 @@ impl OneBotInstance {
                         let Ok(bot_ev) = res else { continue };
                         let self_id = inst_ev.bot.uin().await;
 
-                        // Check `#sl` status command before or alongside event conversion
-                        if let BotEvent::Message(ref inc) = bot_ev {
-                            let swallow = inst_ev.maybe_handle_status_command(inc).await;
-                            if swallow {
-                                continue;
-                            }
-                        }
+                        let ob_ev_opt =
+                            inst_ev
+                                .converter
+                                .convert_bot_event(&inst_ev.bot, self_id, &bot_ev);
 
-                        if let Some(ob_ev) = inst_ev.converter.convert_bot_event(&inst_ev.bot, self_id, &bot_ev) {
-                            let _ = inst_ev.event_tx.send(ob_ev.clone());
+                        if let Some(ref ob_ev) = ob_ev_opt {
                             let _ = inst_ev.debug_tx.send(DebugWireFrame::Event {
                                 uin: self_id.to_string(),
-                                event: ob_ev,
+                                event: ob_ev.clone(),
                             });
+                        }
+
+                        if let BotEvent::Message(ref inc) = bot_ev
+                            && inst_ev.maybe_handle_status_command(self_id, inc).await
+                        {
+                            continue;
+                        }
+
+                        if let Some(ob_ev) = ob_ev_opt {
+                            let _ = inst_ev.event_tx.send(ob_ev);
                         }
                     }
                 }
@@ -121,7 +127,14 @@ impl OneBotInstance {
         });
     }
 
-    async fn maybe_handle_status_command(&self, inc: &ntqq_core::IncomingMessage) -> bool {
+    async fn maybe_handle_status_command(
+        &self,
+        self_id: i64,
+        inc: &ntqq_core::IncomingMessage,
+    ) -> bool {
+        if inc.sender_uin == self_id {
+            return false;
+        }
         let cfg = self.config.read().await.status_command.clone();
         if !cfg.enabled || cfg.trigger.trim().is_empty() {
             return false;
