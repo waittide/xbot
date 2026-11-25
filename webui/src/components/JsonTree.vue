@@ -31,18 +31,20 @@ async function copyJson() {
 </script>
 
 <template>
-  <div class="relative rounded-xl border border-border bg-muted/50 overflow-hidden">
+  <div
+    class="relative rounded-2xl border border-md-outline-variant bg-md-surface-container-lowest overflow-hidden"
+  >
     <button
       type="button"
-      class="absolute top-2.5 right-2.5 inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs bg-card/90 border border-border hover:bg-accent transition cursor-pointer"
+      class="absolute top-2.5 right-2.5 inline-flex items-center gap-1.5 h-7 px-3 rounded-full md-label-medium bg-md-secondary-container text-md-on-secondary-container hover:brightness-95 transition cursor-pointer"
       @click="copyJson"
     >
-      <Check v-if="copied" class="w-3.5 h-3.5 text-emerald-500" />
-      <Copy v-else class="w-3.5 h-3.5 text-muted-fg" />
-      <span>{{ copied ? '已复制' : '复制' }}</span>
+      <Check v-if="copied" class="w-3.5 h-3.5" />
+      <Copy v-else class="w-3.5 h-3.5" />
+      <span>{{ copied ? '已复制' : '复制 JSON' }}</span>
     </button>
     <pre
-      class="p-3.5 text-xs font-mono leading-relaxed overflow-auto tabular-nums"
+      class="p-4 pt-5 text-xs font-mono leading-relaxed overflow-auto tabular-nums text-md-on-surface"
       :style="{ maxHeight: maxHeight || '420px' }"
     >{{ formatted }}</pre>
   </div>

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { Sparkles, Lock, KeyRound, Eye, EyeOff } from 'lucide-vue-next'
+import { Bot, Eye, EyeOff, ShieldCheck } from 'lucide-vue-next'
 import { apiFetch } from '../api/client'
 import { pushToast, refreshAccountsAndConnections, setAuthSession } from '../stores/app'
 
@@ -18,7 +18,7 @@ const errorMsg = ref('')
 
 async function handleSubmit() {
   if (!password.value.trim()) {
-    errorMsg.value = '请输入控制台密码'
+    errorMsg.value = '请输入管理员密码'
     return
   }
   loading.value = true
@@ -36,7 +36,8 @@ async function handleSubmit() {
       body: JSON.stringify({
         password: password.value,
         totp: !recoveryMode.value && needsTotp.value ? totpCode.value : undefined,
-        recoveryCode: recoveryMode.value && needsTotp.value ? recoveryCode.value : undefined,
+        recoveryCode:
+          recoveryMode.value && needsTotp.value ? recoveryCode.value : undefined,
       }),
     })
 
@@ -50,13 +51,13 @@ async function handleSubmit() {
     if (res.success && res.token) {
       setAuthSession(res.token, Boolean(res.mustChangePassword))
       await refreshAccountsAndConnections()
-      pushToast('欢迎回来！', 'success')
+      pushToast('欢迎进入管理控制台', 'success')
       await router.push('/')
     } else {
-      errorMsg.value = res.message || '认证失败'
+      errorMsg.value = res.message || '身份认证失败'
     }
   } catch (e) {
-    errorMsg.value = e instanceof Error ? e.message : '登录请求失败'
+    errorMsg.value = e instanceof Error ? e.message : '登录请求异常'
   } finally {
     loading.value = false
   }
@@ -64,68 +65,94 @@ async function handleSubmit() {
 </script>
 
 <template>
-  <div class="min-h-dvh flex items-center justify-center p-4 bg-background relative overflow-hidden">
-    <!-- Subtle SnowLuma Lavender Ambient Glow -->
+  <div
+    class="min-h-dvh flex items-center justify-center p-4 sm:p-6 bg-md-surface-container text-md-on-surface"
+  >
+    <!-- Google Material 3 Two-Column Sign-In Surface -->
     <div
-      class="absolute -top-32 -left-32 w-96 h-96 rounded-full bg-primary/15 blur-3xl pointer-events-none"
-    />
-    <div
-      class="absolute -bottom-32 -right-32 w-96 h-96 rounded-full bg-primary/10 blur-3xl pointer-events-none"
-    />
-
-    <div
-      class="w-full max-w-md rounded-2xl border border-border bg-card/85 backdrop-blur-2xl shadow-xl p-7 space-y-6 relative z-10"
+      class="w-full max-w-4xl rounded-[28px] bg-md-surface-container-lowest p-7 sm:p-10 shadow-[var(--md-elevation-1)] grid grid-cols-1 md:grid-cols-12 gap-8 items-center"
     >
-      <div class="flex flex-col items-center text-center space-y-2">
+      <!-- Left Brand & Context Pane -->
+      <div class="md:col-span-6 space-y-4">
         <div
-          class="w-12 h-12 rounded-2xl bg-primary text-primary-fg flex items-center justify-center shadow-md"
+          class="w-12 h-12 rounded-2xl bg-md-primary-container text-md-on-primary-container flex items-center justify-center"
         >
-          <Sparkles class="w-6 h-6" />
+          <Bot class="w-6 h-6" />
         </div>
-        <h1 class="text-xl font-bold tracking-tight">SnowLagrange 控制台</h1>
-        <p class="text-xs text-muted-fg">
-          NTQQ 协议运行时 · OneBot v11 标准网关
-        </p>
+
+        <div class="space-y-2">
+          <h1 class="md-headline-medium">登录管理控制台</h1>
+          <p class="md-body-medium text-md-on-surface-variant leading-relaxed">
+            使用管理员凭据访问 <strong>SnowLagrange</strong> 多账号 NTQQ 协议引擎与 OneBot v11 网关。
+          </p>
+        </div>
+
+        <div
+          class="p-4 rounded-2xl bg-md-surface-container-low space-y-1.5 md-body-small text-md-on-surface-variant"
+        >
+          <div class="flex items-center gap-1.5 font-medium text-md-on-surface">
+            <ShieldCheck class="w-4 h-4 text-md-primary" />
+            <span>初始密码获取说明</span>
+          </div>
+          <p class="leading-relaxed">
+            首次启动时服务端会自动生成随机密码并打印在终端日志中，也可通过环境变量
+            <code class="font-mono px-1.5 py-0.5 rounded bg-md-surface-container-high text-md-on-surface">
+              NTQQ_WEBUI_PASSWORD
+            </code>
+            预设。
+          </p>
+        </div>
       </div>
 
-      <form class="space-y-4" @submit.prevent="handleSubmit">
+      <!-- Right Form Pane -->
+      <form class="md:col-span-6 space-y-5" @submit.prevent="handleSubmit">
         <div class="space-y-1.5">
-          <label class="text-xs font-medium text-muted-fg flex items-center gap-1.5">
-            <Lock class="w-3.5 h-3.5" />
-            <span>管理员密码</span>
+          <label class="md-label-large text-md-on-surface-variant block">
+            管理员密码
           </label>
           <div class="relative">
             <input
               v-model="password"
               :type="showPwd ? 'text' : 'password'"
-              placeholder="首次启动请查看服务端终端日志中的初始密码"
-              class="w-full px-3.5 py-2.5 pr-10 rounded-xl text-sm bg-muted/60 border border-border focus:outline-none focus:border-primary transition"
+              placeholder="输入控制台密码"
+              class="md-input !pr-11 !h-12"
               autocomplete="current-password"
             />
             <button
               type="button"
-              class="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-muted-fg hover:text-foreground cursor-pointer"
+              class="md-icon-btn !w-9 !h-9 absolute right-1.5 top-1/2 -translate-y-1/2"
               @click="showPwd = !showPwd"
             >
-              <EyeOff v-if="showPwd" class="w-4 h-4" />
-              <Eye v-else class="w-4 h-4" />
+              <EyeOff v-if="showPwd" class="w-4.5 h-4.5" />
+              <Eye v-else class="w-4.5 h-4.5" />
             </button>
           </div>
         </div>
 
-        <div v-if="needsTotp" class="space-y-2 pt-1">
+        <!-- Optional 2FA Step -->
+        <div v-if="needsTotp" class="space-y-3 pt-1">
           <div class="flex items-center justify-between">
-            <label class="text-xs font-medium text-muted-fg flex items-center gap-1.5">
-              <KeyRound class="w-3.5 h-3.5" />
-              <span>{{ recoveryMode ? '一次性恢复码' : '6 位动态口令 (TOTP)' }}</span>
-            </label>
-            <button
-              type="button"
-              class="text-xs text-primary hover:underline cursor-pointer"
-              @click="recoveryMode = !recoveryMode"
-            >
-              {{ recoveryMode ? '改用动态验证码' : '使用恢复码' }}
-            </button>
+            <span class="md-label-large text-md-on-surface-variant">
+              双因素身份验证
+            </span>
+            <div class="md-segmented">
+              <button
+                type="button"
+                class="md-segmented-item !h-8 !px-3 !text-xs"
+                :class="!recoveryMode ? 'md-segmented-active' : ''"
+                @click="recoveryMode = false"
+              >
+                动态口令
+              </button>
+              <button
+                type="button"
+                class="md-segmented-item !h-8 !px-3 !text-xs"
+                :class="recoveryMode ? 'md-segmented-active' : ''"
+                @click="recoveryMode = true"
+              >
+                恢复码
+              </button>
+            </div>
           </div>
 
           <input
@@ -133,38 +160,35 @@ async function handleSubmit() {
             v-model="totpCode"
             type="text"
             maxlength="6"
-            placeholder="000000"
-            class="w-full px-3.5 py-2.5 rounded-xl text-sm font-mono tracking-widest text-center bg-muted/60 border border-border focus:outline-none focus:border-primary tabular-nums"
+            placeholder="6 位动态验证码"
+            class="md-input !h-12 font-mono tracking-widest text-center tabular-nums"
           />
           <input
             v-else
             v-model="recoveryCode"
             type="text"
-            placeholder="输入 10 位大写十六进制恢复码"
-            class="w-full px-3.5 py-2.5 rounded-xl text-sm font-mono bg-muted/60 border border-border focus:outline-none focus:border-primary"
+            placeholder="输入 10 位一次性恢复码"
+            class="md-input !h-12 font-mono"
           />
         </div>
 
         <div
           v-if="errorMsg"
-          class="px-3.5 py-2.5 rounded-xl text-xs bg-rose-500/12 border border-rose-500/30 text-rose-600 dark:text-rose-300"
+          class="px-4 py-3 rounded-2xl bg-md-error-container text-md-on-error-container md-body-small"
         >
           {{ errorMsg }}
         </div>
 
-        <button
-          type="submit"
-          :disabled="loading"
-          class="w-full py-2.5 rounded-xl bg-primary text-primary-fg text-sm font-semibold shadow-sm hover:opacity-95 active:scale-[0.98] transition disabled:opacity-60 cursor-pointer"
-        >
-          {{ loading ? '正在验证...' : '登录管理控制台' }}
-        </button>
+        <div class="flex items-center justify-end gap-3 pt-2">
+          <button
+            type="submit"
+            :disabled="loading"
+            class="md-btn-filled !h-11 !px-7"
+          >
+            {{ loading ? '验证中...' : '登录控制台' }}
+          </button>
+        </div>
       </form>
-
-      <p class="text-[11px] text-center text-muted-fg leading-relaxed">
-        首次启动时服务端会自动生成随机密码并输出在启动日志中，也可通过环境变量
-        <code class="font-mono px-1 py-0.5 rounded bg-muted">NTQQ_WEBUI_PASSWORD</code> 预设。
-      </p>
     </div>
   </div>
 </template>

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
-import { Download, Trash2, Search, ArrowDownToLine } from 'lucide-vue-next'
+import { Download, Trash2, Search, ArrowDownToLine, Check, WrapText } from 'lucide-vue-next'
 import { apiFetch, getStoredToken } from '../api/client'
 import { connectSse, type SseSubscription } from '../api/sse'
 import type { LogEntry } from '../api/types'
@@ -51,7 +51,7 @@ async function changeServerLevel() {
       method: 'POST',
       body: JSON.stringify({ level: serverLevel.value }),
     })
-    pushToast(`服务端日志级别已切换为 ${serverLevel.value.toUpperCase()}`, 'success')
+    pushToast(`服务端采集级别已切换为 ${serverLevel.value.toUpperCase()}`, 'success')
   } catch (e) {
     pushToast(e instanceof Error ? e.message : '切换失败', 'error')
   }
@@ -104,44 +104,49 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="h-[calc(100dvh-6.75rem)] flex flex-col card-elevated overflow-hidden max-w-7xl mx-auto">
-    <!-- Toolbar -->
-    <div class="p-3.5 border-b border-border flex flex-wrap items-center justify-between gap-2.5 bg-card">
-      <div class="flex flex-wrap items-center gap-2">
-        <div class="relative">
-          <Search class="w-3.5 h-3.5 text-muted-fg absolute left-2.5 top-1/2 -translate-y-1/2" />
+  <div
+    class="h-[calc(100dvh-11.5rem)] md:h-[calc(100dvh-7.25rem)] flex flex-col md-card-outlined overflow-hidden max-w-7xl mx-auto"
+  >
+    <!-- MD3 Search & Filter Chip Toolbar -->
+    <div
+      class="p-4 border-b border-md-outline-variant flex flex-wrap items-center justify-between gap-3 bg-md-surface-container-low"
+    >
+      <div class="flex flex-wrap items-center gap-2.5">
+        <!-- MD3 Pill Search Bar -->
+        <div
+          class="h-10 pl-3.5 pr-4 rounded-full bg-md-surface-container-highest flex items-center gap-2 w-60"
+        >
+          <Search class="w-4 h-4 text-md-on-surface-variant shrink-0" />
           <input
             v-model="searchQuery"
             type="text"
-            placeholder="过滤关键字 / 模块 / UIN..."
-            class="pl-8 pr-3 py-1.5 rounded-xl text-xs bg-muted/70 border border-border focus:outline-none focus:border-primary w-52"
+            placeholder="搜索日志 / 模块 / UIN..."
+            class="bg-transparent border-none focus:outline-none md-body-small w-full text-md-on-surface"
           />
         </div>
 
-        <div class="flex items-center gap-1 bg-muted/60 p-1 rounded-xl border border-border/60">
+        <!-- MD3 Multi-select Filter Chips -->
+        <div class="flex flex-wrap items-center gap-1.5">
           <button
             v-for="lvl in allLevels"
             :key="lvl"
             type="button"
-            class="px-2 py-0.5 rounded-lg text-[11px] font-mono uppercase transition cursor-pointer"
-            :class="
-              activeLevels.includes(lvl)
-                ? 'bg-primary text-primary-fg font-semibold'
-                : 'text-muted-fg hover:text-foreground'
-            "
+            class="md-chip font-mono uppercase !px-3"
+            :class="activeLevels.includes(lvl) ? 'md-chip-selected' : ''"
             @click="toggleLevel(lvl)"
           >
-            {{ lvl }}
+            <Check v-if="activeLevels.includes(lvl)" class="w-3.5 h-3.5" />
+            <span>{{ lvl }}</span>
           </button>
         </div>
       </div>
 
-      <div class="flex items-center gap-2 text-xs">
-        <label class="inline-flex items-center gap-1.5 text-muted-fg">
-          <span>采集级别</span>
+      <div class="flex flex-wrap items-center gap-2">
+        <label class="inline-flex items-center gap-2 md-label-medium text-md-on-surface-variant">
+          <span>采集等级</span>
           <select
             v-model="serverLevel"
-            class="px-2 py-1 rounded-lg bg-muted/70 border border-border font-mono uppercase text-foreground"
+            class="md-select !w-26 !py-1.5 font-mono uppercase !text-xs"
             @change="changeServerLevel"
           >
             <option v-for="l in allLevels" :key="l" :value="l">{{ l }}</option>
@@ -150,8 +155,8 @@ onUnmounted(() => {
 
         <button
           type="button"
-          class="px-2.5 py-1.5 rounded-lg border border-border transition cursor-pointer inline-flex items-center gap-1"
-          :class="autoScroll ? 'bg-accent text-primary border-primary/40' : 'bg-muted/50 text-muted-fg'"
+          class="md-chip"
+          :class="autoScroll ? 'md-chip-selected' : ''"
           @click="autoScroll = !autoScroll"
         >
           <ArrowDownToLine class="w-3.5 h-3.5" />
@@ -160,41 +165,42 @@ onUnmounted(() => {
 
         <button
           type="button"
-          class="px-2.5 py-1.5 rounded-lg border border-border transition cursor-pointer"
-          :class="wrapLines ? 'bg-accent text-primary border-primary/40' : 'bg-muted/50 text-muted-fg'"
+          class="md-chip"
+          :class="wrapLines ? 'md-chip-selected' : ''"
           @click="wrapLines = !wrapLines"
         >
-          自动换行
+          <WrapText class="w-3.5 h-3.5" />
+          <span>自动换行</span>
         </button>
 
         <button
           type="button"
-          class="p-1.5 rounded-lg hover:bg-accent text-muted-fg hover:text-foreground cursor-pointer"
-          title="下载 .log 文件"
+          class="md-icon-btn"
+          title="导出日志文件 (.log)"
           @click="exportLogFile"
         >
-          <Download class="w-4 h-4" />
+          <Download class="w-4.5 h-4.5" />
         </button>
 
         <button
           type="button"
-          class="p-1.5 rounded-lg hover:bg-rose-500/15 text-muted-fg hover:text-rose-500 cursor-pointer"
+          class="md-icon-btn hover:!text-md-error"
           title="清空当前视图"
           @click="logs = []"
         >
-          <Trash2 class="w-4 h-4" />
+          <Trash2 class="w-4.5 h-4.5" />
         </button>
       </div>
     </div>
 
-    <!-- Log Stream Viewport -->
+    <!-- Monospace Log Viewport -->
     <div
       ref="listContainer"
-      class="flex-1 overflow-auto p-3 font-mono text-xs space-y-1 bg-muted/25 tabular-nums"
+      class="flex-1 overflow-auto p-3.5 font-mono text-xs space-y-1 bg-md-surface-container-lowest tabular-nums"
     >
       <div
         v-if="filteredLogs.length === 0"
-        class="h-full flex items-center justify-center text-muted-fg text-xs font-sans"
+        class="h-full flex items-center justify-center text-md-on-surface-variant md-body-medium font-sans"
       >
         暂无匹配的实时日志记录
       </div>
@@ -202,24 +208,24 @@ onUnmounted(() => {
       <div
         v-for="row in filteredLogs"
         :key="row.id"
-        class="px-2 py-1 rounded hover:bg-accent/50 flex items-start gap-2 leading-relaxed"
+        class="px-2.5 py-1 rounded-lg hover:bg-md-surface-container flex items-start gap-2.5 leading-relaxed"
         :class="wrapLines ? 'whitespace-pre-wrap break-all' : 'whitespace-nowrap'"
       >
-        <span class="text-muted-fg shrink-0">{{ row.time }}</span>
+        <span class="text-md-on-surface-variant shrink-0">{{ row.time }}</span>
         <span
-          class="px-1.5 rounded text-[10px] font-bold uppercase shrink-0"
+          class="px-2 py-0.2 rounded-full text-[10px] font-bold uppercase shrink-0"
           :class="{
-            'bg-rose-500/15 text-rose-600 dark:text-rose-400': row.level === 'error',
-            'bg-amber-500/15 text-amber-600 dark:text-amber-400': row.level === 'warn',
-            'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400': row.level === 'info',
-            'bg-sky-500/15 text-sky-600 dark:text-sky-400': row.level === 'debug',
-            'bg-muted text-muted-fg': row.level === 'trace',
+            'bg-md-error-container text-md-on-error-container': row.level === 'error',
+            'bg-md-tertiary-container text-md-on-tertiary-container': row.level === 'warn',
+            'bg-md-primary-container text-md-on-primary-container': row.level === 'info',
+            'bg-md-secondary-container text-md-on-secondary-container': row.level === 'debug',
+            'bg-md-surface-container-high text-md-on-surface-variant': row.level === 'trace',
           }"
         >
           {{ row.level }}
         </span>
-        <span class="text-primary/85 shrink-0">[{{ row.scope }}]</span>
-        <span class="text-foreground">{{ row.message }}</span>
+        <span class="text-md-primary shrink-0">[{{ row.scope }}]</span>
+        <span class="text-md-on-surface">{{ row.message }}</span>
       </div>
     </div>
   </div>

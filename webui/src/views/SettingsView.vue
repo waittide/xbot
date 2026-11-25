@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
-import { Palette, ShieldCheck, Globe, Database, Info, Trash2 } from 'lucide-vue-next'
+import { Palette, ShieldCheck, Globe, Database, Info, Trash2, Check } from 'lucide-vue-next'
 import { apiFetch } from '../api/client'
 import type { StorageSnapshot } from '../api/types'
 import { appStore, pushToast, saveAppearance } from '../stores/app'
@@ -9,15 +9,15 @@ const activeSection = ref<'appearance' | 'security' | 'gateway' | 'storage' | 'a
   'appearance',
 )
 
-const accentPresets = [
-  { name: '雪琉紫 (SnowLuma)', hex: '#8561bd' },
-  { name: '晴空蓝 (Sky)', hex: '#0ea5e9' },
-  { name: '海蔚蓝 (Blue)', hex: '#3b82f6' },
-  { name: '鸢尾紫 (Violet)', hex: '#8b5cf6' },
-  { name: '蔷薇红 (Rose)', hex: '#f43f5e' },
-  { name: '翡翠绿 (Emerald)', hex: '#10b981' },
-  { name: '琥珀金 (Amber)', hex: '#f59e0b' },
-  { name: '暖阳橙 (Orange)', hex: '#f97316' },
+const md3Seeds = [
+  { name: 'Google 蓝 (Default)', hex: '#0b57d0' },
+  { name: 'Material 基准紫', hex: '#6750a4' },
+  { name: '青碧绿 (Teal)', hex: '#006a6a' },
+  { name: '森林绿 (Green)', hex: '#146c2e' },
+  { name: '朱砂红 (Red)', hex: '#b3261e' },
+  { name: '琥珀金 (Amber)', hex: '#7d5700' },
+  { name: '靛青蓝 (Indigo)', hex: '#4355b9' },
+  { name: '雪琉紫 (Lavender)', hex: '#8561bd' },
 ]
 
 // Security state
@@ -78,7 +78,7 @@ async function submitPasswordChange() {
     oldPassword.value = ''
     newPassword.value = ''
     pwdRules.value = []
-    pushToast('管理员密码已更新', 'success')
+    pushToast('管理员密码已更新，其余历史会话已吊销', 'success')
   } catch (e) {
     pushToast(e instanceof Error ? e.message : '修改密码失败', 'error')
   }
@@ -109,7 +109,7 @@ async function confirmTotp() {
     totpEnabled.value = true
     totpSetupSvg.value = ''
     recoveryCodes.value = res.recoveryCodes || []
-    pushToast('TOTP 双因素认证已启用！请妥善保存恢复码', 'success')
+    pushToast('TOTP 双因素认证已启用，请妥善保存恢复码', 'success')
   } catch (e) {
     pushToast(e instanceof Error ? e.message : '验证失败', 'error')
   }
@@ -132,7 +132,7 @@ async function saveGateway() {
         videoUploadConcurrency: videoUploadConcurrency.value,
       }),
     })
-    pushToast('全局协议网关设置已保存', 'success')
+    pushToast('全局协议签名网关已保存并同步至账号管理器', 'success')
   } catch (e) {
     pushToast(e instanceof Error ? e.message : '保存失败', 'error')
   }
@@ -153,7 +153,7 @@ async function cleanupStorage(scope: string, uin?: string, category?: string) {
       body: JSON.stringify({ scope, uin, category }),
     })
     await loadStorage()
-    pushToast('清理完成', 'success')
+    pushToast('存储空间清理完成', 'success')
   } catch (e) {
     pushToast(e instanceof Error ? e.message : '清理失败', 'error')
   }
@@ -186,43 +186,46 @@ onMounted(async () => {
 
 <template>
   <div class="max-w-6xl mx-auto grid grid-cols-1 md:grid-cols-12 gap-5">
-    <!-- Left Settings Rail -->
+    <!-- Left MD3 Navigation Destinations -->
     <div class="md:col-span-3 space-y-1">
       <button
         v-for="item in [
-          { id: 'appearance', label: '外观与主题', icon: Palette },
+          { id: 'appearance', label: 'Material You 外观', icon: Palette },
           { id: 'security', label: '账号与安全', icon: ShieldCheck },
-          { id: 'gateway', label: '协议与签名网关', icon: Globe },
+          { id: 'gateway', label: '协议签名网关', icon: Globe },
           { id: 'storage', label: '存储与数据清理', icon: Database },
           { id: 'about', label: '关于项目', icon: Info },
         ] as const"
         :key="item.id"
         type="button"
-        class="w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-xs font-medium transition cursor-pointer"
+        class="w-full h-12 px-4 rounded-full flex items-center gap-3 md-label-large transition cursor-pointer"
         :class="
           activeSection === item.id
-            ? 'bg-primary text-primary-fg shadow-xs'
-            : 'text-muted-fg hover:text-foreground hover:bg-card'
+            ? 'bg-md-secondary-container text-md-on-secondary-container'
+            : 'text-md-on-surface-variant hover:bg-md-on-surface/6 hover:text-md-on-surface'
         "
         @click="activeSection = item.id"
       >
-        <component :is="item.icon" class="w-4 h-4" />
+        <component :is="item.icon" class="w-5 h-5" />
         <span>{{ item.label }}</span>
       </button>
     </div>
 
-    <!-- Right Content Pane -->
-    <div class="md:col-span-9 space-y-4">
-      <!-- Appearance -->
-      <div v-if="activeSection === 'appearance'" class="card-elevated p-6 space-y-5">
+    <!-- Right MD3 Content Cards -->
+    <div class="md:col-span-9 space-y-5">
+      <!-- Material You Dynamic Color Studio -->
+      <div v-if="activeSection === 'appearance'" class="md-card-elevated p-6 space-y-6">
         <div>
-          <h2 class="text-base font-semibold">外观与雪琉主题</h2>
-          <p class="text-xs text-muted-fg">自定义明暗模式、主题强调色及环境色混合效果</p>
+          <h2 class="md-title-large">Material Design 3 动态色彩（Material You）</h2>
+          <p class="md-body-medium text-md-on-surface-variant mt-1">
+            从任意种子色自动派生 Primary、Secondary、Tertiary 与 5 级 Surface Container 色调体系
+          </p>
         </div>
 
+        <!-- Mode Segmented Button -->
         <div class="space-y-2">
-          <div class="text-xs font-medium">色彩模式</div>
-          <div class="grid grid-cols-3 gap-2.5">
+          <div class="md-label-large text-md-on-surface-variant">色彩模式</div>
+          <div class="md-segmented w-full sm:w-auto">
             <button
               v-for="m in [
                 { id: 'system', label: '跟随系统' },
@@ -231,126 +234,166 @@ onMounted(async () => {
               ] as const"
               :key="m.id"
               type="button"
-              class="py-2.5 rounded-xl text-xs font-medium border transition cursor-pointer"
-              :class="
-                appStore.appearance.mode === m.id
-                  ? 'border-primary bg-accent text-primary font-semibold'
-                  : 'border-border bg-muted/50 text-muted-fg'
-              "
+              class="md-segmented-item flex-1 sm:flex-initial !px-5"
+              :class="appStore.appearance.mode === m.id ? 'md-segmented-active' : ''"
               @click="saveAppearance({ mode: m.id })"
             >
-              {{ m.label }}
+              <Check v-if="appStore.appearance.mode === m.id" class="w-4 h-4" />
+              <span>{{ m.label }}</span>
             </button>
           </div>
         </div>
 
-        <div class="space-y-2">
-          <div class="text-xs font-medium">主题强调色</div>
+        <!-- Seed Color Swatches -->
+        <div class="space-y-2.5">
+          <div class="md-label-large text-md-on-surface-variant">动态主题种子色 (Seed Color)</div>
           <div class="flex flex-wrap items-center gap-2.5">
             <button
-              v-for="sw in accentPresets"
+              v-for="sw in md3Seeds"
               :key="sw.hex"
               type="button"
-              class="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs border transition cursor-pointer"
+              class="md-chip !h-9 !px-3.5"
               :class="
                 appStore.appearance.accent.toLowerCase() === sw.hex
-                  ? 'border-primary bg-accent font-semibold'
-                  : 'border-border bg-muted/40'
+                  ? 'md-chip-selected'
+                  : ''
               "
               @click="saveAppearance({ accent: sw.hex })"
             >
-              <span class="w-3.5 h-3.5 rounded-full" :style="{ backgroundColor: sw.hex }" />
+              <span
+                class="w-4 h-4 rounded-full border border-black/10"
+                :style="{ backgroundColor: sw.hex }"
+              />
               <span>{{ sw.name }}</span>
             </button>
-            <input
-              :value="appStore.appearance.accent"
-              type="color"
-              class="w-8 h-8 rounded-lg cursor-pointer border border-border bg-transparent"
-              @input="saveAppearance({ accent: ($event.target as HTMLInputElement).value })"
-            />
+
+            <label
+              class="md-chip !h-9 !px-3 cursor-pointer"
+              title="自定义任意种子色"
+            >
+              <input
+                :value="appStore.appearance.accent"
+                type="color"
+                class="w-5 h-5 rounded cursor-pointer border-0 bg-transparent"
+                @input="
+                  saveAppearance({ accent: ($event.target as HTMLInputElement).value })
+                "
+              />
+              <span>自定义取色</span>
+            </label>
           </div>
         </div>
 
-        <div class="space-y-2.5 pt-2 border-t border-border/60 text-xs">
-          <label class="flex items-center justify-between cursor-pointer">
-            <span>OLED 纯黑深色背景</span>
+        <!-- Live Tonal Role Preview Strip -->
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1">
+          <div class="p-3 rounded-2xl bg-md-primary text-md-on-primary md-label-medium">
+            Primary
+          </div>
+          <div class="p-3 rounded-2xl bg-md-primary-container text-md-on-primary-container md-label-medium">
+            Primary Container
+          </div>
+          <div class="p-3 rounded-2xl bg-md-secondary-container text-md-on-secondary-container md-label-medium">
+            Secondary Container
+          </div>
+          <div class="p-3 rounded-2xl bg-md-tertiary-container text-md-on-tertiary-container md-label-medium">
+            Tertiary Container
+          </div>
+        </div>
+
+        <!-- MD3 Switches -->
+        <div class="space-y-4 pt-4 border-t border-md-outline-variant/60">
+          <label class="flex items-center justify-between gap-4 cursor-pointer">
+            <div>
+              <div class="md-title-small">OLED 纯黑深色背景</div>
+              <div class="md-body-small text-md-on-surface-variant">
+                深色模式下将底层 Surface 设为纯黑 `#000000`
+              </div>
+            </div>
             <input
               :checked="appStore.appearance.pureBlack"
               type="checkbox"
-              class="accent-primary w-4 h-4"
-              @change="saveAppearance({ pureBlack: ($event.target as HTMLInputElement).checked })"
+              class="md-switch"
+              @change="
+                saveAppearance({ pureBlack: ($event.target as HTMLInputElement).checked })
+              "
             />
           </label>
-          <label class="flex items-center justify-between cursor-pointer">
-            <span>固定展开左侧导航栏</span>
+
+          <label class="flex items-center justify-between gap-4 cursor-pointer">
+            <div>
+              <div class="md-title-small">展开标准导航抽屉 (Navigation Drawer)</div>
+              <div class="md-body-small text-md-on-surface-variant">
+                关闭时桌面端默认显示紧凑型 MD3 Navigation Rail
+              </div>
+            </div>
             <input
               :checked="appStore.appearance.sidebarPinned"
               type="checkbox"
-              class="accent-primary w-4 h-4"
-              @change="saveAppearance({ sidebarPinned: ($event.target as HTMLInputElement).checked })"
+              class="md-switch"
+              @change="
+                saveAppearance({
+                  sidebarPinned: ($event.target as HTMLInputElement).checked,
+                })
+              "
             />
           </label>
         </div>
       </div>
 
       <!-- Security -->
-      <div v-if="activeSection === 'security'" class="space-y-4">
-        <div class="card-elevated p-6 space-y-4">
-          <h2 class="text-base font-semibold">修改管理员密码</h2>
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+      <div v-if="activeSection === 'security'" class="space-y-5">
+        <div class="md-card-elevated p-6 space-y-4">
+          <h2 class="md-title-large">修改管理员密码</h2>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <label class="space-y-1">
-              <span class="text-muted-fg">当前旧密码</span>
-              <input
-                v-model="oldPassword"
-                type="password"
-                class="w-full px-3 py-2 rounded-xl bg-muted/60 border border-border"
-              />
+              <span class="md-label-medium text-md-on-surface-variant">当前旧密码</span>
+              <input v-model="oldPassword" type="password" class="md-input" />
             </label>
             <label class="space-y-1">
-              <span class="text-muted-fg">新密码 (至少 10 位)</span>
+              <span class="md-label-medium text-md-on-surface-variant">
+                新密码（至少 10 位）
+              </span>
               <input
                 v-model="newPassword"
                 type="password"
-                class="w-full px-3 py-2 rounded-xl bg-muted/60 border border-border"
+                class="md-input"
                 @input="checkStrengthLive"
               />
             </label>
           </div>
 
-          <div v-if="pwdRules.length > 0" class="flex flex-wrap gap-2 text-[11px]">
+          <div v-if="pwdRules.length > 0" class="flex flex-wrap gap-2">
             <span
               v-for="r in pwdRules"
               :key="r.id"
-              class="px-2 py-0.5 rounded-md"
+              class="px-3 py-1 rounded-full md-label-small"
               :class="
                 r.passed
-                  ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300'
-                  : 'bg-muted text-muted-fg'
+                  ? 'bg-md-primary-container text-md-on-primary-container'
+                  : 'bg-md-surface-container-high text-md-on-surface-variant'
               "
             >
               {{ r.passed ? '✓' : '○' }} {{ r.label }}
             </span>
           </div>
 
-          <button
-            type="button"
-            class="px-4 py-2 rounded-xl text-xs font-semibold bg-primary text-primary-fg cursor-pointer"
-            @click="submitPasswordChange"
-          >
+          <button type="button" class="md-btn-filled" @click="submitPasswordChange">
             更新密码并吊销其他会话
           </button>
         </div>
 
-        <div class="card-elevated p-6 space-y-4">
-          <div class="flex items-center justify-between">
+        <div class="md-card-elevated p-6 space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h3 class="text-sm font-semibold">TOTP 双因素认证 (2FA)</h3>
-              <p class="text-xs text-muted-fg">使用验证器 App 提供每 30 秒轮换的动态验证码保护</p>
+              <h3 class="md-title-medium">TOTP 双因素认证 (2FA)</h3>
+              <p class="md-body-small text-md-on-surface-variant mt-0.5">
+                通过 Google Authenticator 等验证器提供 30 秒动态口令保护
+              </p>
             </div>
             <button
               v-if="!totpEnabled && !totpSetupSvg"
               type="button"
-              class="px-3.5 py-2 rounded-xl text-xs font-semibold bg-primary text-primary-fg cursor-pointer"
+              class="md-btn-tonal"
               @click="beginTotp"
             >
               开始绑定 2FA
@@ -358,43 +401,49 @@ onMounted(async () => {
             <button
               v-else-if="totpEnabled"
               type="button"
-              class="px-3.5 py-2 rounded-xl text-xs font-semibold bg-rose-500/15 text-rose-600 cursor-pointer"
+              class="md-btn-error-tonal"
               @click="disableTotp"
             >
               关闭 2FA
             </button>
           </div>
 
-          <div v-if="totpSetupSvg" class="p-4 rounded-xl bg-muted/50 border border-border space-y-3 text-xs">
+          <div
+            v-if="totpSetupSvg"
+            class="p-5 rounded-3xl bg-md-surface-container space-y-3"
+          >
             <div
-              class="w-40 h-40 bg-white p-2 rounded-xl mx-auto [&>svg]:w-full [&>svg]:h-full"
+              class="w-40 h-40 bg-white p-2.5 rounded-2xl mx-auto [&>svg]:w-full [&>svg]:h-full"
               v-html="totpSetupSvg"
             />
-            <div class="text-center font-mono text-muted-fg">密钥: {{ totpSecret }}</div>
-            <div class="flex items-center gap-2 max-w-xs mx-auto">
+            <div class="text-center font-mono md-body-small text-md-on-surface-variant">
+              密钥: {{ totpSecret }}
+            </div>
+            <div class="flex items-center gap-2.5 max-w-xs mx-auto">
               <input
                 v-model="totpConfirmCode"
                 type="text"
                 maxlength="6"
                 placeholder="输入 6 位验证码"
-                class="flex-1 px-3 py-1.5 rounded-lg bg-card border border-border font-mono text-center"
+                class="md-input font-mono text-center"
               />
-              <button
-                type="button"
-                class="px-3 py-1.5 rounded-lg bg-primary text-primary-fg font-semibold cursor-pointer"
-                @click="confirmTotp"
-              >
-                确认激活
+              <button type="button" class="md-btn-filled shrink-0" @click="confirmTotp">
+                激活
               </button>
             </div>
           </div>
 
-          <div v-if="recoveryCodes.length > 0" class="p-3.5 rounded-xl bg-amber-500/12 border border-amber-500/30 space-y-2 text-xs">
-            <div class="font-semibold text-amber-700 dark:text-amber-300">
-              请立即保存以下一次性恢复码：
-            </div>
-            <div class="grid grid-cols-2 sm:grid-cols-4 gap-1.5 font-mono">
-              <span v-for="c in recoveryCodes" :key="c" class="px-2 py-1 rounded bg-card text-center">
+          <div
+            v-if="recoveryCodes.length > 0"
+            class="p-4 rounded-2xl bg-md-tertiary-container text-md-on-tertiary-container space-y-2.5"
+          >
+            <div class="md-title-small">请妥善保存以下一次性恢复码：</div>
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono md-body-small">
+              <span
+                v-for="c in recoveryCodes"
+                :key="c"
+                class="px-2.5 py-1.5 rounded-xl bg-md-surface-container-lowest text-md-on-surface text-center"
+              >
                 {{ c }}
               </span>
             </div>
@@ -403,71 +452,71 @@ onMounted(async () => {
       </div>
 
       <!-- Gateway -->
-      <div v-if="activeSection === 'gateway'" class="card-elevated p-6 space-y-4 text-xs">
+      <div v-if="activeSection === 'gateway'" class="md-card-elevated p-6 space-y-5">
         <div>
-          <h2 class="text-base font-semibold">NTQQ 签名与媒体网关</h2>
-          <p class="text-xs text-muted-fg">配置 Lagrange 兼容 SSO 签名服务地址与 Highway 并发参数</p>
+          <h2 class="md-title-large">NTQQ 签名与媒体网关</h2>
+          <p class="md-body-medium text-md-on-surface-variant mt-1">
+            配置 Lagrange 兼容 SSO 请求签名服务地址与 BDH Highway 上传并发度
+          </p>
         </div>
 
-        <label class="block space-y-1">
-          <span class="text-muted-fg">Linux NTQQ Sign Provider URL</span>
-          <input
-            v-model="signUrl"
-            type="text"
-            class="w-full px-3 py-2 rounded-xl bg-muted/60 border border-border font-mono"
-          />
+        <label class="block space-y-1.5">
+          <span class="md-label-medium text-md-on-surface-variant">
+            Linux NTQQ Sign Provider URL
+          </span>
+          <input v-model="signUrl" type="text" class="md-input font-mono" />
         </label>
 
-        <label class="block space-y-1">
-          <span class="text-muted-fg">音乐卡片签名地址 (可选)</span>
+        <label class="block space-y-1.5">
+          <span class="md-label-medium text-md-on-surface-variant">
+            音乐卡片签名地址（可选）
+          </span>
           <input
             v-model="musicSignUrl"
             type="text"
-            placeholder="留空使用内置 structmsg 卡片回退"
-            class="w-full px-3 py-2 rounded-xl bg-muted/60 border border-border font-mono"
+            placeholder="留空使用内置卡片构造"
+            class="md-input font-mono"
           />
         </label>
 
-        <label class="block space-y-1">
-          <span class="text-muted-fg">BDH Highway 上传并发数</span>
+        <label class="block space-y-1.5">
+          <span class="md-label-medium text-md-on-surface-variant">
+            BDH Highway 多媒体并发数
+          </span>
           <input
             v-model.number="videoUploadConcurrency"
             type="number"
             min="1"
             max="8"
-            class="w-36 px-3 py-2 rounded-xl bg-muted/60 border border-border font-mono tabular-nums"
+            class="md-input !w-36 font-mono tabular-nums"
           />
         </label>
 
-        <button
-          type="button"
-          class="px-4 py-2 rounded-xl bg-primary text-primary-fg font-semibold cursor-pointer"
-          @click="saveGateway"
-        >
-          保存网关配置
+        <button type="button" class="md-btn-filled" @click="saveGateway">
+          保存并同步网关配置
         </button>
       </div>
 
       <!-- Storage -->
-      <div v-if="activeSection === 'storage'" class="card-elevated p-6 space-y-4 text-xs">
-        <div class="flex items-center justify-between">
+      <div v-if="activeSection === 'storage'" class="md-card-elevated p-6 space-y-5">
+        <div class="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 class="text-base font-semibold">SQLite 存储与临时文件管理</h2>
-            <p class="text-muted-fg">
-              总计托管空间：{{ storage ? formatBytes(storage.totals.managedBytes) : '--' }}
+            <h2 class="md-title-large">SQLite 存储与临时文件管理</h2>
+            <p class="md-body-medium text-md-on-surface-variant mt-0.5">
+              当前托管总空间：{{ storage ? formatBytes(storage.totals.managedBytes) : '--' }}
             </p>
           </div>
-          <div class="flex gap-2">
+          <div class="flex flex-wrap gap-2">
             <button
               type="button"
-              class="px-3 py-1.5 rounded-xl bg-muted hover:bg-accent cursor-pointer"
+              class="md-btn-tonal !h-9"
               @click="cleanupStorage('temporary')"
             >
               清理临时上传 ({{ storage ? formatBytes(storage.totals.temporaryBytes) : '0 B' }})
             </button>
             <button
               type="button"
-              class="px-3 py-1.5 rounded-xl bg-muted hover:bg-accent cursor-pointer"
+              class="md-btn-outlined !h-9"
               @click="cleanupStorage('logs')"
             >
               清空内存日志
@@ -475,26 +524,30 @@ onMounted(async () => {
           </div>
         </div>
 
-        <div class="space-y-2.5">
+        <div class="space-y-3">
           <div
             v-for="row in storage?.accounts || []"
             :key="row.uin"
-            class="p-3.5 rounded-xl border border-border bg-muted/35 flex flex-wrap items-center justify-between gap-2"
+            class="p-4 rounded-2xl bg-md-surface-container flex flex-wrap items-center justify-between gap-3"
           >
             <div>
-              <div class="font-semibold">
-                {{ row.nickname }} <span class="font-mono text-muted-fg">({{ row.uin }})</span>
+              <div class="md-title-small">
+                {{ row.nickname }}
+                <span class="font-mono text-md-on-surface-variant font-normal">
+                  ({{ row.uin }})
+                </span>
               </div>
-              <div class="text-muted-fg tabular-nums mt-0.5">
-                消息 {{ row.messageCount }} 条 ({{ formatBytes(row.messagesBytes) }}) · 媒体索引 {{ formatBytes(row.mediaBytes) }}
+              <div class="md-body-small text-md-on-surface-variant tabular-nums mt-0.5">
+                消息 {{ row.messageCount }} 条 ({{ formatBytes(row.messagesBytes) }}) · 媒体索引
+                {{ formatBytes(row.mediaBytes) }}
               </div>
             </div>
             <button
               type="button"
-              class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-rose-500 hover:bg-rose-500/15 cursor-pointer"
+              class="md-btn-error-tonal"
               @click="cleanupStorage('account', row.uin, 'messages')"
             >
-              <Trash2 class="w-3.5 h-3.5" />
+              <Trash2 class="w-4 h-4" />
               <span>清空消息表</span>
             </button>
           </div>
@@ -502,14 +555,22 @@ onMounted(async () => {
       </div>
 
       <!-- About -->
-      <div v-if="activeSection === 'about'" class="card-elevated p-6 space-y-3 text-xs leading-relaxed">
-        <h2 class="text-base font-semibold">关于 ntqq_protocol_rs</h2>
-        <p class="text-muted-fg">
-          本项目采用纯 Rust 异步架构实现 NTQQ 协议与 OneBot v11 标准接入层，并提供基于 Vue 3 + Tailwind CSS v4 的现代化 Web 管理界面。
+      <div v-if="activeSection === 'about'" class="md-card-elevated p-6 space-y-4">
+        <h2 class="md-title-large">关于 ntqq_protocol_rs</h2>
+        <p class="md-body-medium text-md-on-surface-variant leading-relaxed">
+          本项目采用纯 Rust 异步架构实现 NTQQ 协议引擎与 OneBot v11 标准接入网关，并配备遵循
+          <strong>Google Material Design 3（Material You）</strong> 规范的 Vue 3 Web 管理控制台。
         </p>
-        <ul class="list-disc pl-5 space-y-1 text-muted-fg">
-          <li>协议核心参照 <strong>Lagrange.Core (v2)</strong>：TEA、Secp192K1/Prime256V1 ECDH、AES-GCM、WtLogin 扫码/快速登录、OIDB 业务服务与 NTV2 RichMedia Highway 上传下载。</li>
-          <li>OneBot 与控制台参照 <strong>SnowLuma</strong>：有符号 32 位确定性消息 ID、CQ 码编解码、SQLite WAL 存储、HTTP/SSE/Webhook/正反向 WS 热重载适配器与四合一实时调试台。</li>
+        <ul class="list-disc pl-5 space-y-2 md-body-medium text-md-on-surface-variant leading-relaxed">
+          <li>
+            <strong>NTQQ 协议层（参照 Lagrange.Core v2）</strong>：完整实现 TEA、Secp192K1/Prime256V1 ECDH、AES-GCM、WtLogin 扫码/快速重连、OIDB 业务服务与 NTV2 RichMedia Highway 多媒体上传下载。
+          </li>
+          <li>
+            <strong>OneBot v11 网关（参照 SnowLuma）</strong>：支持有符号 32 位确定性消息 ID、CQ 码双向解析、SQLite WAL 存储、HTTP/SSE/Webhook/正反向 WS 热重载适配器与四合一调试台。
+          </li>
+          <li>
+            <strong>Google Material Design 3 界面体系</strong>：动态 OKLCH 种子色调生成、5 级 Surface Container 容器层级、Navigation Rail / Drawer / Bottom Bar 自适应导航与原生 MD3 控件细节。
+          </li>
         </ul>
       </div>
     </div>

@@ -8,7 +8,7 @@ import {
   Power,
   Trash2,
   Network,
-  X,
+  Check,
 } from 'lucide-vue-next'
 import { apiFetch } from '../api/client'
 import type { QrLoginSession } from '../api/types'
@@ -30,7 +30,7 @@ watch(
   () => appStore.qrSession?.state,
   (st) => {
     if (st === 'confirmed' && showQrModal.value) {
-      pushToast('扫码登录成功！账号已上线', 'success')
+      pushToast('扫码登录成功，账号已上线', 'success')
       showQrModal.value = false
       void refreshAccountsAndConnections()
     }
@@ -88,7 +88,7 @@ async function connectAcc(uin: string) {
   try {
     await apiFetch(`/api/accounts/${uin}/connect`, { method: 'POST' })
     await refreshAccountsAndConnections()
-    pushToast(`账号 ${uin} 已连接`, 'success')
+    pushToast(`账号 ${uin} 已连接上线`, 'success')
   } catch (e) {
     pushToast(e instanceof Error ? e.message : '连接失败', 'error')
   }
@@ -98,7 +98,7 @@ async function disconnectAcc(uin: string) {
   try {
     await apiFetch(`/api/accounts/${uin}/disconnect`, { method: 'POST' })
     await refreshAccountsAndConnections()
-    pushToast(`账号 ${uin} 已下线`, 'info')
+    pushToast(`账号 ${uin} 已安全下线`, 'info')
   } catch (e) {
     pushToast(e instanceof Error ? e.message : '下线失败', 'error')
   }
@@ -118,23 +118,23 @@ async function removeAcc(uin: string) {
 
 <template>
   <div class="space-y-5 max-w-7xl mx-auto">
-    <!-- Action Toolbar -->
+    <!-- Top Action Bar -->
     <div class="flex flex-wrap items-center justify-between gap-3">
-      <div class="text-xs text-muted-fg">
-        支持基于 Lagrange NTQQ v2 协议扫码接入多账号，或创建本地沙盒实例离线验证 OneBot 消费端。
-      </div>
-      <div class="flex items-center gap-2">
+      <p class="md-body-medium text-md-on-surface-variant">
+        支持基于 Lagrange NTQQ v2 协议多账号并发扫码托管，或创建本地沙盒测试实例验证 OneBot 消费端。
+      </p>
+      <div class="flex flex-wrap items-center gap-2.5">
         <button
           type="button"
-          class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-card border border-border hover:bg-accent transition active:scale-[0.98] cursor-pointer"
+          class="md-btn-tonal"
           @click="showSandboxModal = true"
         >
-          <FlaskConical class="w-4 h-4 text-primary" />
+          <FlaskConical class="w-4 h-4" />
           <span>新建沙盒测试号</span>
         </button>
         <button
           type="button"
-          class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-primary text-primary-fg shadow-xs hover:opacity-95 transition active:scale-[0.98] cursor-pointer"
+          class="md-btn-filled"
           @click="openQrModal"
         >
           <QrCode class="w-4 h-4" />
@@ -146,39 +146,47 @@ async function removeAcc(uin: string) {
     <!-- Empty State -->
     <div
       v-if="appStore.accounts.length === 0"
-      class="card-elevated py-16 px-4 text-center space-y-3"
+      class="md-card-outlined py-16 px-6 text-center space-y-4"
     >
-      <QrCode class="w-10 h-10 mx-auto text-primary opacity-80" />
-      <div class="text-sm font-semibold">当前暂无已添加的机器人账号</div>
-      <p class="text-xs text-muted-fg max-w-md mx-auto">
-        点击右上角「扫码接入 QQ 账号」使用手机 QQ 扫码登录，或点击「新建沙盒测试号」立即在本地体验全部 OneBot v11 功能。
-      </p>
+      <div
+        class="w-14 h-14 mx-auto rounded-2xl bg-md-primary-container text-md-on-primary-container flex items-center justify-center"
+      >
+        <QrCode class="w-7 h-7" />
+      </div>
+      <div class="space-y-1">
+        <div class="md-title-medium">暂无已托管的机器人账号</div>
+        <p class="md-body-medium text-md-on-surface-variant max-w-md mx-auto">
+          点击「扫码接入 QQ 账号」通过手机 QQ 扫码登录，或使用「新建沙盒测试号」在离线环境直接体验全部 OneBot v11 功能。
+        </p>
+      </div>
     </div>
 
-    <!-- Account Cards Grid -->
+    <!-- MD3 Account Cards Grid -->
     <div v-else class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
       <div
         v-for="acc in appStore.accounts"
         :key="acc.uin"
-        class="card-elevated p-5 flex flex-col justify-between space-y-4"
+        class="md-card-elevated p-5 flex flex-col justify-between space-y-5"
       >
         <div class="flex items-start justify-between gap-3">
           <div class="flex items-center gap-3.5 min-w-0">
             <img
               :src="`/avatar/${acc.uin}`"
               :alt="acc.nickname"
-              class="w-12 h-12 rounded-full border border-border object-cover shrink-0 bg-muted"
+              class="w-13 h-13 rounded-full border border-md-outline-variant object-cover shrink-0 bg-md-surface-container-high"
             />
             <div class="min-w-0">
-              <div class="font-semibold text-base truncate">{{ acc.nickname }}</div>
-              <div class="text-xs font-mono text-muted-fg tabular-nums">
+              <div class="md-title-medium truncate">{{ acc.nickname }}</div>
+              <div class="md-body-small text-md-on-surface-variant font-mono tabular-nums">
                 {{ acc.uin }}
               </div>
-              <div class="flex items-center gap-1.5 mt-1">
-                <span class="text-[11px] px-2 py-0.5 rounded-md bg-muted text-muted-fg font-mono">
+              <div class="flex items-center gap-1.5 mt-1.5">
+                <span
+                  class="px-2.5 py-0.5 rounded-full md-label-small bg-md-secondary-container text-md-on-secondary-container font-mono"
+                >
                   {{ acc.mode === 'sandbox' ? 'Sandbox' : acc.protocol }}
                 </span>
-                <span class="text-[11px] text-muted-fg truncate">
+                <span class="md-body-small text-md-on-surface-variant truncate">
                   {{ acc.deviceName }}
                 </span>
               </div>
@@ -186,13 +194,14 @@ async function removeAcc(uin: string) {
           </div>
 
           <span
-            class="px-2.5 py-0.5 rounded-full text-xs font-medium shrink-0"
+            class="px-3 py-1 rounded-full md-label-small shrink-0"
             :class="{
-              'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400':
+              'bg-md-primary-container text-md-on-primary-container':
                 acc.status === 'online',
-              'bg-rose-500/15 text-rose-600 dark:text-rose-400':
+              'bg-md-error-container text-md-on-error-container':
                 acc.status === 'error',
-              'bg-muted text-muted-fg': acc.status === 'offline',
+              'bg-md-surface-container-highest text-md-on-surface-variant':
+                acc.status === 'offline',
             }"
           >
             {{
@@ -207,18 +216,20 @@ async function removeAcc(uin: string) {
 
         <div
           v-if="acc.lastError"
-          class="px-3 py-2 rounded-lg text-xs bg-rose-500/10 border border-rose-500/25 text-rose-600 dark:text-rose-300 break-all"
+          class="px-3.5 py-2.5 rounded-2xl bg-md-error-container text-md-on-error-container md-body-small break-all"
         >
           {{ acc.lastError }}
         </div>
 
-        <div class="pt-2 border-t border-border/60 flex items-center justify-between gap-2">
+        <div
+          class="pt-3 border-t border-md-outline-variant/60 flex items-center justify-between gap-2"
+        >
           <button
             type="button"
-            class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-muted hover:bg-accent transition cursor-pointer"
+            class="md-btn-tonal !h-9 !px-4 !text-xs"
             @click="router.push(`/config?uin=${acc.uin}`)"
           >
-            <Network class="w-3.5 h-3.5 text-primary" />
+            <Network class="w-4 h-4" />
             <span>节点配置</span>
           </button>
 
@@ -226,7 +237,7 @@ async function removeAcc(uin: string) {
             <button
               v-if="acc.status !== 'online'"
               type="button"
-              class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/25 transition cursor-pointer"
+              class="md-btn-filled !h-9 !px-4 !text-xs"
               @click="connectAcc(acc.uin)"
             >
               <RefreshCw class="w-3.5 h-3.5" />
@@ -235,7 +246,7 @@ async function removeAcc(uin: string) {
             <button
               v-else
               type="button"
-              class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-amber-500/15 text-amber-700 dark:text-amber-300 hover:bg-amber-500/25 transition cursor-pointer"
+              class="md-btn-outlined !h-9 !px-4 !text-xs"
               @click="disconnectAcc(acc.uin)"
             >
               <Power class="w-3.5 h-3.5" />
@@ -244,7 +255,7 @@ async function removeAcc(uin: string) {
 
             <button
               type="button"
-              class="p-1.5 rounded-lg text-muted-fg hover:text-rose-500 hover:bg-rose-500/15 transition cursor-pointer"
+              class="md-icon-btn !w-9 !h-9 hover:!text-md-error"
               title="移除账号"
               @click="removeAcc(acc.uin)"
             >
@@ -255,63 +266,51 @@ async function removeAcc(uin: string) {
       </div>
     </div>
 
-    <!-- QR Code Login Modal -->
+    <!-- MD3 Extra-Large 28px Dialog: QR Code Login -->
     <div
       v-if="showQrModal"
-      class="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4"
+      class="md-dialog-scrim"
       @click="showQrModal = false"
     >
-      <div
-        class="w-full max-w-md rounded-2xl border border-border bg-card p-6 space-y-4 shadow-2xl"
-        @click.stop
-      >
-        <div class="flex items-center justify-between">
-          <h3 class="text-base font-semibold">扫码登录 NTQQ 协议</h3>
-          <button
-            type="button"
-            class="p-1 rounded-lg hover:bg-accent cursor-pointer"
-            @click="showQrModal = false"
-          >
-            <X class="w-4 h-4" />
-          </button>
+      <div class="md-dialog space-y-5" @click.stop>
+        <div class="space-y-1">
+          <h3 class="md-headline-small">扫码登录 NTQQ 协议</h3>
+          <p class="md-body-medium text-md-on-surface-variant">
+            选择目标桌面端协议签名类型，并使用手机 QQ 扫描二维码授权登录。
+          </p>
         </div>
 
-        <div class="flex items-center gap-2">
-          <span class="text-xs text-muted-fg">协议端类型：</span>
-          <button
-            v-for="p in (['Linux', 'MacOs', 'Windows'] as const)"
-            :key="p"
-            type="button"
-            class="px-2.5 py-1 rounded-lg text-xs font-medium border transition cursor-pointer"
-            :class="
-              qrProtocol === p
-                ? 'bg-primary text-primary-fg border-primary'
-                : 'bg-muted/60 border-border text-muted-fg hover:text-foreground'
-            "
-            @click="
-              () => {
-                qrProtocol = p
-                startQrCodeFlow()
-              }
-            "
-          >
-            {{ p }}
-          </button>
+        <!-- MD3 Single-Select Segmented Button -->
+        <div class="flex justify-center">
+          <div class="md-segmented w-full">
+            <button
+              v-for="p in (['Linux', 'MacOs', 'Windows'] as const)"
+              :key="p"
+              type="button"
+              class="md-segmented-item flex-1"
+              :class="qrProtocol === p ? 'md-segmented-active' : ''"
+              @click="
+                () => {
+                  qrProtocol = p
+                  startQrCodeFlow()
+                }
+              "
+            >
+              <Check v-if="qrProtocol === p" class="w-4 h-4" />
+              <span>{{ p }}</span>
+            </button>
+          </div>
         </div>
 
         <div
-          class="min-h-64 rounded-2xl border border-border bg-muted/40 flex flex-col items-center justify-center p-5 text-center space-y-3"
+          class="min-h-64 rounded-3xl bg-md-surface-container flex flex-col items-center justify-center p-6 text-center space-y-3"
         >
-          <div v-if="qrLoading" class="text-xs text-muted-fg animate-pulse">
-            正在连接腾讯 MSF 网关获取登录二维码...
+          <div v-if="qrLoading" class="md-body-medium text-md-on-surface-variant animate-pulse">
+            正在连接腾讯 MSF 网关获取二维码...
           </div>
           <div v-else-if="qrError" class="space-y-3">
-            <p class="text-xs text-rose-500">{{ qrError }}</p>
-            <button
-              type="button"
-              class="px-3 py-1.5 rounded-lg text-xs bg-primary text-primary-fg cursor-pointer"
-              @click="startQrCodeFlow"
-            >
+            <p class="md-body-small text-md-error">{{ qrError }}</p>
+            <button type="button" class="md-btn-tonal !h-9" @click="startQrCodeFlow">
               重试获取
             </button>
           </div>
@@ -320,88 +319,87 @@ async function removeAcc(uin: string) {
               v-if="appStore.qrSession.qrPngBase64"
               :src="`data:image/png;base64,${appStore.qrSession.qrPngBase64}`"
               alt="NTQQ QRCode"
-              class="w-48 h-48 rounded-xl bg-white p-2 shadow-xs"
+              class="w-48 h-48 rounded-2xl bg-white p-2.5 shadow-[var(--md-elevation-1)]"
             />
             <div
               v-else-if="appStore.qrSession.qrSvg"
-              class="w-48 h-48 rounded-xl bg-white p-2 shadow-xs overflow-hidden [&>svg]:w-full [&>svg]:h-full"
+              class="w-48 h-48 rounded-2xl bg-white p-2.5 shadow-[var(--md-elevation-1)] overflow-hidden [&>svg]:w-full [&>svg]:h-full"
               v-html="appStore.qrSession.qrSvg"
             />
-            <div class="text-xs font-medium">
+            <div class="md-label-large">
               <span v-if="appStore.qrSession.state === 'waiting_scan'">
                 请使用手机 QQ 扫描上方二维码
               </span>
-              <span v-else-if="appStore.qrSession.state === 'scanned'" class="text-primary">
-                已扫码，请在手机 QQ 上点击确认登录
+              <span
+                v-else-if="appStore.qrSession.state === 'scanned'"
+                class="text-md-primary"
+              >
+                已扫码，请在手机端点击确认登录
               </span>
-              <span v-else-if="appStore.qrSession.state === 'expired'" class="text-amber-500">
-                二维码已过期，请点击下方刷新
+              <span
+                v-else-if="appStore.qrSession.state === 'expired'"
+                class="text-md-error"
+              >
+                二维码已过期，请点击刷新
               </span>
-              <span v-else class="text-rose-500">
-                状态: {{ appStore.qrSession.error || appStore.qrSession.state }}
+              <span v-else class="text-md-error">
+                {{ appStore.qrSession.error || appStore.qrSession.state }}
               </span>
             </div>
-            <button
-              type="button"
-              class="inline-flex items-center gap-1 text-xs text-primary hover:underline cursor-pointer"
-              @click="startQrCodeFlow"
-            >
-              <RefreshCw class="w-3 h-3" />
-              <span>刷新二维码</span>
-            </button>
           </template>
+        </div>
+
+        <div class="flex items-center justify-end gap-2 pt-1">
+          <button type="button" class="md-btn-text" @click="startQrCodeFlow">
+            刷新二维码
+          </button>
+          <button type="button" class="md-btn-tonal" @click="showQrModal = false">
+            关闭
+          </button>
         </div>
       </div>
     </div>
 
-    <!-- Sandbox Bot Modal -->
+    <!-- MD3 Extra-Large 28px Dialog: Sandbox Bot -->
     <div
       v-if="showSandboxModal"
-      class="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4"
+      class="md-dialog-scrim"
       @click="showSandboxModal = false"
     >
-      <div
-        class="w-full max-w-md rounded-2xl border border-border bg-card p-6 space-y-4 shadow-2xl"
-        @click.stop
-      >
-        <div class="flex items-center justify-between">
-          <h3 class="text-base font-semibold">新建本地沙盒测试机器人</h3>
-          <button
-            type="button"
-            class="p-1 rounded-lg hover:bg-accent cursor-pointer"
-            @click="showSandboxModal = false"
-          >
-            <X class="w-4 h-4" />
-          </button>
+      <div class="md-dialog space-y-5" @click.stop>
+        <div class="space-y-1.5">
+          <h3 class="md-headline-small">新建本地沙盒测试号</h3>
+          <p class="md-body-medium text-md-on-surface-variant">
+            沙盒实例内置测试好友（Alice / Bob）与测试群（888001），无需外网连接即可验证 OneBot v11 HTTP/WS、CQ 码与 SQLite 持久化。
+          </p>
         </div>
-        <p class="text-xs text-muted-fg">
-          沙盒账号预置测试好友（Alice / Bob）与测试群（888001），无需外网 QQ 登录即可完整测试 OneBot v11 HTTP/WS 接入、CQ 码收发与 SQLite 消息存储。
-        </p>
 
-        <div class="space-y-3">
-          <label class="block space-y-1">
-            <span class="text-xs text-muted-fg">测试 QQ 号 (留空自动分配)</span>
+        <div class="space-y-4">
+          <label class="block space-y-1.5">
+            <span class="md-label-large text-md-on-surface-variant">
+              测试 QQ 号（留空自动分配）
+            </span>
             <input
               v-model="sandboxUin"
               type="number"
               placeholder="例如 100861001"
-              class="w-full px-3 py-2 rounded-xl text-sm bg-muted/60 border border-border focus:outline-none focus:border-primary tabular-nums"
+              class="md-input tabular-nums"
             />
           </label>
-          <label class="block space-y-1">
-            <span class="text-xs text-muted-fg">机器人昵称</span>
+          <label class="block space-y-1.5">
+            <span class="md-label-large text-md-on-surface-variant">机器人昵称</span>
             <input
               v-model="sandboxNick"
               type="text"
-              class="w-full px-3 py-2 rounded-xl text-sm bg-muted/60 border border-border focus:outline-none focus:border-primary"
+              class="md-input"
             />
           </label>
         </div>
 
-        <div class="flex justify-end gap-2 pt-2">
+        <div class="flex items-center justify-end gap-2 pt-2">
           <button
             type="button"
-            class="px-3.5 py-2 rounded-xl text-xs bg-muted hover:bg-accent cursor-pointer"
+            class="md-btn-text"
             @click="showSandboxModal = false"
           >
             取消
@@ -409,10 +407,10 @@ async function removeAcc(uin: string) {
           <button
             type="button"
             :disabled="sandboxLoading"
-            class="px-4 py-2 rounded-xl text-xs font-semibold bg-primary text-primary-fg hover:opacity-95 cursor-pointer"
+            class="md-btn-filled"
             @click="submitSandbox"
           >
-            {{ sandboxLoading ? '创建中...' : '立即创建并上线' }}
+            {{ sandboxLoading ? '创建中...' : '创建并上线' }}
           </button>
         </div>
       </div>

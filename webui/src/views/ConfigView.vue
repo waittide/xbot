@@ -41,11 +41,11 @@ const cfg = ref<OneBotConfig>({
 })
 
 const tabs = computed(() => [
-  { id: 'httpServers' as const, label: 'HTTP API 服务端', count: cfg.value.networks.httpServers.length },
+  { id: 'httpServers' as const, label: 'HTTP 服务端', count: cfg.value.networks.httpServers.length },
   { id: 'wsServers' as const, label: '正向 WebSocket', count: cfg.value.networks.wsServers.length },
   { id: 'wsClients' as const, label: '反向 WebSocket', count: cfg.value.networks.wsClients.length },
-  { id: 'httpClients' as const, label: 'HTTP Webhook 上报', count: cfg.value.networks.httpClients.length },
-  { id: 'general' as const, label: '通用行为', count: null },
+  { id: 'httpClients' as const, label: 'HTTP Webhook', count: cfg.value.networks.httpClients.length },
+  { id: 'general' as const, label: '通用策略', count: null },
 ])
 
 function randomHexToken(): string {
@@ -177,93 +177,100 @@ onMounted(async () => {
 
 <template>
   <div class="max-w-7xl mx-auto">
-    <div v-if="appStore.accounts.length === 0" class="card-elevated p-12 text-center text-xs text-muted-fg">
-      请先在「账号实例」中添加或扫码接入一个机器人账号后再配置网络适配器。
+    <div
+      v-if="appStore.accounts.length === 0"
+      class="md-card-outlined p-14 text-center md-body-medium text-md-on-surface-variant"
+    >
+      请先在「账号实例」中添加或扫码接入一个机器人账号后再配置 OneBot 网络适配器。
     </div>
 
     <div v-else class="grid grid-cols-1 lg:grid-cols-12 gap-5">
-      <!-- Account Picker Sidebar -->
+      <!-- Left MD3 Navigation List for Accounts -->
       <div class="lg:col-span-3 space-y-2">
-        <div class="text-xs font-semibold text-muted-fg px-1">选择机器人账号</div>
+        <div class="md-label-medium text-md-on-surface-variant px-3 py-1">
+          选择机器人账号
+        </div>
         <button
           v-for="acc in appStore.accounts"
           :key="acc.uin"
           type="button"
-          class="w-full p-3 rounded-xl border text-left flex items-center gap-3 transition cursor-pointer"
+          class="w-full px-4 py-3 rounded-full flex items-center gap-3 text-left transition cursor-pointer"
           :class="
             selectedUin === acc.uin
-              ? 'bg-accent border-primary/50 shadow-xs'
-              : 'bg-card border-border hover:bg-muted/60'
+              ? 'bg-md-secondary-container text-md-on-secondary-container'
+              : 'hover:bg-md-on-surface/6 text-md-on-surface'
           "
           @click="selectedUin = acc.uin"
         >
           <img
             :src="`/avatar/${acc.uin}`"
             :alt="acc.nickname"
-            class="w-9 h-9 rounded-full border border-border shrink-0"
+            class="w-9 h-9 rounded-full border border-md-outline-variant shrink-0"
           />
           <div class="min-w-0 flex-1">
-            <div class="text-sm font-semibold truncate">{{ acc.nickname }}</div>
-            <div class="text-xs font-mono text-muted-fg tabular-nums">{{ acc.uin }}</div>
+            <div class="md-title-small truncate">{{ acc.nickname }}</div>
+            <div class="md-body-small opacity-80 font-mono tabular-nums">
+              {{ acc.uin }}
+            </div>
           </div>
           <span
-            class="w-2 h-2 rounded-full shrink-0"
-            :class="acc.status === 'online' ? 'bg-emerald-500' : 'bg-muted-fg/40'"
+            class="w-2.5 h-2.5 rounded-full shrink-0"
+            :class="acc.status === 'online' ? 'bg-emerald-500' : 'bg-md-outline'"
           />
         </button>
       </div>
 
-      <!-- Right Tabbed Adapter Editor -->
-      <div class="lg:col-span-9 space-y-4">
-        <div class="card-elevated p-4 flex flex-wrap items-center justify-between gap-3">
-          <div class="flex flex-wrap gap-1.5">
-            <button
-              v-for="t in tabs"
-              :key="t.id"
-              type="button"
-              class="px-3 py-1.5 rounded-xl text-xs font-medium transition cursor-pointer inline-flex items-center gap-1.5"
-              :class="
-                activeTab === t.id
-                  ? 'bg-primary text-primary-fg shadow-xs'
-                  : 'bg-muted/70 text-muted-fg hover:text-foreground'
-              "
-              @click="activeTab = t.id"
-            >
-              <span>{{ t.label }}</span>
-              <span
-                v-if="t.count !== null"
-                class="px-1.5 py-0.2 rounded-full text-[10px] tabular-nums"
-                :class="activeTab === t.id ? 'bg-white/20' : 'bg-card'"
+      <!-- Right MD3 Primary Tabs + Adapter Cards -->
+      <div class="lg:col-span-9 space-y-5">
+        <div class="md-card-outlined overflow-hidden">
+          <div class="flex flex-wrap items-center justify-between gap-3 px-4 pt-2">
+            <div class="md-tabs-bar !border-b-0">
+              <button
+                v-for="t in tabs"
+                :key="t.id"
+                type="button"
+                class="md-tab-btn"
+                :class="activeTab === t.id ? 'md-tab-btn-active' : ''"
+                @click="activeTab = t.id"
               >
-                {{ t.count }}
-              </span>
+                <span>{{ t.label }}</span>
+                <span
+                  v-if="t.count !== null"
+                  class="px-2 py-0.5 rounded-full md-label-small tabular-nums"
+                  :class="
+                    activeTab === t.id
+                      ? 'bg-md-primary-container text-md-on-primary-container'
+                      : 'bg-md-surface-container-high text-md-on-surface-variant'
+                  "
+                >
+                  {{ t.count }}
+                </span>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              :disabled="saving"
+              class="md-btn-filled my-2"
+              @click="saveAndReload"
+            >
+              <RefreshCw v-if="saving" class="w-4 h-4 animate-spin" />
+              <Save v-else class="w-4 h-4" />
+              <span>{{ saving ? '热重载中...' : '保存并热重载' }}</span>
             </button>
           </div>
-
-          <button
-            type="button"
-            :disabled="saving"
-            class="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold bg-primary text-primary-fg shadow-xs hover:opacity-95 active:scale-[0.98] transition cursor-pointer"
-            @click="saveAndReload"
-          >
-            <RefreshCw v-if="saving" class="w-3.5 h-3.5 animate-spin" />
-            <Save v-else class="w-3.5 h-3.5" />
-            <span>{{ saving ? '热重载中...' : '保存并热重载' }}</span>
-          </button>
+          <div class="border-t border-md-outline-variant" />
         </div>
 
         <!-- Tab: HTTP Servers -->
-        <div v-if="activeTab === 'httpServers'" class="space-y-3">
-          <div class="flex justify-between items-center">
-            <p class="text-xs text-muted-fg">
-              提供 OneBot v11 HTTP REST 调用（GET/POST <code class="font-mono">/:action</code>）与可选 <code class="font-mono">/_events</code> SSE 事件流。
+        <div v-if="activeTab === 'httpServers'" class="space-y-4">
+          <div class="flex flex-wrap justify-between items-center gap-2">
+            <p class="md-body-small text-md-on-surface-variant">
+              提供 OneBot v11 HTTP REST 调用（GET/POST <code class="font-mono">/:action</code>）与可选
+              <code class="font-mono">/_events</code> SSE 事件流。
             </p>
-            <button
-              type="button"
-              class="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-medium bg-card border border-border hover:bg-accent cursor-pointer"
-              @click="addHttpServer"
-            >
-              <Plus class="w-3.5 h-3.5 text-primary" />
+            <button type="button" class="md-btn-tonal !h-9" @click="addHttpServer">
+              <Plus class="w-4 h-4" />
               <span>新增 HTTP 服务端</span>
             </button>
           </div>
@@ -271,103 +278,100 @@ onMounted(async () => {
           <div
             v-for="(hs, idx) in cfg.networks.httpServers"
             :key="idx"
-            class="card-elevated p-4 space-y-3"
+            class="md-card-elevated p-5 space-y-4"
           >
-            <div class="flex items-center justify-between">
-              <div class="flex items-center gap-2">
-                <input
-                  v-model="hs.enabled"
-                  type="checkbox"
-                  class="accent-primary w-4 h-4 cursor-pointer"
-                />
+            <div class="flex items-center justify-between gap-3">
+              <div class="flex items-center gap-3">
+                <input v-model="hs.enabled" type="checkbox" class="md-switch" />
                 <input
                   v-model="hs.name"
                   type="text"
-                  class="px-2 py-1 rounded-lg text-xs font-semibold bg-muted/60 border border-border"
+                  class="md-input !w-40 !py-1.5 font-medium"
                 />
                 <span
                   v-if="statusFor('httpServers', hs.name)"
-                  class="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 font-mono"
+                  class="px-3 py-1 rounded-full md-label-small font-mono bg-md-primary-container text-md-on-primary-container"
                 >
                   {{ statusFor('httpServers', hs.name)?.detail }}
                 </span>
               </div>
               <button
                 type="button"
-                class="p-1.5 rounded-lg text-rose-500 hover:bg-rose-500/15 cursor-pointer"
+                class="md-icon-btn hover:!text-md-error"
                 @click="cfg.networks.httpServers.splice(idx, 1)"
               >
-                <Trash2 class="w-4 h-4" />
+                <Trash2 class="w-4.5 h-4.5" />
               </button>
             </div>
 
-            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
               <label class="space-y-1">
-                <span class="text-muted-fg">监听地址 (Host)</span>
-                <input v-model="hs.host" type="text" class="w-full px-2.5 py-1.5 rounded-lg bg-muted/60 border border-border font-mono" />
+                <span class="md-label-medium text-md-on-surface-variant">监听地址 (Host)</span>
+                <input v-model="hs.host" type="text" class="md-input font-mono" />
               </label>
               <label class="space-y-1">
-                <span class="text-muted-fg">端口 (Port)</span>
-                <input v-model.number="hs.port" type="number" class="w-full px-2.5 py-1.5 rounded-lg bg-muted/60 border border-border font-mono tabular-nums" />
+                <span class="md-label-medium text-md-on-surface-variant">端口 (Port)</span>
+                <input v-model.number="hs.port" type="number" class="md-input font-mono tabular-nums" />
               </label>
               <label class="space-y-1">
-                <span class="text-muted-fg">路径前缀 (Path)</span>
-                <input v-model="hs.path" type="text" class="w-full px-2.5 py-1.5 rounded-lg bg-muted/60 border border-border font-mono" />
+                <span class="md-label-medium text-md-on-surface-variant">路径前缀 (Path)</span>
+                <input v-model="hs.path" type="text" class="md-input font-mono" />
               </label>
             </div>
 
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
               <label class="space-y-1">
-                <span class="text-muted-fg flex items-center justify-between">
+                <span class="md-label-medium text-md-on-surface-variant flex items-center justify-between">
                   <span>Access Token</span>
                   <button
                     type="button"
-                    class="text-primary hover:underline inline-flex items-center gap-0.5 cursor-pointer"
+                    class="text-md-primary hover:underline inline-flex items-center gap-1 cursor-pointer"
                     @click="hs.accessToken = randomHexToken()"
                   >
-                    <KeyRound class="w-3 h-3" />生成随机
+                    <KeyRound class="w-3.5 h-3.5" />生成随机
                   </button>
                 </span>
-                <input v-model="hs.accessToken" type="text" placeholder="留空表示不鉴权" class="w-full px-2.5 py-1.5 rounded-lg bg-muted/60 border border-border font-mono" />
+                <input
+                  v-model="hs.accessToken"
+                  type="text"
+                  placeholder="留空表示不鉴权"
+                  class="md-input font-mono"
+                />
               </label>
               <label class="space-y-1">
-                <span class="text-muted-fg">消息上报格式</span>
-                <select v-model="hs.messageFormat" class="w-full px-2.5 py-1.5 rounded-lg bg-muted/60 border border-border">
+                <span class="md-label-medium text-md-on-surface-variant">消息上报格式</span>
+                <select v-model="hs.messageFormat" class="md-select">
                   <option value="array">消息段数组 (array)</option>
                   <option value="string">CQ 码字符串 (string)</option>
                 </select>
               </label>
             </div>
 
-            <div class="flex flex-wrap gap-4 text-xs pt-1">
-              <label class="inline-flex items-center gap-1.5 cursor-pointer">
-                <input v-model="hs.enableSse" type="checkbox" class="accent-primary" />
+            <div class="flex flex-wrap gap-6 pt-2 border-t border-md-outline-variant/60 md-body-small">
+              <label class="inline-flex items-center gap-2.5 cursor-pointer">
+                <input v-model="hs.enableSse" type="checkbox" class="md-switch" />
                 <span>启用 <code class="font-mono">/_events</code> SSE 流</span>
               </label>
-              <label class="inline-flex items-center gap-1.5 cursor-pointer">
-                <input v-model="hs.enableWebSocket" type="checkbox" class="accent-primary" />
-                <span>同端口升级支持 WebSocket</span>
+              <label class="inline-flex items-center gap-2.5 cursor-pointer">
+                <input v-model="hs.enableWebSocket" type="checkbox" class="md-switch" />
+                <span>同端口升级 WebSocket</span>
               </label>
-              <label class="inline-flex items-center gap-1.5 cursor-pointer">
-                <input v-model="hs.reportSelfMessage" type="checkbox" class="accent-primary" />
-                <span>上报自身发送消息 (message_sent)</span>
+              <label class="inline-flex items-center gap-2.5 cursor-pointer">
+                <input v-model="hs.reportSelfMessage" type="checkbox" class="md-switch" />
+                <span>上报自身消息 (message_sent)</span>
               </label>
             </div>
           </div>
         </div>
 
         <!-- Tab: Forward WS Servers -->
-        <div v-if="activeTab === 'wsServers'" class="space-y-3">
-          <div class="flex justify-between items-center">
-            <p class="text-xs text-muted-fg">
-              正向 WebSocket 服务端，Universal 模式下同时支持 <code class="font-mono">/</code>、<code class="font-mono">/api</code> 与 <code class="font-mono">/event</code> 路径。
+        <div v-if="activeTab === 'wsServers'" class="space-y-4">
+          <div class="flex flex-wrap justify-between items-center gap-2">
+            <p class="md-body-small text-md-on-surface-variant">
+              正向 WebSocket 服务端，Universal 角色下同时兼容 <code class="font-mono">/</code>、<code class="font-mono">/api</code> 与 <code class="font-mono">/event</code>。
             </p>
-            <button
-              type="button"
-              class="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-medium bg-card border border-border hover:bg-accent cursor-pointer"
-              @click="addWsServer"
-            >
-              <Plus class="w-3.5 h-3.5 text-primary" />
+            <button type="button" class="md-btn-tonal !h-9" @click="addWsServer">
+              <Plus class="w-4 h-4" />
               <span>新增正向 WS</span>
             </button>
           </div>
@@ -375,38 +379,38 @@ onMounted(async () => {
           <div
             v-for="(ws, idx) in cfg.networks.wsServers"
             :key="idx"
-            class="card-elevated p-4 space-y-3"
+            class="md-card-elevated p-5 space-y-4"
           >
-            <div class="flex items-center justify-between">
-              <div class="flex items-center gap-2">
-                <input v-model="ws.enabled" type="checkbox" class="accent-primary w-4 h-4 cursor-pointer" />
-                <input v-model="ws.name" type="text" class="px-2 py-1 rounded-lg text-xs font-semibold bg-muted/60 border border-border" />
+            <div class="flex items-center justify-between gap-3">
+              <div class="flex items-center gap-3">
+                <input v-model="ws.enabled" type="checkbox" class="md-switch" />
+                <input v-model="ws.name" type="text" class="md-input !w-40 !py-1.5 font-medium" />
               </div>
               <button
                 type="button"
-                class="p-1.5 rounded-lg text-rose-500 hover:bg-rose-500/15 cursor-pointer"
+                class="md-icon-btn hover:!text-md-error"
                 @click="cfg.networks.wsServers.splice(idx, 1)"
               >
-                <Trash2 class="w-4 h-4" />
+                <Trash2 class="w-4.5 h-4.5" />
               </button>
             </div>
 
-            <div class="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
+            <div class="grid grid-cols-1 sm:grid-cols-4 gap-3.5">
               <label class="space-y-1">
-                <span class="text-muted-fg">监听地址</span>
-                <input v-model="ws.host" type="text" class="w-full px-2.5 py-1.5 rounded-lg bg-muted/60 border border-border font-mono" />
+                <span class="md-label-medium text-md-on-surface-variant">监听地址</span>
+                <input v-model="ws.host" type="text" class="md-input font-mono" />
               </label>
               <label class="space-y-1">
-                <span class="text-muted-fg">端口</span>
-                <input v-model.number="ws.port" type="number" class="w-full px-2.5 py-1.5 rounded-lg bg-muted/60 border border-border font-mono tabular-nums" />
+                <span class="md-label-medium text-md-on-surface-variant">端口</span>
+                <input v-model.number="ws.port" type="number" class="md-input font-mono tabular-nums" />
               </label>
               <label class="space-y-1">
-                <span class="text-muted-fg">路径</span>
-                <input v-model="ws.path" type="text" class="w-full px-2.5 py-1.5 rounded-lg bg-muted/60 border border-border font-mono" />
+                <span class="md-label-medium text-md-on-surface-variant">路径</span>
+                <input v-model="ws.path" type="text" class="md-input font-mono" />
               </label>
               <label class="space-y-1">
-                <span class="text-muted-fg">连接角色</span>
-                <select v-model="ws.role" class="w-full px-2.5 py-1.5 rounded-lg bg-muted/60 border border-border">
+                <span class="md-label-medium text-md-on-surface-variant">连接角色</span>
+                <select v-model="ws.role" class="md-select">
                   <option value="Universal">Universal</option>
                   <option value="Api">API Only</option>
                   <option value="Event">Event Only</option>
@@ -414,19 +418,23 @@ onMounted(async () => {
               </label>
             </div>
 
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
               <label class="space-y-1">
-                <span class="text-muted-fg flex items-center justify-between">
+                <span class="md-label-medium text-md-on-surface-variant flex items-center justify-between">
                   <span>Access Token</span>
-                  <button type="button" class="text-primary hover:underline cursor-pointer" @click="ws.accessToken = randomHexToken()">
+                  <button
+                    type="button"
+                    class="text-md-primary hover:underline cursor-pointer"
+                    @click="ws.accessToken = randomHexToken()"
+                  >
                     生成随机
                   </button>
                 </span>
-                <input v-model="ws.accessToken" type="text" class="w-full px-2.5 py-1.5 rounded-lg bg-muted/60 border border-border font-mono" />
+                <input v-model="ws.accessToken" type="text" class="md-input font-mono" />
               </label>
               <label class="space-y-1">
-                <span class="text-muted-fg">消息格式</span>
-                <select v-model="ws.messageFormat" class="w-full px-2.5 py-1.5 rounded-lg bg-muted/60 border border-border">
+                <span class="md-label-medium text-md-on-surface-variant">消息格式</span>
+                <select v-model="ws.messageFormat" class="md-select">
                   <option value="array">消息段数组 (array)</option>
                   <option value="string">CQ 码字符串 (string)</option>
                 </select>
@@ -436,17 +444,13 @@ onMounted(async () => {
         </div>
 
         <!-- Tab: Reverse WS Clients -->
-        <div v-if="activeTab === 'wsClients'" class="space-y-3">
-          <div class="flex justify-between items-center">
-            <p class="text-xs text-muted-fg">
-              主动连接至 NoneBot2 / Koishi / AstrBot 等消费端反向 WebSocket 地址，断线自动重连。
+        <div v-if="activeTab === 'wsClients'" class="space-y-4">
+          <div class="flex flex-wrap justify-between items-center gap-2">
+            <p class="md-body-small text-md-on-surface-variant">
+              主动连接至 NoneBot2 / Koishi / AstrBot 等反向 WebSocket 地址，内置定时 Ping 保活与断线自动重连。
             </p>
-            <button
-              type="button"
-              class="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-medium bg-card border border-border hover:bg-accent cursor-pointer"
-              @click="addWsClient"
-            >
-              <Plus class="w-3.5 h-3.5 text-primary" />
+            <button type="button" class="md-btn-tonal !h-9" @click="addWsClient">
+              <Plus class="w-4 h-4" />
               <span>新增反向 WS</span>
             </button>
           </div>
@@ -454,41 +458,41 @@ onMounted(async () => {
           <div
             v-for="(wc, idx) in cfg.networks.wsClients"
             :key="idx"
-            class="card-elevated p-4 space-y-3"
+            class="md-card-elevated p-5 space-y-4"
           >
-            <div class="flex items-center justify-between">
-              <div class="flex items-center gap-2">
-                <input v-model="wc.enabled" type="checkbox" class="accent-primary w-4 h-4 cursor-pointer" />
-                <input v-model="wc.name" type="text" class="px-2 py-1 rounded-lg text-xs font-semibold bg-muted/60 border border-border" />
+            <div class="flex items-center justify-between gap-3">
+              <div class="flex items-center gap-3">
+                <input v-model="wc.enabled" type="checkbox" class="md-switch" />
+                <input v-model="wc.name" type="text" class="md-input !w-40 !py-1.5 font-medium" />
               </div>
               <button
                 type="button"
-                class="p-1.5 rounded-lg text-rose-500 hover:bg-rose-500/15 cursor-pointer"
+                class="md-icon-btn hover:!text-md-error"
                 @click="cfg.networks.wsClients.splice(idx, 1)"
               >
-                <Trash2 class="w-4 h-4" />
+                <Trash2 class="w-4.5 h-4.5" />
               </button>
             </div>
 
-            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
               <label class="sm:col-span-2 space-y-1">
-                <span class="text-muted-fg">目标 WebSocket URL</span>
-                <input v-model="wc.url" type="text" class="w-full px-2.5 py-1.5 rounded-lg bg-muted/60 border border-border font-mono" />
+                <span class="md-label-medium text-md-on-surface-variant">目标 WebSocket URL</span>
+                <input v-model="wc.url" type="text" class="md-input font-mono" />
               </label>
               <label class="space-y-1">
-                <span class="text-muted-fg">重连间隔 (ms)</span>
-                <input v-model.number="wc.reconnectIntervalMs" type="number" class="w-full px-2.5 py-1.5 rounded-lg bg-muted/60 border border-border font-mono tabular-nums" />
+                <span class="md-label-medium text-md-on-surface-variant">重连间隔 (ms)</span>
+                <input v-model.number="wc.reconnectIntervalMs" type="number" class="md-input font-mono tabular-nums" />
               </label>
             </div>
 
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
               <label class="space-y-1">
-                <span class="text-muted-fg">Access Token</span>
-                <input v-model="wc.accessToken" type="text" class="w-full px-2.5 py-1.5 rounded-lg bg-muted/60 border border-border font-mono" />
+                <span class="md-label-medium text-md-on-surface-variant">Access Token</span>
+                <input v-model="wc.accessToken" type="text" class="md-input font-mono" />
               </label>
               <label class="space-y-1">
-                <span class="text-muted-fg">消息格式</span>
-                <select v-model="wc.messageFormat" class="w-full px-2.5 py-1.5 rounded-lg bg-muted/60 border border-border">
+                <span class="md-label-medium text-md-on-surface-variant">消息格式</span>
+                <select v-model="wc.messageFormat" class="md-select">
                   <option value="array">消息段数组 (array)</option>
                   <option value="string">CQ 码字符串 (string)</option>
                 </select>
@@ -498,17 +502,13 @@ onMounted(async () => {
         </div>
 
         <!-- Tab: HTTP Webhook Clients -->
-        <div v-if="activeTab === 'httpClients'" class="space-y-3">
-          <div class="flex justify-between items-center">
-            <p class="text-xs text-muted-fg">
-              通过 HTTP POST 推送事件（附带 <code class="font-mono">X-Signature: sha1=...</code> HMAC 签名），并支持响应体快速操作。
+        <div v-if="activeTab === 'httpClients'" class="space-y-4">
+          <div class="flex flex-wrap justify-between items-center gap-2">
+            <p class="md-body-small text-md-on-surface-variant">
+              通过 HTTP POST 推送事件（附带 <code class="font-mono">X-Signature: sha1=...</code> HMAC 签名），并支持响应 JSON 快速操作。
             </p>
-            <button
-              type="button"
-              class="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-medium bg-card border border-border hover:bg-accent cursor-pointer"
-              @click="addHttpClient"
-            >
-              <Plus class="w-3.5 h-3.5 text-primary" />
+            <button type="button" class="md-btn-tonal !h-9" @click="addHttpClient">
+              <Plus class="w-4 h-4" />
               <span>新增 Webhook</span>
             </button>
           </div>
@@ -516,41 +516,41 @@ onMounted(async () => {
           <div
             v-for="(hc, idx) in cfg.networks.httpClients"
             :key="idx"
-            class="card-elevated p-4 space-y-3"
+            class="md-card-elevated p-5 space-y-4"
           >
-            <div class="flex items-center justify-between">
-              <div class="flex items-center gap-2">
-                <input v-model="hc.enabled" type="checkbox" class="accent-primary w-4 h-4 cursor-pointer" />
-                <input v-model="hc.name" type="text" class="px-2 py-1 rounded-lg text-xs font-semibold bg-muted/60 border border-border" />
+            <div class="flex items-center justify-between gap-3">
+              <div class="flex items-center gap-3">
+                <input v-model="hc.enabled" type="checkbox" class="md-switch" />
+                <input v-model="hc.name" type="text" class="md-input !w-40 !py-1.5 font-medium" />
               </div>
               <button
                 type="button"
-                class="p-1.5 rounded-lg text-rose-500 hover:bg-rose-500/15 cursor-pointer"
+                class="md-icon-btn hover:!text-md-error"
                 @click="cfg.networks.httpClients.splice(idx, 1)"
               >
-                <Trash2 class="w-4 h-4" />
+                <Trash2 class="w-4.5 h-4.5" />
               </button>
             </div>
 
-            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
               <label class="sm:col-span-2 space-y-1">
-                <span class="text-muted-fg">上报目标 URL</span>
-                <input v-model="hc.url" type="text" class="w-full px-2.5 py-1.5 rounded-lg bg-muted/60 border border-border font-mono" />
+                <span class="md-label-medium text-md-on-surface-variant">上报目标 URL</span>
+                <input v-model="hc.url" type="text" class="md-input font-mono" />
               </label>
               <label class="space-y-1">
-                <span class="text-muted-fg">超时 (ms)</span>
-                <input v-model.number="hc.timeoutMs" type="number" class="w-full px-2.5 py-1.5 rounded-lg bg-muted/60 border border-border font-mono tabular-nums" />
+                <span class="md-label-medium text-md-on-surface-variant">超时时间 (ms)</span>
+                <input v-model.number="hc.timeoutMs" type="number" class="md-input font-mono tabular-nums" />
               </label>
             </div>
 
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
               <label class="space-y-1">
-                <span class="text-muted-fg">HMAC Secret (Access Token)</span>
-                <input v-model="hc.accessToken" type="text" class="w-full px-2.5 py-1.5 rounded-lg bg-muted/60 border border-border font-mono" />
+                <span class="md-label-medium text-md-on-surface-variant">HMAC Secret (Access Token)</span>
+                <input v-model="hc.accessToken" type="text" class="md-input font-mono" />
               </label>
               <label class="space-y-1">
-                <span class="text-muted-fg">消息格式</span>
-                <select v-model="hc.messageFormat" class="w-full px-2.5 py-1.5 rounded-lg bg-muted/60 border border-border">
+                <span class="md-label-medium text-md-on-surface-variant">消息格式</span>
+                <select v-model="hc.messageFormat" class="md-select">
                   <option value="array">消息段数组 (array)</option>
                   <option value="string">CQ 码字符串 (string)</option>
                 </select>
@@ -560,29 +560,31 @@ onMounted(async () => {
         </div>
 
         <!-- Tab: General -->
-        <div v-if="activeTab === 'general'" class="card-elevated p-5 space-y-4 text-xs">
-          <div class="flex items-center justify-between">
+        <div v-if="activeTab === 'general'" class="md-card-elevated p-6 space-y-5">
+          <div class="flex items-center justify-between gap-4">
             <div>
-              <div class="font-semibold text-sm">内置状态自检指令</div>
-              <p class="text-muted-fg">收到匹配消息时自动回复当前机器人运行状态与消息计数</p>
+              <div class="md-title-medium">内置状态自检指令</div>
+              <p class="md-body-small text-md-on-surface-variant mt-0.5">
+                收到匹配触发词时自动回复当前机器人在线状态、运行时长与 SQLite 消息统计
+              </p>
             </div>
-            <input v-model="cfg.statusCommand.enabled" type="checkbox" class="accent-primary w-4 h-4 cursor-pointer" />
+            <input v-model="cfg.statusCommand.enabled" type="checkbox" class="md-switch" />
           </div>
 
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-border/60">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-3 border-t border-md-outline-variant/60">
             <label class="space-y-1">
-              <span class="text-muted-fg">触发词</span>
-              <input v-model="cfg.statusCommand.trigger" type="text" class="w-full px-3 py-1.5 rounded-lg bg-muted/60 border border-border font-mono" />
+              <span class="md-label-medium text-md-on-surface-variant">触发指令词</span>
+              <input v-model="cfg.statusCommand.trigger" type="text" class="md-input font-mono" />
             </label>
             <label class="space-y-1">
-              <span class="text-muted-fg">冷却时间 (秒)</span>
-              <input v-model.number="cfg.statusCommand.cooldownSeconds" type="number" class="w-full px-3 py-1.5 rounded-lg bg-muted/60 border border-border font-mono tabular-nums" />
+              <span class="md-label-medium text-md-on-surface-variant">触发冷却时间 (秒)</span>
+              <input v-model.number="cfg.statusCommand.cooldownSeconds" type="number" class="md-input font-mono tabular-nums" />
             </label>
           </div>
 
-          <label class="inline-flex items-center gap-2 cursor-pointer">
-            <input v-model="cfg.statusCommand.swallow" type="checkbox" class="accent-primary" />
-            <span>命中状态指令后拦截该消息，不再继续向消费端上报</span>
+          <label class="flex items-center justify-between gap-4 pt-2 cursor-pointer">
+            <span class="md-body-medium">命中状态自检指令后拦截广播，不再向消费端推送该条消息</span>
+            <input v-model="cfg.statusCommand.swallow" type="checkbox" class="md-switch" />
           </label>
         </div>
       </div>
