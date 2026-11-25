@@ -1021,4 +1021,193 @@ mod tests {
         manager.shutdown_all().await;
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn test_e2e_spa_serving_and_onebot_http_pipeline() {
+        let tmp = std::env::temp_dir().join(format!("ntqq_e2e_test_{}", rand::random::<u32>()));
+        let cfg_dir = tmp.join("config");
+        let data_dir = tmp.join("data");
+        let dist_dir = tmp.join("dist");
+        fs::create_dir_all(dist_dir.join("assets")).unwrap();
+        fs::write(
+            dist_dir.join("index.html"),
+            "<!doctype html><html><head><title>SnowLagrange</title></head>\
+             <body><div id=\"app\"></div></body></html>",
+        )
+        .unwrap();
+        fs::write(dist_dir.join("assets").join("app.js"), "console.log('ok');").unwrap();
+
+        let (auth, bootstrap_pwd) = AuthService::load_or_init(&cfg_dir).unwrap();
+        let pwd = bootstrap_pwd.unwrap();
+        let manager = BotManager::new(data_dir, cfg_dir);
+        let logs = LogHub::new_standalone();
+
+        let state = Arc::new(AppState {
+            auth,
+            manager: Arc::clone(&manager),
+            logs,
+            work_dir: tmp.clone(),
+            webui_dist: dist_dir,
+            avatar_cache: DashMap::new(),
+            http_client: reqwest::Client::new(),
+        });
+        let router = build_webui_router(state);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let web_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ob_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let client = reqwest::Client::new();
+        let base = format!("http://127.0.0.1:{web_port}");
+
+        // 1. Root `/` and SPA deep route `/debug` serve built Vue index.html
+        let root_html = client
+            .get(format!("{base}/"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(root_html.contains("<div id=\"app\"></div>"));
+
+        let spa_html = client
+            .get(format!("{base}/debug"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(spa_html.contains("SnowLagrange"));
+
+        // 2. Login and create Sandbox bot
+        let login_res: Value = client
+            .post(format!("{base}/api/login"))
+            .json(&json!({ "password": pwd }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let token = login_res["token"].as_str().unwrap().to_string();
+
+        let _sb: Value = client
+            .post(format!("{base}/api/accounts/sandbox"))
+            .header("X-SnowLuma-Token", &token)
+            .json(&json!({ "uin": 10086777, "nickname": "E2EBot" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        // 3. Hot-reload OneBot v11 HTTP Server adapter via WebUI API
+        let cfg_res: Value = client
+            .post(format!("{base}/api/config/10086777"))
+            .header("X-SnowLuma-Token", &token)
+            .json(&json!({
+                "networks": {
+                    "httpServers": [{
+                        "name": "e2e-http",
+                        "enabled": true,
+                        "host": "127.0.0.1",
+                        "port": ob_port,
+                        "path": "/",
+                        "enableWebSocket": false,
+                        "enableSse": true,
+                        "maxPayloadBytes": 10485760,
+                        "accessToken": "ob_secret_123",
+                        "messageFormat": "array",
+                        "reportSelfMessage": false
+                    }],
+                    "httpClients": [],
+                    "wsServers": [],
+                    "wsClients": []
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cfg_res["applied"], true);
+
+        // 4. Call live OneBot v11 HTTP endpoint (`send_group_msg` + `get_msg`)
+        let ob_base = format!("http://127.0.0.1:{ob_port}");
+        let send_res: Value = client
+            .post(format!("{ob_base}/send_group_msg"))
+            .header("Authorization", "Bearer ob_secret_123")
+            .json(&json!({
+                "group_id": 888_001,
+                "message": "[CQ:at,qq=20001] 端到端联调消息"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(send_res["retcode"], 0);
+        let msg_id = send_res["data"]["message_id"].as_i64().unwrap();
+
+        let get_res: Value = client
+            .post(format!("{ob_base}/get_msg"))
+            .header("Authorization", "Bearer ob_secret_123")
+            .json(&json!({ "message_id": msg_id }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(get_res["retcode"], 0);
+        assert_eq!(get_res["data"]["group_id"], 888_001);
+
+        // 5. Simulate incoming group event and verify history storage
+        let sim_res: Value = client
+            .post(format!("{base}/api/debug/simulate-event"))
+            .header("X-SnowLuma-Token", &token)
+            .json(&json!({
+                "uin": "10086777",
+                "messageType": "group",
+                "groupId": 888_001,
+                "senderId": 20001,
+                "senderName": "Alice",
+                "text": "收到请回答"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sim_res["success"], true);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let hist_res: Value = client
+            .post(format!("{ob_base}/get_group_msg_history"))
+            .header("Authorization", "Bearer ob_secret_123")
+            .json(&json!({ "group_id": 888_001, "count": 10 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(hist_res["retcode"], 0);
+        assert!(hist_res["data"]["messages"].as_array().unwrap().len() >= 2);
+
+        manager.shutdown_all().await;
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
