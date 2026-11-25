@@ -3,7 +3,7 @@
 基于纯 Rust 异步架构实现的 **NTQQ 协议机器人运行时 + OneBot v11 标准网关 + Vue 3 现代化 Web 管理界面**。
 
 - **协议核心参照 [LagrangeDev/Lagrange.Core](https://github.com/LagrangeDev/Lagrange.Core) (`v2`)**：完整实现 QQ 16 轮大端 TEA 密码、Secp192K1 / Prime256V1 ECDH 密钥协商、AES-256-GCM 负载加解密、Service / SSO / OIDB 三层二进制封包、WtLogin 扫码与快速重连、消息收发/撤回/合并转发，以及 NTV2 RichMedia + BDH Highway 多媒体上传下载。
-- **OneBot 运行时与 Web 控制台参照 [TomyJan/SnowLuma](https://github.com/TomyJan/SnowLuma)**：实现 SHA-1 确定性有符号 32 位 `message_id`、CQ 码与消息段数组双向编解码、SQLite WAL 消息/媒体/表情回应持久化、四大网络适配器热重载，以及采用雪琉紫（`#8561bd`）`oklab` 配色体系的 Vue 3 管理控制台。
+- **OneBot 运行时参照 [TomyJan/SnowLuma](https://github.com/TomyJan/SnowLuma)，Web 控制台遵循 Google Material Design 3（Material You）规范**：实现 SHA-1 确定性有符号 32 位 `message_id`、CQ 码与消息段数组双向编解码、SQLite WAL 消息/媒体/表情回应持久化、四大网络适配器热重载，以及支持任意种子色动态 OKLCH 色调派生、5 级 `Surface Container` 容器层级与自适应 `Navigation Rail` / `Navigation Drawer` / `Bottom Bar` 的 Vue 3 Material 3 管理控制台。
 
 ---
 
@@ -56,17 +56,18 @@ ntqq_protocol_rs/
   - **消息与多媒体**：`send_private_msg`、`send_group_msg`、`send_msg`、`delete_msg`、`get_msg`、`get_group_msg_history`、`get_friend_msg_history`、`get_forward_msg`、`send_group_forward_msg`、`send_private_forward_msg`、`send_forward_msg`、`get_image`、`get_record`、`set_msg_emoji_like`
   - **联系人与群组管理**：`get_friend_list`、`get_stranger_info`、`send_like`、`friend_poke`、`get_group_info`、`get_group_list`、`get_group_member_info`、`get_group_member_list`、`group_poke`、`set_group_kick`、`set_group_ban`、`set_group_whole_ban`、`set_group_admin`、`set_group_card`、`set_group_name`、`set_group_leave`、`set_group_special_title`、`set_friend_add_request`、`set_group_add_request`
 
-### 2. Vue 3 Web 管理控制台
-- **总览看板 (`/`)**：实时展示在线账号数、适配器状态、主机 CPU/内存负载与进程 RSS，空状态下支持一键创建本地沙盒测试机器人。
-- **账号实例 (`/accounts`)**：支持 `Linux` / `MacOs` / `Windows` 协议扫码登录（SSE 实时更新二维码状态），以及离线可用的沙盒机器人创建、上下线与凭据清理。
-- **节点配置 (`/config`)**：按账号独立管理 HTTP / 正反向 WS / Webhook 节点参数、随机 Token 生成与内置状态自检指令（默认 `#sl`）。
-- **实时日志 (`/logs`)**：支持按 `TRACE` ~ `ERROR` 级别动态调节服务端采集等级、关键字过滤、自动跟随与 `.log` 文件导出。
+### 2. Vue 3 Web 管理控制台（Google Material Design 3）
+- **Material You 动态色彩与自适应导航**：默认采用 Google 蓝（`#0b57d0`）种子色，实时派生 `Primary`、`Secondary`、`Tertiary` 与 5 级 `Surface Container` 明暗/OLED 令牌；桌面端支持紧凑型 `Navigation Rail`（`56×32px` 胶囊指示器 + `FAB`）与展开式 `Navigation Drawer` 一键切换，移动端自动切换为底部 `Navigation Bar`。
+- **总览看板 (`/`)**：实时展示在线账号数、适配器状态、主机 CPU/内存线性进度条与进程 RSS，空状态下支持一键创建本地沙盒测试机器人。
+- **账号实例 (`/accounts`)**：支持 `Linux` / `MacOs` / `Windows` 协议扫码登录（`28px` 圆角 MD3 模态框 + `Segmented Button` + SSE 实时状态更新），以及离线可用的沙盒机器人创建、上下线与凭据清理。
+- **节点配置 (`/config`)**：采用 MD3 `Primary Tabs` 与 `52×32px` 原生感 `Switch` 开关，按账号独立热重载 HTTP / 正反向 WS / Webhook 节点参数、随机 Token 生成与内置状态自检指令（默认 `#sl`）。
+- **实时日志 (`/logs`)**：支持按 `TRACE` ~ `ERROR` 多选 `Filter Chips` 过滤、动态调节服务端采集等级、自动跟随与 `.log` 文件导出。
 - **四合一调试台 (`/debug`)**：
-  1. **动作测试台**：根据后端元数据自动渲染表单（自动拉取群组与好友下拉列表），支持切换原始 JSON 并测量耗时。
-  2. **可视化消息构建器**：零手写 JSON/CQ 码编排文本、图片（支持本地拖拽上传）、语音、短视频、`@`提及、QQ 表情、回复与合并转发节点。
+  1. **动作测试台**：根据后端元数据自动渲染表单（自动拉取群组与好友下拉列表，`bool` 参数自动渲染为 MD3 `Switch`），支持切换原始 JSON 并测量耗时。
+  2. **可视化消息构建器**：零手写 JSON/CQ 码编排文本、图片/语音/视频（内置本地文件一键上传填充 `file://`）、`@`提及、QQ 表情、回复与合并转发节点。
   3. **实时活动抓包**：通过 `/api/debug/stream` 实时捕获所有出入站 OneBot 事件与动作调用，内置「模拟收到群消息」按钮便于联调。
   4. **API 浏览器**：按分类检索所有支持的 OneBot 动作签名与参数说明，一键跳转至测试台。
-- **系统设置 (`/settings`)**：明暗/OLED 主题与 8 种强调色持久化、管理员密码强度校验修改、TOTP 双因素认证（含二维码与一次性恢复码）、Lagrange Sign 网关地址配置与 SQLite 分表清理。
+- **系统设置 (`/settings`)**：Material You 种子色工作台（8 组预设 + 自定义取色器 + 色调实时预览）、管理员密码强度校验修改、TOTP 双因素认证（含二维码与一次性恢复码）、Lagrange Sign 网关地址实时同步与 SQLite 分表清理。
 
 ---
 
