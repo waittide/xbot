@@ -1,0 +1,35 @@
+[workspace]
+members = ["crates/ntqq-core"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+adler2 = "2"
+aes-gcm = "0.10"
+async-trait = "0.1"
+flate2 = "1"
+hex = "0.4"
+md-5 = "0.10"
+num-bigint = "0.4"
+num-integer = "0.1"
+num-traits = "0.2"
+prost = "0.13"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+thiserror = "2"
+tracing = "0.1"
+
+[package]
+name = "ntqq_protocol_rs"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ntqq-core = { path = "crates/ntqq-core" }
