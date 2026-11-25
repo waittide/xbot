@@ -1,0 +1,190 @@
+export interface UiAppearance {
+  mode: 'system' | 'light' | 'dark'
+  accent: string
+  pureBlack: boolean
+  sidebarPinned: boolean
+}
+
+export interface AccountSummary {
+  uin: string
+  nickname: string
+  status: 'online' | 'offline' | 'error' | string
+  mode: 'ntqq' | 'sandbox' | string
+  deviceName: string
+  protocol: string
+  autoLogin: boolean
+  hasKeystore: boolean
+  lastError?: string
+}
+
+export interface AdapterRuntimeStatus {
+  name: string
+  kind: 'httpServers' | 'httpClients' | 'wsServers' | 'wsClients' | string
+  status: 'ok' | 'warn' | 'down' | 'disabled' | string
+  detail: string
+  lastError?: string
+  lastErrorAt?: number
+}
+
+export interface ConnectionSummary {
+  uin: string
+  nickname: string
+  adapters: AdapterRuntimeStatus[]
+}
+
+export interface QrLoginSession {
+  sessionId: string
+  protocol: string
+  state: 'waiting_scan' | 'scanned' | 'confirmed' | 'expired' | 'canceled' | 'error' | string
+  qrUrl: string
+  qrSvg: string
+  qrPngBase64?: string
+  uin?: string
+  error?: string
+}
+
+export interface HttpServerConfig {
+  name: string
+  enabled: boolean
+  host: string
+  port: number
+  path: string
+  enableWebSocket: boolean
+  enableSse: boolean
+  maxPayloadBytes: number
+  accessToken: string
+  messageFormat: 'array' | 'string'
+  reportSelfMessage: boolean
+}
+
+export interface HttpClientConfig {
+  name: string
+  enabled: boolean
+  url: string
+  timeoutMs: number
+  accessToken: string
+  messageFormat: 'array' | 'string'
+  reportSelfMessage: boolean
+}
+
+export interface WsServerConfig {
+  name: string
+  enabled: boolean
+  host: string
+  port: number
+  path: string
+  role: 'Universal' | 'Api' | 'Event'
+  maxPayloadBytes: number
+  accessToken: string
+  messageFormat: 'array' | 'string'
+  reportSelfMessage: boolean
+}
+
+export interface WsClientConfig {
+  name: string
+  enabled: boolean
+  url: string
+  role: 'Universal' | 'Api' | 'Event'
+  reconnectIntervalMs: number
+  maxPayloadBytes: number
+  accessToken: string
+  messageFormat: 'array' | 'string'
+  reportSelfMessage: boolean
+}
+
+export interface OneBotConfig {
+  networks: {
+    httpServers: HttpServerConfig[]
+    httpClients: HttpClientConfig[]
+    wsServers: WsServerConfig[]
+    wsClients: WsClientConfig[]
+  }
+  statusCommand: {
+    enabled: boolean
+    swallow: boolean
+    cooldownSeconds: number
+    trigger: string
+  }
+  historySync: {
+    enabled: boolean
+  }
+}
+
+export interface LogEntry {
+  id: number
+  time: string
+  level: 'trace' | 'debug' | 'info' | 'warn' | 'error' | string
+  uin?: string
+  scope: string
+  message: string
+  line: string
+}
+
+export interface ActionParamMeta {
+  name: string
+  type: string
+  required: boolean
+  role?: string
+  desc: string
+}
+
+export interface ActionMeta {
+  name: string
+  aliases: string[]
+  category: string
+  summary: string
+  readOnly: boolean
+  stream: boolean
+  returns: string
+  params: ActionParamMeta[]
+}
+
+export interface OneBotSegment {
+  type: string
+  data: Record<string, unknown>
+}
+
+export interface SystemSnapshot {
+  hostname: string
+  platform: string
+  arch: string
+  distro: string
+  uptime: number
+  processUptime: number
+  cpu: {
+    model: string
+    cores: number
+    loadAvg: [number, number, number]
+    usagePercent: number
+  }
+  memory: {
+    total: number
+    used: number
+    free: number
+    usagePercent: number
+  }
+  runtime: {
+    pid: number
+    rssBytes: number
+    rustVersion: string
+  }
+}
+
+export interface StorageSnapshot {
+  totals: {
+    managedBytes: number
+    accountDataBytes: number
+    temporaryBytes: number
+    logsBytes: number
+  }
+  accounts: Array<{
+    uin: string
+    nickname: string
+    online: boolean
+    totalBytes: number
+    messagesBytes: number
+    mediaBytes: number
+    reactionsBytes: number
+    messageCount: number
+  }>
+}

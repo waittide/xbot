@@ -1,0 +1,69 @@
+@import "tailwindcss";
+
+:root {
+  --primary: #8561bd;
+  --primary-fg: #ffffff;
+  --surface-bg: color-mix(in oklab, var(--primary) 1.5%, oklch(98.8% 0 0));
+  --surface-sidebar: color-mix(in oklab, var(--primary) 4.5%, oklch(96.2% 0 0));
+  --surface-card: oklch(100% 0 0);
+  --surface-muted: color-mix(in oklab, var(--primary) 3.2%, oklch(95.5% 0 0));
+  --surface-accent: color-mix(in oklab, var(--primary) 9%, oklch(95.5% 0 0));
+  --border-subtle: color-mix(in oklab, var(--primary) 6%, oklch(90.5% 0 0));
+  --text-main: oklch(20% 0.015 285);
+  --text-muted: oklch(50% 0.015 285);
+}
+
+html.dark {
+  --surface-bg: color-mix(in oklab, var(--primary) 2.2%, oklch(15.5% 0 0));
+  --surface-sidebar: color-mix(in oklab, var(--primary) 3.2%, oklch(13% 0 0));
+  --surface-card: color-mix(in oklab, var(--primary) 2.8%, oklch(19.2% 0 0));
+  --surface-muted: color-mix(in oklab, var(--primary) 4.2%, oklch(23.5% 0 0));
+  --surface-accent: color-mix(in oklab, var(--primary) 12%, oklch(25% 0 0));
+  --border-subtle: color-mix(in oklab, var(--primary) 8%, oklch(100% 0 0 / 12%));
+  --text-main: oklch(95% 0.008 285);
+  --text-muted: oklch(68% 0.012 285);
+}
+
+html.dark.oled {
+  --surface-bg: #000000;
+  --surface-sidebar: #050507;
+  --surface-card: color-mix(in oklab, var(--primary) 3%, #0d0d11);
+}
+
+@theme inline {
+  --color-primary: var(--primary);
+  --color-primary-fg: var(--primary-fg);
+  --color-background: var(--surface-bg);
+  --color-sidebar: var(--surface-sidebar);
+  --color-card: var(--surface-card);
+  --color-muted: var(--surface-muted);
+  --color-accent: var(--surface-accent);
+  --color-border: var(--border-subtle);
+  --color-foreground: var(--text-main);
+  --color-muted-fg: var(--text-muted);
+}
+
+body {
+  background-color: var(--surface-bg);
+  color: var(--text-main);
+  font-family:
+    "Inter",
+    "PingFang SC",
+    "Noto Sans SC",
+    system-ui,
+    -apple-system,
+    sans-serif;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.card-elevated {
+  background-color: var(--surface-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: 0.75rem;
+  box-shadow:
+    0 1px 2px 0 rgb(0 0 0 / 0.03),
+    0 2px 8px -2px rgb(0 0 0 / 0.04);
+}
