@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/ntqq-core", "crates/ntqq-onebot"]
+members = ["crates/ntqq-core", "crates/ntqq-onebot", "crates/ntqq-server"]
 resolver = "2"
 
 [workspace.package]
@@ -12,6 +12,7 @@ aes-gcm = "0.10"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws", "macros"] }
 base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
 dashmap = "6"
 flate2 = "1"
 futures-util = "0.3"
@@ -26,6 +27,7 @@ qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+scrypt = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.10"
@@ -35,7 +37,9 @@ thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+tower-http = { version = "0.6", features = ["cors", "fs", "limit"] }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [package]
 name = "ntqq_protocol_rs"
@@ -43,4 +47,5 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-ntqq-core = { path = "crates/ntqq-core" }
+ntqq-server = { path = "crates/ntqq-server" }
+tokio.workspace = true
