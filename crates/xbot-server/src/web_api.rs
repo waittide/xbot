@@ -500,8 +500,9 @@ fn qq_domain_err_status(err: &DomainError) -> StatusCode {
     match err {
         DomainError::InvalidInput { .. } => StatusCode::BAD_REQUEST,
         DomainError::NotFound(_) => StatusCode::NOT_FOUND,
-        DomainError::Protocol(_) | DomainError::Offline(_) => StatusCode::BAD_GATEWAY,
-        DomainError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        DomainError::Protocol(_) | DomainError::Offline(_) | DomainError::Storage(_) => {
+            StatusCode::BAD_GATEWAY
+        }
         DomainError::NotImplemented(_) | DomainError::UnsupportedOperation(_) => {
             StatusCode::NOT_IMPLEMENTED
         }
@@ -1772,6 +1773,341 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(blocked_login.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        orchestrator.shutdown_all().await;
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_qq_protocol_session_mounting_remount_and_login_endpoints() {
+        use xbot_adapter_sandbox::SandboxSession;
+        use xbot_domain::ProtocolSession;
+
+        let tmp = std::env::temp_dir().join(format!("xbot_qq_api_test_{}", rand::random::<u32>()));
+        let cfg_dir = tmp.join("config");
+        let data_dir = tmp.join("data");
+        let dist_dir = tmp.join("web_dist");
+        fs::create_dir_all(&dist_dir).unwrap();
+
+        // Pick a local closed port so MSF connect failures return immediately without external network I/O
+        let closed_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_msf_addr = closed_probe.local_addr().unwrap().to_string();
+        drop(closed_probe);
+
+        let (auth, bootstrap_pwd) = AuthService::load_or_init(&cfg_dir).unwrap();
+        let pwd = bootstrap_pwd.unwrap();
+
+        let registry = ProtocolRegistry::new();
+        registry.register(SandboxProtocolFactory);
+        registry.register(QqProtocolFactory::new(data_dir.clone()));
+
+        let qq_login = QqLoginManager::with_options(
+            data_dir.clone(),
+            Duration::from_secs(300),
+            32,
+            Some(closed_msf_addr),
+            None,
+        );
+        let repo = Arc::new(FileAccountRepository::new(data_dir, cfg_dir));
+        let orchestrator = BotOrchestrator::new(repo, registry);
+        let logs = LogHub::new_standalone();
+
+        let state = Arc::new(WebAppState {
+            auth,
+            orchestrator: Arc::clone(&orchestrator),
+            qq_login,
+            logs,
+            work_dir: tmp.clone(),
+            web_dist: dist_dir,
+            avatar_cache: DashMap::new(),
+            http_client: reqwest::Client::new(),
+        });
+        let router = build_web_router(Arc::clone(&state));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let web_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let ob_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ob_port = ob_probe.local_addr().unwrap().port();
+        drop(ob_probe);
+
+        let client = reqwest::Client::new();
+        let base = format!("http://127.0.0.1:{web_port}");
+
+        // 1. Login and verify /api/protocols advertises qq (implemented: true) with expected fields
+        let login_res: Value = client
+            .post(format!("{base}/api/login"))
+            .json(&json!({ "password": pwd }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let token = login_res["token"].as_str().unwrap().to_string();
+
+        let protos: Value = client
+            .get(format!("{base}/api/protocols"))
+            .header("X-XBot-Token", &token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let qq_desc = protos["list"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "qq")
+            .expect("qq protocol registered");
+        assert_eq!(qq_desc["implemented"], true);
+        assert_eq!(qq_desc["displayName"], "QQ (NTQQ Linux/PC)");
+        assert_eq!(qq_desc["badge"], "Linux / PC");
+        let field_keys: Vec<&str> = qq_desc["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["key"].as_str())
+            .collect();
+        assert_eq!(
+            field_keys,
+            vec!["subProtocol", "signServerUrl", "deviceName"]
+        );
+
+        // 2. Verify must_change_password blocks mutating QQ login routes with 403 Forbidden
+        let blocked_qr = client
+            .post(format!("{base}/api/accounts/qq/qrcode/start"))
+            .header("X-XBot-Token", &token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked_qr.status(), StatusCode::FORBIDDEN);
+
+        // Unlock by updating initial admin password
+        let chg = client
+            .post(format!("{base}/api/auth/change-password"))
+            .header("X-XBot-Token", &token)
+            .json(&json!({
+                "oldPassword": pwd,
+                "newPassword": "QqIntegrationPwd#2026"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(chg.status(), StatusCode::OK);
+
+        // 3. Verify invalid inputs & missing/unreachable QR and password login sessions return clean errors
+        let bad_qr_id = client
+            .post(format!("{base}/api/accounts/qq/qrcode/start"))
+            .header("X-XBot-Token", &token)
+            .json(&json!({ "botId": -1 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_qr_id.status(), StatusCode::BAD_REQUEST);
+        let bad_qr_json: Value = bad_qr_id.json().await.unwrap();
+        assert_eq!(bad_qr_json["success"], false);
+
+        let unreach_qr = client
+            .post(format!("{base}/api/accounts/qq/qrcode/start"))
+            .header("X-XBot-Token", &token)
+            .json(&json!({ "subProtocol": "Linux" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unreach_qr.status(), StatusCode::BAD_GATEWAY);
+        let unreach_qr_json: Value = unreach_qr.json().await.unwrap();
+        assert_eq!(unreach_qr_json["success"], false);
+
+        let missing_qr = client
+            .get(format!("{base}/api/accounts/qq/qrcode/missing_qr_sid"))
+            .header("X-XBot-Token", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_qr.status(), StatusCode::NOT_FOUND);
+        let missing_qr_json: Value = missing_qr.json().await.unwrap();
+        assert_eq!(missing_qr_json["success"], false);
+        assert_eq!(missing_qr_json["sessionId"], "missing_qr_sid");
+        assert_eq!(missing_qr_json["state"], "error");
+
+        let bad_pwd = client
+            .post(format!("{base}/api/accounts/qq/password/start"))
+            .header("X-XBot-Token", &token)
+            .json(&json!({ "uin": 0, "password": "" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_pwd.status(), StatusCode::BAD_REQUEST);
+        let bad_pwd_json: Value = bad_pwd.json().await.unwrap();
+        assert_eq!(bad_pwd_json["success"], false);
+        assert_eq!(bad_pwd_json["state"], "failed");
+
+        let empty_captcha = client
+            .post(format!(
+                "{base}/api/accounts/qq/password/missing_pwd_sid/captcha"
+            ))
+            .header("X-XBot-Token", &token)
+            .json(&json!({ "ticket": "", "randStr": "@abc" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(empty_captcha.status(), StatusCode::BAD_REQUEST);
+
+        let missing_captcha = client
+            .post(format!(
+                "{base}/api/accounts/qq/password/missing_pwd_sid/captcha"
+            ))
+            .header("X-XBot-Token", &token)
+            .json(&json!({ "ticket": "t_123", "randStr": "@abc" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_captcha.status(), StatusCode::NOT_FOUND);
+        let missing_captcha_json: Value = missing_captcha.json().await.unwrap();
+        assert_eq!(missing_captcha_json["success"], false);
+        assert_eq!(missing_captcha_json["state"], "failed");
+
+        let missing_poll = client
+            .get(format!(
+                "{base}/api/accounts/qq/password/missing_pwd_sid/poll"
+            ))
+            .header("X-XBot-Token", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_poll.status(), StatusCode::NOT_FOUND);
+        let missing_poll_json: Value = missing_poll.json().await.unwrap();
+        assert_eq!(missing_poll_json["success"], false);
+        assert_eq!(missing_poll_json["state"], "failed");
+
+        // 4. Verify mount_authenticated_session mounts & re-mounts while preserving OneBot gateway config
+        let sess1 = SandboxSession::new(600_123_456, "QQ-Initial".to_string(), 888_001);
+        sess1.connect().await.unwrap();
+        let mounted = orchestrator
+            .mount_authenticated_session(
+                600_123_456,
+                "QQ-Initial".to_string(),
+                "qq".to_string(),
+                true,
+                json!({ "subProtocol": "Linux", "deviceName": "XBot-Linux" }),
+                sess1.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mounted.bot_id, "600123456");
+        assert_eq!(mounted.status, "online");
+        assert_eq!(mounted.protocol, "qq");
+        assert!(mounted.protocol_implemented);
+
+        let cfg_res: Value = client
+            .post(format!("{base}/api/config/600123456"))
+            .header("X-XBot-Token", &token)
+            .json(&json!({
+                "networks": {
+                    "httpServers": [{
+                        "name": "qq-ob-http",
+                        "enabled": true,
+                        "host": "127.0.0.1",
+                        "port": ob_port,
+                        "path": "/",
+                        "enableWebSocket": false,
+                        "enableSse": false,
+                        "maxPayloadBytes": 1048576,
+                        "accessToken": "qq_remount_secret",
+                        "messageFormat": "array",
+                        "reportSelfMessage": false
+                    }],
+                    "httpClients": [],
+                    "wsServers": [],
+                    "wsClients": []
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cfg_res["applied"], true);
+
+        let ob_base = format!("http://127.0.0.1:{ob_port}");
+        let info1: Value = client
+            .post(format!("{ob_base}/get_login_info"))
+            .bearer_auth("qq_remount_secret")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(info1["retcode"], 0);
+        assert_eq!(info1["data"]["nickname"], "QQ-Initial");
+
+        // Re-mount a refreshed session on the same bot_id and verify old session shuts down while OneBot config stays live
+        let sess2 = SandboxSession::new(600_123_456, "QQ-ReloggedIn".to_string(), 888_001);
+        sess2.connect().await.unwrap();
+        let remounted = orchestrator
+            .mount_authenticated_session(
+                600_123_456,
+                "QQ-ReloggedIn".to_string(),
+                "qq".to_string(),
+                true,
+                json!({ "subProtocol": "MacOs", "deviceName": "XBot-MacOs" }),
+                sess2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(remounted.status, "online");
+        assert_eq!(remounted.nickname, "QQ-ReloggedIn");
+        assert!(!sess1.is_online());
+
+        let info2: Value = client
+            .post(format!("{ob_base}/get_login_info"))
+            .bearer_auth("qq_remount_secret")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(info2["retcode"], 0);
+        assert_eq!(info2["data"]["nickname"], "QQ-ReloggedIn");
+
+        // 5. Verify cached raster avatar response on /avatar/{id}
+        state.avatar_cache.insert(
+            "600123456".to_string(),
+            ("image/jpeg".to_string(), vec![0xff, 0xd8, 0xff, 0xd9]),
+        );
+        let cached_av = client
+            .get(format!("{base}/avatar/600123456"))
+            .header("X-XBot-Token", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cached_av.status(), StatusCode::OK);
+        assert_eq!(
+            cached_av
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            cached_av.bytes().await.unwrap().as_ref(),
+            &[0xff, 0xd8, 0xff, 0xd9]
+        );
 
         orchestrator.shutdown_all().await;
         let _ = fs::remove_dir_all(&tmp);
