@@ -102,8 +102,8 @@ impl BotAppInfo {
             os: "Linux".to_string(),
             kernel: "Linux".to_string(),
             vendor_os: "linux".to_string(),
-            qua: "V1_LNX_NQ_3.2.26_46494_GW_B".to_string(),
-            current_version: "3.2.26-46494".to_string(),
+            qua: "V1_LNX_NQ_3.2.35_54395_GW_B".to_string(),
+            current_version: "3.2.35-54395".to_string(),
             pt_version: "2.0.0".to_string(),
             sso_version: 19,
             package_name: "com.tencent.qq".to_string(),
@@ -116,8 +116,8 @@ impl BotAppInfo {
                 main_sig_map: MAIN_SIG_MAP_PC,
             },
             app_id: 1_600_001_615,
-            sub_app_id: 537_345_891,
-            app_client_version: 46_494,
+            sub_app_id: 537_391_511,
+            app_client_version: 54_395,
         }
     }
 
@@ -190,6 +190,85 @@ impl BotAppInfo {
             app_id: 16,
             sub_app_id: 537_275_636,
             app_client_version: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotAppInfoOverride {
+    pub os: Option<String>,
+    pub vendor_os: Option<String>,
+    pub kernel: Option<String>,
+    pub qua: Option<String>,
+    pub current_version: Option<String>,
+    pub pt_version: Option<String>,
+    pub sso_version: Option<i32>,
+    pub package_name: Option<String>,
+    pub wt_login_sdk: Option<String>,
+    pub misc_bit_map: Option<u32>,
+    pub sub_sig_map: Option<u32>,
+    pub main_sig_map: Option<u32>,
+    pub app_id: Option<i32>,
+    pub sub_app_id: Option<i32>,
+    pub app_client_version: Option<u16>,
+}
+
+impl BotAppInfoOverride {
+    pub fn has_meaningful_fields(&self) -> bool {
+        self.current_version.is_some()
+            || self.app_client_version.is_some()
+            || self.sub_app_id.is_some()
+            || self.qua.is_some()
+            || self.app_id.is_some()
+            || self.pt_version.is_some()
+            || self.sso_version.is_some()
+    }
+
+    pub fn apply_to(&self, target: &mut BotAppInfo) {
+        if let Some(v) = self.os.as_deref().filter(|s| !s.is_empty()) {
+            target.os = v.to_string();
+        }
+        if let Some(v) = self.vendor_os.as_deref().filter(|s| !s.is_empty()) {
+            target.vendor_os = v.to_string();
+        }
+        if let Some(v) = self.kernel.as_deref().filter(|s| !s.is_empty()) {
+            target.kernel = v.to_string();
+        }
+        if let Some(v) = self.qua.as_deref().filter(|s| !s.is_empty()) {
+            target.qua = v.to_string();
+        }
+        if let Some(v) = self.current_version.as_deref().filter(|s| !s.is_empty()) {
+            target.current_version = v.to_string();
+        }
+        if let Some(v) = self.pt_version.as_deref().filter(|s| !s.is_empty()) {
+            target.pt_version = v.to_string();
+        }
+        if let Some(v) = self.sso_version.filter(|&n| n > 0) {
+            target.sso_version = v;
+        }
+        if let Some(v) = self.package_name.as_deref().filter(|s| !s.is_empty()) {
+            target.package_name = v.to_string();
+        }
+        if let Some(v) = self.wt_login_sdk.as_deref().filter(|s| !s.is_empty()) {
+            target.sdk_info.sdk_version = v.to_string();
+        }
+        if let Some(v) = self.misc_bit_map {
+            target.sdk_info.misc_bit_map = v;
+        }
+        if let Some(v) = self.sub_sig_map {
+            target.sdk_info.sub_sig_map = v;
+        }
+        if let Some(v) = self.main_sig_map.filter(|&n| n > 0) {
+            target.sdk_info.main_sig_map = v;
+        }
+        if let Some(v) = self.app_id.filter(|&n| n > 0) {
+            target.app_id = v;
+        }
+        if let Some(v) = self.sub_app_id.filter(|&n| n > 0) {
+            target.sub_app_id = v;
+        }
+        if let Some(v) = self.app_client_version.filter(|&n| n > 0) {
+            target.app_client_version = v;
         }
     }
 }

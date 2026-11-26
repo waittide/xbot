@@ -7,7 +7,7 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::app_info::BotAppInfo;
+use crate::app_info::{BotAppInfo, BotAppInfoOverride};
 use crate::error::{NtqqError, Result};
 
 /// Default local Docker NTQQ SignServer endpoint (`ntqq-sign`).
@@ -95,6 +95,10 @@ pub trait BotSignProvider: Send + Sync {
         ctx: SignRequestContext<'_>,
     ) -> Result<Option<SsoSecureInfo>> {
         self.get_sec_sign(ctx.uin, ctx.cmd, ctx.seq, ctx.body).await
+    }
+
+    async fn fetch_app_info(&self) -> Option<BotAppInfoOverride> {
+        None
     }
 }
 
@@ -223,6 +227,169 @@ fn truncate_preview(text: &str, max_chars: usize) -> String {
         out.push_str("...");
     }
     format!(" ({out})")
+}
+
+pub fn candidate_app_info_urls(sign_url: &str) -> Vec<String> {
+    let trimmed = sign_url.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return Vec::new();
+    };
+
+    let with_path = |new_path: &str| -> String {
+        let mut u = parsed.clone();
+        u.set_query(None);
+        u.set_fragment(None);
+        u.set_path(new_path);
+        u.to_string()
+    };
+
+    let mut out = Vec::with_capacity(5);
+    let mut push_unique = |candidate: String| {
+        if !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    };
+
+    let clean_path = parsed.path().trim_end_matches('/');
+    if clean_path.ends_with("/appinfo") {
+        push_unique(with_path(clean_path));
+    } else if !clean_path.is_empty() && !clean_path.ends_with("/sec-sign") {
+        push_unique(with_path(&format!("{clean_path}/appinfo")));
+    }
+
+    if let Some((parent, _last)) = clean_path.rsplit_once('/') {
+        let sibling = if parent.is_empty() {
+            "/appinfo".to_string()
+        } else {
+            format!("{parent}/appinfo")
+        };
+        push_unique(with_path(&sibling));
+    }
+
+    push_unique(with_path("/api/sign/appinfo"));
+    push_unique(with_path("/appinfo"));
+    push_unique(with_path("/api/appinfo"));
+    out
+}
+
+fn pick_str(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
+    for k in keys {
+        if let Some(s) = obj
+            .get(*k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn pick_i64(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<i64> {
+    for k in keys {
+        if let Some(val) = obj.get(*k) {
+            if let Some(n) = val.as_i64() {
+                return Some(n);
+            }
+            if let Some(u) = val.as_u64().and_then(|u| i64::try_from(u).ok()) {
+                return Some(u);
+            }
+            if let Some(n) = val
+                .as_str()
+                .map(str::trim)
+                .and_then(|s| s.parse::<i64>().ok())
+            {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_app_info_json(root: &Value) -> Option<BotAppInfoOverride> {
+    let outer = root.as_object()?;
+    let target = outer
+        .get("data")
+        .and_then(Value::as_object)
+        .or_else(|| outer.get("value").and_then(Value::as_object))
+        .unwrap_or(outer);
+
+    let ovr = BotAppInfoOverride {
+        os: pick_str(target, &["Os", "os", "OS"]),
+        vendor_os: pick_str(target, &["VendorOs", "vendorOs", "vendor_os"]),
+        kernel: pick_str(target, &["Kernel", "kernel"]),
+        qua: pick_str(target, &["Qua", "qua", "QUA"]),
+        current_version: pick_str(
+            target,
+            &["CurrentVersion", "currentVersion", "current_version"],
+        ),
+        pt_version: pick_str(
+            target,
+            &["PtVersion", "PTVersion", "ptVersion", "pt_version"],
+        ),
+        sso_version: pick_i64(target, &["SsoVersion", "ssoVersion", "sso_version"])
+            .and_then(|n| i32::try_from(n).ok()),
+        package_name: pick_str(target, &["PackageName", "packageName", "package_name"]),
+        wt_login_sdk: pick_str(
+            target,
+            &[
+                "WtLoginSdk",
+                "wtLoginSdk",
+                "wt_login_sdk",
+                "SdkVersion",
+                "sdkVersion",
+                "sdk_version",
+            ],
+        ),
+        misc_bit_map: pick_i64(
+            target,
+            &[
+                "MiscBitmap",
+                "MiscBitMap",
+                "miscBitmap",
+                "miscBitMap",
+                "misc_bit_map",
+                "misc_bitmap",
+            ],
+        )
+        .and_then(|n| u32::try_from(n).ok()),
+        sub_sig_map: pick_i64(target, &["SubSigMap", "subSigMap", "sub_sig_map"])
+            .and_then(|n| u32::try_from(n).ok()),
+        main_sig_map: pick_i64(target, &["MainSigMap", "mainSigMap", "main_sig_map"])
+            .and_then(|n| u32::try_from(n).ok()),
+        app_id: pick_i64(target, &["AppId", "appId", "app_id"]).and_then(|n| i32::try_from(n).ok()),
+        sub_app_id: pick_i64(
+            target,
+            &[
+                "SubAppId",
+                "subAppId",
+                "sub_app_id",
+                "AppIdQrCode",
+                "appIdQrCode",
+                "app_id_qrcode",
+            ],
+        )
+        .and_then(|n| i32::try_from(n).ok()),
+        app_client_version: pick_i64(
+            target,
+            &[
+                "AppClientVersion",
+                "appClientVersion",
+                "app_client_version",
+                "BuildVersion",
+                "buildVersion",
+                "build_version",
+            ],
+        )
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|&n| n > 0),
+    };
+
+    ovr.has_meaningful_fields().then_some(ovr)
 }
 
 impl DefaultSignProvider {
@@ -463,6 +630,38 @@ impl BotSignProvider for DefaultSignProvider {
             sec_token,
             sec_extra,
         }))
+    }
+
+    async fn fetch_app_info(&self) -> Option<BotAppInfoOverride> {
+        let candidates = candidate_app_info_urls(&self.url);
+        if candidates.is_empty() {
+            return None;
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for url in candidates {
+                let mut req = self.client.get(&url).timeout(Duration::from_secs(2));
+                if let Some(tok) = &self.token {
+                    req = req.bearer_auth(tok);
+                }
+                let Ok(resp) = req.send().await else {
+                    continue;
+                };
+                if !resp.status().is_success() {
+                    continue;
+                }
+                let Ok(val) = resp.json::<Value>().await else {
+                    continue;
+                };
+                if let Some(ovr) = parse_app_info_json(&val) {
+                    return Some(ovr);
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten()
     }
 }
 

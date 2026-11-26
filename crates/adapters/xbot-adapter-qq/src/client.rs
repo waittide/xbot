@@ -14,7 +14,7 @@ use xbot_domain::{
     GroupSystemNotification, MessageElement, MessageReceipt, StrangerProfile,
 };
 
-use crate::app_info::{BotAppInfo, BotConfig};
+use crate::app_info::{BotAppInfo, BotConfig, Protocols};
 use crate::crypto::hash::gtk_csrf;
 use crate::error::{NtqqError, Result};
 use crate::frame::oidb::oidb_command_name;
@@ -69,7 +69,9 @@ fn now_secs() -> i64 {
 
 pub struct NtqqClient {
     pub config: BotConfig,
-    pub app_info: BotAppInfo,
+    pub app_info: RwLock<BotAppInfo>,
+    app_info_synced: AtomicBool,
+    app_info_sync_lock: Mutex<()>,
     pub keystore: RwLock<BotKeystore>,
     sign_provider: Arc<dyn BotSignProvider>,
     http_client: reqwest::Client,
@@ -112,7 +114,9 @@ impl NtqqClient {
 
         Arc::new(Self {
             config,
-            app_info,
+            app_info: RwLock::new(app_info),
+            app_info_synced: AtomicBool::new(false),
+            app_info_sync_lock: Mutex::new(()),
             keystore: RwLock::new(keystore),
             sign_provider,
             http_client: reqwest::Client::builder()
@@ -139,6 +143,33 @@ impl NtqqClient {
 
     pub fn http_client(&self) -> &reqwest::Client {
         &self.http_client
+    }
+
+    pub async fn app_info_snapshot(&self) -> BotAppInfo {
+        self.app_info.read().await.clone()
+    }
+
+    pub async fn ensure_app_info_synced(&self) {
+        if self.config.protocol != Protocols::Linux || self.app_info_synced.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let _guard = self.app_info_sync_lock.lock().await;
+        if self.app_info_synced.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(ovr) = self.sign_provider.fetch_app_info().await {
+            let mut info = self.app_info.write().await;
+            ovr.apply_to(&mut info);
+            tracing::info!(
+                current_version = %info.current_version,
+                app_client_version = info.app_client_version,
+                sub_app_id = info.sub_app_id,
+                qua = %info.qua,
+                "Synced Linux BotAppInfo from SignServer /appinfo"
+            );
+        }
+        self.app_info_synced.store(true, Ordering::Release);
     }
 
     pub fn emit_event(&self, event: DomainEvent) {
@@ -472,6 +503,7 @@ impl NtqqClient {
             let ks = self.keystore.read().await;
             (ks.uin, ks.guid.clone())
         };
+        let app_info = self.app_info_snapshot().await;
         let sec_info = self
             .sign_provider
             .get_sec_sign_with_context(SignRequestContext {
@@ -480,7 +512,7 @@ impl NtqqClient {
                 seq,
                 body: &body,
                 guid: &guid,
-                qua: &self.app_info.qua,
+                qua: &app_info.qua,
             })
             .await?;
 
@@ -488,7 +520,7 @@ impl NtqqClient {
             let ks = self.keystore.read().await;
             let sso = build_sso_protocol12(
                 self.config.protocol,
-                &self.app_info,
+                &app_info,
                 &ks,
                 seq,
                 command,
@@ -547,10 +579,12 @@ impl NtqqClient {
     }
 
     pub async fn fetch_qrcode(self: &Arc<Self>) -> Result<QrCodeFetchResult> {
+        self.ensure_app_info_synced().await;
         self.connect_transport().await?;
+        let app_info = self.app_info_snapshot().await;
         let req = {
             let ks = self.keystore.read().await;
-            build_trans_emp_31(&self.app_info, &ks, None)?
+            build_trans_emp_31(&app_info, &ks, None)?
         };
         let rsp = self
             .send_packet("wtlogin.trans_emp", req, EncryptType::EncryptEmpty)
@@ -563,9 +597,10 @@ impl NtqqClient {
         self: &Arc<Self>,
         data_dir: &Path,
     ) -> Result<QrCodeQueryResult> {
+        let app_info = self.app_info_snapshot().await;
         let req = {
             let ks = self.keystore.read().await;
-            build_trans_emp_12(&self.app_info, &ks)?
+            build_trans_emp_12(&app_info, &ks)?
         };
         let rsp = self
             .send_packet("wtlogin.trans_emp", req, EncryptType::EncryptEmpty)
@@ -578,7 +613,7 @@ impl NtqqClient {
         if query.state == QrCodeState::Confirmed {
             let login_req = {
                 let ks = self.keystore.read().await;
-                build_wtlogin_0810_qrcode(&self.app_info, &ks)?
+                build_wtlogin_0810_qrcode(&app_info, &ks)?
             };
             let login_rsp = self
                 .send_packet("wtlogin.login", login_req, EncryptType::EncryptEmpty)
@@ -602,6 +637,7 @@ impl NtqqClient {
         captcha: Option<&CaptchaTicket>,
         data_dir: &Path,
     ) -> Result<NtLoginOutcome> {
+        self.ensure_app_info_synced().await;
         self.connect_transport().await?;
         let has_kx = self
             .keystore
@@ -614,11 +650,12 @@ impl NtqqClient {
             self.key_exchange().await?;
         }
 
+        let app_info = self.app_info_snapshot().await;
         let req = {
             let ks = self.keystore.read().await;
             build_password_login_request(
                 self.config.protocol,
-                &self.app_info,
+                &app_info,
                 &ks,
                 password_md5,
                 captcha,
@@ -651,9 +688,11 @@ impl NtqqClient {
         succ_sig: &[u8],
         data_dir: &Path,
     ) -> Result<NtLoginOutcome> {
+        self.ensure_app_info_synced().await;
+        let app_info = self.app_info_snapshot().await;
         let req = {
             let ks = self.keystore.read().await;
-            build_new_device_login_request(self.config.protocol, &self.app_info, &ks, succ_sig)?
+            build_new_device_login_request(self.config.protocol, &app_info, &ks, succ_sig)?
         };
         let rsp = self
             .send_packet(
@@ -691,6 +730,7 @@ impl NtqqClient {
             ));
         }
 
+        self.ensure_app_info_synced().await;
         self.connect_transport().await?;
 
         if has_d2 && self.register_online(true).await.is_ok() {
@@ -703,9 +743,10 @@ impl NtqqClient {
                 return Err(e);
             }
 
+            let app_info = self.app_info_snapshot().await;
             let easy_req = {
                 let ks = self.keystore.read().await;
-                match build_easy_login_request(self.config.protocol, &self.app_info, &ks) {
+                match build_easy_login_request(self.config.protocol, &app_info, &ks) {
                     Ok(r) => r,
                     Err(e) => {
                         drop(ks);
@@ -772,9 +813,10 @@ impl NtqqClient {
     }
 
     pub async fn register_online(self: &Arc<Self>, emit_online_event: bool) -> Result<()> {
+        let app_info = self.app_info_snapshot().await;
         let req = {
             let ks = self.keystore.read().await;
-            build_sso_info_sync(self.config.protocol, &self.app_info, &ks)
+            build_sso_info_sync(self.config.protocol, &app_info, &ks)
         };
         let rsp = self
             .send_packet(
@@ -844,9 +886,10 @@ impl NtqqClient {
 
     pub async fn shutdown(&self) {
         if self.is_online() {
+            let app_info = self.app_info_snapshot().await;
             let req = {
                 let ks = self.keystore.read().await;
-                build_unregister(&self.app_info, &ks)
+                build_unregister(&app_info, &ks)
             };
             let _ = tokio::time::timeout(
                 Duration::from_secs(2),
@@ -1011,9 +1054,10 @@ impl NtqqClient {
 
         let hw = self.ensure_highway_session().await?;
         let ks = self.keystore.read().await.clone();
+        let app_info = self.app_info_snapshot().await;
         let msg_info_pb = upload_ntv2_via_highway(
             &self.http_client,
-            &self.app_info,
+            &app_info,
             &ks,
             &hw,
             (
@@ -1073,9 +1117,10 @@ impl NtqqClient {
 
             let ext =
                 build_group_file_highway_ext(ks.uin, group_id, file_name, file_bytes, &ticket);
+            let app_info = self.app_info_snapshot().await;
             let hw_ctx = HighwayUploadContext {
                 http: &self.http_client,
-                app_info: &self.app_info,
+                app_info: &app_info,
                 keystore: &ks,
                 hw_session: &hw,
             };
@@ -1145,9 +1190,10 @@ impl NtqqClient {
                 })?;
 
             let ext = build_offline_file_highway_ext(ks.uin, file_name, file_bytes, &ticket);
+            let app_info = self.app_info_snapshot().await;
             let hw_ctx = HighwayUploadContext {
                 http: &self.http_client,
-                app_info: &self.app_info,
+                app_info: &app_info,
                 keystore: &ks,
                 hw_session: &hw,
             };

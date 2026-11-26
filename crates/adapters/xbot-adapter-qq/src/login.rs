@@ -1012,13 +1012,14 @@ impl QqLoginManager {
                 uin_token,
             } => {
                 drop(password_md5);
+                let app_os = client.app_info_snapshot().await.os;
                 let (interface_url, verify_url, poll_token) = match fetch_new_device_qr(
                     client.http_client(),
                     self.new_device_qr_base_override.as_deref(),
                     uin,
                     &dev_auth_token,
                     &uin_token,
-                    &client.app_info.os,
+                    &app_os,
                     &settings.device_name,
                 )
                 .await

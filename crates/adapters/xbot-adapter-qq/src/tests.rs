@@ -1493,21 +1493,34 @@ async fn spawn_mock_http_server(new_dev_confirmed: Arc<AtomicUsize>) -> String {
                 let first_line = req_str.lines().next().unwrap_or("");
                 let body_part = req_str.split("\r\n\r\n").nth(1).unwrap_or("");
 
-                let json_body = if first_line.contains("/sign") {
-                    r#"{"value":{"sign":"01020304","token":"0506","extra":"0708"}}"#.to_string()
+                let (status_line, json_body) = if first_line.contains("appinfo") {
+                    (
+                        "HTTP/1.1 404 Not Found",
+                        r#"{"error":"not_found"}"#.to_string(),
+                    )
+                } else if first_line.contains("/sign") {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"value":{"sign":"01020304","token":"0506","extra":"0708"}}"#
+                            .to_string(),
+                    )
                 } else if body_part.contains("\"uint32_flag\":1") {
-                    r#"{"uint32_guarantee_status":0,"str_url":"https://ti.qq.com/safe/qr?str_url=MockToken*123==","ActionStatus":"OK","str_nt_succ_token":"","ErrorCode":0,"ErrorInfo":""}"#.to_string()
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"uint32_guarantee_status":0,"str_url":"https://ti.qq.com/safe/qr?str_url=MockToken*123==","ActionStatus":"OK","str_nt_succ_token":"","ErrorCode":0,"ErrorInfo":""}"#.to_string(),
+                    )
                 } else {
                     let poll_num = confirmed_counter.fetch_add(1, Ordering::SeqCst);
-                    if poll_num == 0 {
+                    let body = if poll_num == 0 {
                         r#"{"ActionStatus":"WAIT","str_nt_succ_token":"","ErrorCode":0,"ErrorInfo":""}"#.to_string()
                     } else {
                         r#"{"ActionStatus":"OK","str_nt_succ_token":"succ_token_verified_ok","ErrorCode":0,"ErrorInfo":""}"#.to_string()
-                    }
+                    };
+                    ("HTTP/1.1 200 OK", body)
                 };
 
                 let http_rsp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     json_body.len(),
                     json_body
                 );
