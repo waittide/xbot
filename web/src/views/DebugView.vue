@@ -67,6 +67,7 @@ const sendingComposer = ref(false)
 // Wiretap stream
 const wireFrames = ref<WireItem[]>([])
 const wireKindFilter = ref<'all' | 'event' | 'action'>('all')
+const wireBotFilter = ref<'selected' | 'all'>('selected')
 let wireSeq = 1
 let debugSub: SseSubscription | null = null
 
@@ -124,10 +125,129 @@ const cqPreview = computed(() =>
 
 const filteredWireFrames = computed(() =>
   wireFrames.value.filter((w) => {
+    if (
+      wireBotFilter.value === 'selected' &&
+      selectedBotId.value &&
+      w.botId !== selectedBotId.value
+    ) {
+      return false
+    }
     if (wireKindFilter.value !== 'all' && w.kind !== wireKindFilter.value) return false
     return true
   }),
 )
+
+function isNumericParamType(type: string): boolean {
+  return (
+    type === 'uint' ||
+    type === 'int' ||
+    type === 'messageId' ||
+    type === 'int64' ||
+    type === 'int32'
+  )
+}
+
+function isStructuredParamType(type: string): boolean {
+  return type === 'message' || type === 'json'
+}
+
+function defaultBoolParam(name: string): boolean {
+  return (
+    name === 'approve' ||
+    name === 'set' ||
+    name === 'enable' ||
+    name === 'reverse_order'
+  )
+}
+
+function collectFormParams(meta = currentAction.value): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  if (!meta) return out
+
+  for (const p of meta.params) {
+    const val = paramValues[p.name]
+    if (p.type === 'bool') {
+      out[p.name] = Boolean(val)
+      continue
+    }
+    const str = String(val ?? '').trim()
+    if (!str) continue
+    if (isNumericParamType(p.type)) {
+      const n = Number.parseInt(str, 10)
+      out[p.name] = Number.isFinite(n) ? n : str
+    } else if (
+      isStructuredParamType(p.type) &&
+      (p.type === 'json' || str.startsWith('[') || str.startsWith('{'))
+    ) {
+      try {
+        out[p.name] = JSON.parse(str)
+      } catch {
+        out[p.name] = str
+      }
+    } else {
+      out[p.name] = str
+    }
+  }
+  return out
+}
+
+function applyRawJsonToForm(rawText: string, meta = currentAction.value): boolean {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawText || '{}')
+  } catch {
+    return false
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return false
+  }
+  const record = parsed as Record<string, unknown>
+  if (!meta) return true
+
+  for (const p of meta.params) {
+    if (
+      Object.prototype.hasOwnProperty.call(record, p.name) &&
+      record[p.name] !== undefined &&
+      record[p.name] !== null
+    ) {
+      const v = record[p.name]
+      if (p.type === 'bool') {
+        if (typeof v === 'boolean') {
+          paramValues[p.name] = v
+        } else if (typeof v === 'number') {
+          paramValues[p.name] = v !== 0
+        } else {
+          const lower = String(v).trim().toLowerCase()
+          paramValues[p.name] =
+            lower === 'true' || lower === '1' || lower === 'yes' || lower === 'on'
+        }
+      } else if (typeof v === 'object') {
+        paramValues[p.name] = JSON.stringify(v)
+      } else {
+        paramValues[p.name] = String(v)
+      }
+    } else {
+      paramValues[p.name] = p.type === 'bool' ? defaultBoolParam(p.name) : ''
+    }
+  }
+  return true
+}
+
+function toggleRawJsonMode(ev: Event) {
+  const input = ev.target as HTMLInputElement
+  const next = input.checked
+  if (next) {
+    rawJsonText.value = JSON.stringify(collectFormParams(), null, 2)
+    rawJsonMode.value = true
+  } else {
+    if (!applyRawJsonToForm(rawJsonText.value)) {
+      input.checked = true
+      pushToast('原始 JSON 格式有误（需为合法 JSON 对象），请修正后再切回表单模式', 'error')
+      return
+    }
+    rawJsonMode.value = false
+  }
+}
 
 function resetActionParams(meta?: ActionMeta) {
   for (const k of Object.keys(paramValues)) {
@@ -137,25 +257,20 @@ function resetActionParams(meta?: ActionMeta) {
     rawJsonText.value = '{}'
     return
   }
-  const obj: Record<string, unknown> = {}
   for (const p of meta.params) {
     if (p.type === 'bool') {
-      paramValues[p.name] = false
-      obj[p.name] = false
+      paramValues[p.name] = defaultBoolParam(p.name)
     } else if (p.name === 'group_id') {
       paramValues[p.name] = '888001'
-      obj[p.name] = 888001
     } else if (p.name === 'user_id') {
       paramValues[p.name] = '20001'
-      obj[p.name] = 20001
     } else if (p.name === 'message') {
       paramValues[p.name] = '你好，XBot！'
-      obj[p.name] = '你好，XBot！'
     } else {
       paramValues[p.name] = ''
     }
   }
-  rawJsonText.value = JSON.stringify(obj, null, 2)
+  rawJsonText.value = JSON.stringify(collectFormParams(meta), null, 2)
 }
 
 watch(currentAction, (meta) => {
@@ -169,34 +284,13 @@ function selectActionForTest(name: string) {
 
 function buildParamsObject(): Record<string, unknown> {
   if (rawJsonMode.value) {
-    return JSON.parse(rawJsonText.value || '{}') as Record<string, unknown>
-  }
-  const out: Record<string, unknown> = {}
-  const meta = currentAction.value
-  if (!meta) return out
-
-  for (const p of meta.params) {
-    const val = paramValues[p.name]
-    if (p.type === 'bool') {
-      out[p.name] = Boolean(val)
-      continue
+    const parsed = JSON.parse(rawJsonText.value || '{}') as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('请求参数必须为 JSON 对象')
     }
-    const str = String(val ?? '').trim()
-    if (!str) continue
-    if (p.type === 'int64' || p.type === 'int32') {
-      const n = Number.parseInt(str, 10)
-      out[p.name] = Number.isFinite(n) ? n : str
-    } else if (p.type === 'json' || (str.startsWith('[') || str.startsWith('{'))) {
-      try {
-        out[p.name] = JSON.parse(str)
-      } catch {
-        out[p.name] = str
-      }
-    } else {
-      out[p.name] = str
-    }
+    return parsed as Record<string, unknown>
   }
-  return out
+  return collectFormParams()
 }
 
 async function invokeSelectedAction() {
@@ -421,7 +515,7 @@ onUnmounted(() => {
         @click="activeTab = 'wiretap'"
       >
         <Radio class="w-4 h-4" />
-        <span>实时抓包 ({{ wireFrames.length }})</span>
+        <span>实时抓包 ({{ filteredWireFrames.length }})</span>
       </button>
       <button
         type="button"
@@ -510,7 +604,12 @@ onUnmounted(() => {
 
             <label class="inline-flex items-center gap-2 md-label-medium">
               <span>原始 JSON 模式</span>
-              <input v-model="rawJsonMode" type="checkbox" class="md-switch" />
+              <input
+                :checked="rawJsonMode"
+                type="checkbox"
+                class="md-switch"
+                @change="toggleRawJsonMode"
+              />
             </label>
           </div>
 
@@ -534,7 +633,7 @@ onUnmounted(() => {
               v-for="p in currentAction.params"
               :key="p.name"
               class="space-y-1"
-              :class="p.type === 'message' || p.type === 'json' ? 'sm:col-span-2' : ''"
+              :class="isStructuredParamType(p.type) ? 'sm:col-span-2' : ''"
             >
               <label class="md-label-medium flex items-center justify-between">
                 <span class="font-mono">
@@ -556,6 +655,7 @@ onUnmounted(() => {
                 v-else
                 v-model="paramValues[p.name]"
                 type="text"
+                :inputmode="isNumericParamType(p.type) ? 'numeric' : undefined"
                 :placeholder="p.desc"
                 class="md-input font-mono !text-xs"
               />
@@ -629,32 +729,53 @@ onUnmounted(() => {
 
     <!-- Tab 3: Live Wiretap -->
     <div v-else-if="activeTab === 'wiretap'" class="space-y-4">
-      <div class="flex items-center justify-between">
-        <div class="md-segmented">
-          <button
-            type="button"
-            class="md-segmented-item"
-            :class="wireKindFilter === 'all' ? 'md-segmented-active' : ''"
-            @click="wireKindFilter = 'all'"
-          >
-            全部报文
-          </button>
-          <button
-            type="button"
-            class="md-segmented-item"
-            :class="wireKindFilter === 'event' ? 'md-segmented-active' : ''"
-            @click="wireKindFilter = 'event'"
-          >
-            Event 事件
-          </button>
-          <button
-            type="button"
-            class="md-segmented-item"
-            :class="wireKindFilter === 'action' ? 'md-segmented-active' : ''"
-            @click="wireKindFilter = 'action'"
-          >
-            Action 调用
-          </button>
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-2.5">
+          <div class="md-segmented">
+            <button
+              type="button"
+              class="md-segmented-item"
+              :class="wireBotFilter === 'selected' ? 'md-segmented-active' : ''"
+              @click="wireBotFilter = 'selected'"
+            >
+              当前实例{{ selectedBotId ? ` (#${selectedBotId})` : '' }}
+            </button>
+            <button
+              type="button"
+              class="md-segmented-item"
+              :class="wireBotFilter === 'all' ? 'md-segmented-active' : ''"
+              @click="wireBotFilter = 'all'"
+            >
+              全部实例
+            </button>
+          </div>
+
+          <div class="md-segmented">
+            <button
+              type="button"
+              class="md-segmented-item"
+              :class="wireKindFilter === 'all' ? 'md-segmented-active' : ''"
+              @click="wireKindFilter = 'all'"
+            >
+              全部报文
+            </button>
+            <button
+              type="button"
+              class="md-segmented-item"
+              :class="wireKindFilter === 'event' ? 'md-segmented-active' : ''"
+              @click="wireKindFilter = 'event'"
+            >
+              Event 事件
+            </button>
+            <button
+              type="button"
+              class="md-segmented-item"
+              :class="wireKindFilter === 'action' ? 'md-segmented-active' : ''"
+              @click="wireKindFilter = 'action'"
+            >
+              Action 调用
+            </button>
+          </div>
         </div>
 
         <button
