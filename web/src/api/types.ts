@@ -44,6 +44,7 @@ export interface AccountSummary {
   protocolImplemented: boolean
   autoConnect: boolean
   lastError?: string
+  settings?: Record<string, unknown>
 }
 
 export interface AdapterRuntimeStatus {

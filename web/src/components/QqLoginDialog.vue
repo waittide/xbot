@@ -16,13 +16,10 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
-  KeyRound,
   Loader2,
   QrCode,
   RefreshCw,
-  Settings2,
   ShieldAlert,
-  Smartphone,
   X,
 } from 'lucide-vue-next'
 import { apiFetch } from '../api/client'
@@ -49,12 +46,16 @@ const props = withDefaults(
     embedded?: boolean
     presetBotId?: number | null
     presetNickname?: string
+    presetAutoConnect?: boolean | null
+    presetSettings?: Record<string, unknown> | null
   }>(),
   {
     open: true,
     embedded: false,
     presetBotId: null,
     presetNickname: '',
+    presetAutoConnect: null,
+    presetSettings: null,
   },
 )
 
@@ -68,8 +69,8 @@ type QqLoginMode = 'qrcode' | 'password' | 'offline'
 const DEFAULT_LOCAL_SIGN_URL = 'http://127.0.0.1:13006/api/sign'
 
 const SUB_PROTOCOLS: Array<{ id: QqSubProtocol; label: string }> = [
-  { id: 'Linux', label: 'Linux (默认)' },
-  { id: 'MacOs', label: 'MacOs' },
+  { id: 'Linux', label: 'Linux' },
+  { id: 'MacOs', label: 'macOS' },
   { id: 'Windows', label: 'Windows' },
 ]
 
@@ -121,7 +122,6 @@ const newDeviceVerifyUrl = ref('')
 // Mode 3: Offline pre-creation state
 const creatingOffline = ref(false)
 
-// Deterministic timer & in-flight request guards
 let qrPollTimer: number | null = null
 let pwdPollTimer: number | null = null
 let qrPollInFlight = false
@@ -175,6 +175,17 @@ const qrTerminal = computed(
     qrState.value === 'error',
 )
 
+const hasSavedSignToken = computed(() =>
+  Boolean(
+    props.presetBotId &&
+      props.presetSettings?.signServerToken === '[REDACTED]' &&
+      clientOpts.signServerUrl.trim() ===
+        (typeof props.presetSettings?.signServerUrl === 'string'
+          ? props.presetSettings.signServerUrl.trim()
+          : ''),
+  ),
+)
+
 function isSignServerError(msg: string): boolean {
   if (!msg) return false
   return /sign|签名|sec-sign|sec_sign|wtlogin|SsoKeyExchange|SsoNTLogin|13006|Bearer/i.test(
@@ -214,53 +225,41 @@ function openSignSettings(): void {
 const qrStatusBadge = computed(() => {
   switch (qrState.value) {
     case 'waitingForScan':
-      return {
-        text: '等待手机 QQ 扫码...',
-        tone: 'bg-md-primary-container text-md-on-primary-container',
-      }
+      return { text: '等待手机 QQ 扫码', cls: 'md-badge-tonal' }
     case 'waitingForConfirm':
       return {
-        text: `已扫码 (QQ: ${qrUin.value ?? '未知'}${qrNickname.value ? ` · ${qrNickname.value}` : ''})，请在手机确认`,
-        tone: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
+        text: `已扫码 (${qrUin.value ?? ''}${qrNickname.value ? ` · ${qrNickname.value}` : ''})，请在手机确认`,
+        cls: 'md-badge-ok',
       }
     case 'confirmed':
-      return {
-        text: `登录成功 (QQ: ${qrUin.value ?? ''})`,
-        tone: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
-      }
+      return { text: `登录成功 (${qrUin.value ?? ''})`, cls: 'md-badge-ok' }
     case 'expired':
-      return {
-        text: '二维码已过期，点击刷新',
-        tone: 'bg-amber-500/20 text-amber-800 dark:text-amber-200',
-      }
+      return { text: '二维码已过期，点击刷新', cls: 'md-badge-warn' }
     case 'canceled':
-      return {
-        text: '已取消扫码授权，点击刷新',
-        tone: 'bg-md-surface-container-highest text-md-on-surface-variant',
-      }
+      return { text: '已取消授权，点击刷新', cls: 'md-badge-neutral' }
     case 'error':
       return {
-        text: isSignServerError(qrMessage.value)
-          ? '签名服务异常，请检查上方配置后重试'
-          : '获取或刷新二维码失败，点击重试',
-        tone: 'bg-md-error-container text-md-on-error-container',
+        text: isSignServerError(qrMessage.value) ? '签名服务异常' : '获取二维码失败',
+        cls: 'md-badge-error',
       }
     default:
-      return {
-        text: '点击下方按钮获取实时登录二维码',
-        tone: 'bg-md-surface-container-highest text-md-on-surface-variant',
-      }
+      return { text: '准备就绪', cls: 'md-badge-neutral' }
   }
 })
 
 function syncProtocolDefaults(): void {
+  clientOpts.subProtocol = 'Linux'
+  clientOpts.signServerUrl = ''
+  clientOpts.signServerToken = ''
+  clientOpts.deviceName = 'XBot-Linux'
+  clientOpts.useIpv6 = false
+  clientOpts.autoConnect = true
+
   const qqProto = appStore.protocols.find((p) => p.id === 'qq')
   if (qqProto) {
     const subField = qqProto.fields.find((f) => f.key === 'subProtocol')
     const signField = qqProto.fields.find((f) => f.key === 'signServerUrl')
-    const signTokenField = qqProto.fields.find(
-      (f) => f.key === 'signServerToken',
-    )
+    const signTokenField = qqProto.fields.find((f) => f.key === 'signServerToken')
     const devField = qqProto.fields.find((f) => f.key === 'deviceName')
     if (
       subField?.defaultValue === 'Linux' ||
@@ -276,6 +275,30 @@ function syncProtocolDefaults(): void {
     }
   }
   showSignToken.value = false
+
+  if (typeof props.presetAutoConnect === 'boolean') {
+    clientOpts.autoConnect = props.presetAutoConnect
+  }
+
+  const saved = props.presetSettings
+  if (saved) {
+    if (
+      saved.subProtocol === 'Linux' ||
+      saved.subProtocol === 'MacOs' ||
+      saved.subProtocol === 'Windows'
+    ) {
+      clientOpts.subProtocol = saved.subProtocol
+    }
+    if (typeof saved.signServerUrl === 'string') {
+      clientOpts.signServerUrl = saved.signServerUrl
+    }
+    if (typeof saved.deviceName === 'string' && saved.deviceName.trim()) {
+      clientOpts.deviceName = saved.deviceName
+    }
+    if (typeof saved.useIpv6 === 'boolean') {
+      clientOpts.useIpv6 = saved.useIpv6
+    }
+  }
 
   if (
     props.presetBotId &&
@@ -354,7 +377,7 @@ async function pollQrSession(sessionId: string, epoch: number): Promise<void> {
       await refreshAccountsAndConnections()
       const displayUin =
         res.uin ?? res.account?.botId ?? clientOpts.botIdInput.trim() ?? ''
-      pushToast(`QQ 实例 #${displayUin} 已扫码上线`, 'success')
+      pushToast(`QQ #${displayUin} 已上线`, 'success')
       emit('completed')
       return
     }
@@ -381,7 +404,7 @@ async function pollQrSession(sessionId: string, epoch: number): Promise<void> {
 async function startQrLogin(): Promise<void> {
   const parsedBotId = parseOptionalBotId(clientOpts.botIdInput)
   if (parsedBotId === null) {
-    pushToast('指定实例 ID 必须为正整数（留空则按扫码 QQ 号自动分配）', 'error')
+    pushToast('实例 ID 必须为正整数（留空自动采用扫码 QQ 号）', 'error')
     return
   }
 
@@ -394,7 +417,7 @@ async function startQrLogin(): Promise<void> {
       botId: parsedBotId,
       nickname: clientOpts.nickname.trim() || undefined,
       subProtocol: clientOpts.subProtocol,
-      signServerUrl: clientOpts.signServerUrl.trim() || undefined,
+      signServerUrl: clientOpts.signServerUrl.trim(),
       signServerToken: clientOpts.signServerToken.trim() || undefined,
       deviceName: clientOpts.deviceName.trim() || 'XBot-Linux',
       useIpv6: clientOpts.useIpv6,
@@ -467,7 +490,7 @@ async function pollPasswordNewDevice(
       pwdForm.password = ''
       await refreshAccountsAndConnections()
       const resolvedId = res.account?.botId || String(fallbackUin)
-      pushToast(`QQ 实例 #${resolvedId} 已完成设备验证上线`, 'success')
+      pushToast(`QQ #${resolvedId} 已上线`, 'success')
       emit('completed')
       return
     }
@@ -483,7 +506,7 @@ async function pollPasswordNewDevice(
       pwdMessage.value =
         res.message ||
         (res.state === 'expired'
-          ? '新设备验证二维码已过期，请重新发起密码登录'
+          ? '新设备验证二维码已过期，请重试'
           : '新设备安全验证未通过')
       pushToast(pwdMessage.value, 'error')
     }
@@ -510,7 +533,7 @@ async function applyPasswordStepResponse(
     captchaForm.randStr = ''
     await refreshAccountsAndConnections()
     const resolvedId = res.account?.botId || String(fallbackUin)
-    pushToast(`QQ 实例 #${resolvedId} 已登录上线`, 'success')
+    pushToast(`QQ #${resolvedId} 已上线`, 'success')
     emit('completed')
     return
   }
@@ -522,8 +545,7 @@ async function applyPasswordStepResponse(
     captchaUrl.value = res.captchaUrl || ''
     captchaForm.ticket = ''
     captchaForm.randStr = ''
-    pwdMessage.value =
-      res.message || '本次登录需要完成安全滑块验证，请在新标签页完成后粘贴票据'
+    pwdMessage.value = res.message || '请在新标签页完成滑块验证后粘贴 ticket 与 randStr'
     return
   }
 
@@ -534,8 +556,7 @@ async function applyPasswordStepResponse(
     pwdStep.value = 'needNewDeviceQr'
     newDeviceQrSvg.value = res.qrSvg || ''
     newDeviceVerifyUrl.value = res.verifyUrl || ''
-    pwdMessage.value =
-      res.message || '检测到非常用设备登录，请使用手机 QQ 扫描下方二维码完成设备验证'
+    pwdMessage.value = res.message || '请使用手机 QQ 扫描下方二维码完成新设备验证'
 
     if (sid) {
       const currentEpoch = pollEpoch
@@ -548,7 +569,7 @@ async function applyPasswordStepResponse(
 
   stopAllPolling()
   pwdStep.value = res.state === 'expired' ? 'expired' : 'failed'
-  pwdMessage.value = res.message || '账号密码登录未通过，请检查凭据或改用手机扫码登录'
+  pwdMessage.value = res.message || '密码登录未通过，请检查凭据或改用扫码登录'
   if (isSignServerError(pwdMessage.value)) {
     showAdvanced.value = true
   }
@@ -576,7 +597,7 @@ async function submitPasswordStart(): Promise<void> {
       password: pwdForm.password,
       nickname: clientOpts.nickname.trim() || undefined,
       subProtocol: clientOpts.subProtocol,
-      signServerUrl: clientOpts.signServerUrl.trim() || undefined,
+      signServerUrl: clientOpts.signServerUrl.trim(),
       signServerToken: clientOpts.signServerToken.trim() || undefined,
       deviceName: clientOpts.deviceName.trim() || 'XBot-Linux',
       useIpv6: clientOpts.useIpv6,
@@ -592,7 +613,7 @@ async function submitPasswordStart(): Promise<void> {
     await applyPasswordStepResponse(res, parsedUin)
   } catch (e) {
     pwdStep.value = 'failed'
-    pwdMessage.value = e instanceof Error ? e.message : '发起密码登录请求失败'
+    pwdMessage.value = e instanceof Error ? e.message : '发起密码登录失败'
     if (isSignServerError(pwdMessage.value)) {
       showAdvanced.value = true
     }
@@ -604,14 +625,14 @@ async function submitPasswordStart(): Promise<void> {
 
 async function submitCaptchaTicket(): Promise<void> {
   if (!pwdSessionId.value) {
-    pushToast('登录会话已失效，请重新发起密码登录', 'error')
+    pushToast('登录会话已失效，请重新发起', 'error')
     pwdStep.value = 'idle'
     return
   }
   const ticket = captchaForm.ticket.trim()
   const randStr = captchaForm.randStr.trim()
   if (!ticket || !randStr) {
-    pushToast('请完整填写滑块验证返回的 ticket 与 randStr', 'error')
+    pushToast('请填写 ticket 与 randStr', 'error')
     return
   }
 
@@ -628,7 +649,7 @@ async function submitCaptchaTicket(): Promise<void> {
     )
     await applyPasswordStepResponse(res, parsedUin)
   } catch (e) {
-    pwdMessage.value = e instanceof Error ? e.message : '提交滑块验证票据失败'
+    pwdMessage.value = e instanceof Error ? e.message : '提交验证票据失败'
     pushToast(pwdMessage.value, 'error')
   } finally {
     submittingCaptcha.value = false
@@ -650,7 +671,7 @@ function resetPasswordFlow(): void {
 async function submitCreateOffline(): Promise<void> {
   const parsedBotId = parseOptionalBotId(clientOpts.botIdInput)
   if (parsedBotId === null) {
-    pushToast('机器人实例 ID（QQ 号）必须为正整数，留空则自动生成', 'error')
+    pushToast('实例 ID 必须为正整数（留空自动分配）', 'error')
     return
   }
 
@@ -673,10 +694,10 @@ async function submitCreateOffline(): Promise<void> {
       }),
     })
     await refreshAccountsAndConnections()
-    pushToast('已预建离线 QQ 机器人实例，可随时配置网关或扫码上线', 'success')
+    pushToast('已创建离线 QQ 实例', 'success')
     emit('completed')
   } catch (e) {
-    pushToast(e instanceof Error ? e.message : '预建离线 QQ 实例失败', 'error')
+    pushToast(e instanceof Error ? e.message : '创建离线实例失败', 'error')
   } finally {
     creatingOffline.value = false
   }
@@ -694,7 +715,12 @@ watch(
 )
 
 watch(
-  () => [props.presetBotId, props.presetNickname],
+  () => [
+    props.presetBotId,
+    props.presetNickname,
+    props.presetAutoConnect,
+    props.presetSettings,
+  ],
   () => {
     syncProtocolDefaults()
   },
@@ -711,472 +737,185 @@ onUnmounted(() => {
 
 <template>
   <div
-    :class="embedded ? '' : 'md-dialog-scrim'"
+    :class="embedded ? '' : 'md-scrim'"
     @click="!embedded && handleClose()"
   >
     <div
       v-if="open"
-      :class="
-        embedded
-          ? 'space-y-4'
-          : 'md-dialog !max-w-2xl max-h-[92dvh] overflow-y-auto space-y-5'
-      "
+      :class="embedded ? 'space-y-4' : 'md-dialog md-dialog-lg space-y-4'"
       @click.stop
     >
       <!-- Standalone Dialog Header -->
       <div v-if="!embedded" class="flex items-start justify-between gap-3">
-        <div class="space-y-1">
-          <div class="flex flex-wrap items-center gap-2">
-            <h3 class="md-headline-small">QQ (NTQQ Linux/PC) 登录向导</h3>
-            <span
-              class="px-2.5 py-0.5 rounded-full bg-md-primary-container text-md-on-primary-container md-label-small font-mono"
-            >
-              Linux / PC
-            </span>
-          </div>
-          <p class="md-body-small text-md-on-surface-variant">
-            <template v-if="presetBotId">
-              正在为实例
-              <strong class="text-md-on-surface font-mono">#{{ presetBotId }}</strong>
-              <span v-if="presetNickname">（{{ presetNickname }}）</span>
-              执行扫码或密码重连验证，原有 OneBot 网关配置与消息记录将完整保留。
-            </template>
-            <template v-else>
-              支持手机扫码授权、PC 账号密码验证及预建离线会话，自动持久化 Keystore 供后续免扫码快速重连。
-            </template>
-          </p>
+        <div>
+          <h3 class="md-title-lg">
+            {{ presetBotId ? `重新登录 QQ #${presetBotId}` : '接入 QQ 实例' }}
+          </h3>
+          <p v-if="presetNickname" class="md-caption mt-0.5">{{ presetNickname }}</p>
         </div>
 
         <button
           type="button"
-          class="md-icon-btn !w-9 !h-9 shrink-0"
-          title="关闭向导"
+          class="md-icon-btn md-icon-btn-sm"
+          title="关闭"
           @click="handleClose"
         >
-          <X class="w-4.5 h-4.5" />
+          <X class="w-4 h-4" />
         </button>
       </div>
 
-      <!-- Embedded Wizard Banner -->
-      <div
-        v-else
-        class="rounded-2xl bg-md-primary-container/50 text-md-on-primary-container px-4 py-3 flex flex-wrap items-center justify-between gap-2"
-      >
-        <div class="flex items-center gap-2">
-          <Smartphone class="w-4 h-4 text-md-primary shrink-0" />
-          <span class="md-title-small">QQ (NTQQ Linux/PC) 登录向导</span>
-        </div>
-        <span class="md-label-small opacity-85">
-          登录成功后自动挂载独立 OneBot v11 网关与 Keystore
-        </span>
-      </div>
-
-      <!-- 3 Login Modes Segmented Selector -->
-      <div
-        class="grid grid-cols-1 sm:grid-cols-3 rounded-2xl sm:rounded-full border border-md-outline overflow-hidden bg-md-surface-container-lowest"
-        role="tablist"
-      >
+      <!-- MD3 Primary Tabs -->
+      <div class="md-tabs" role="tablist">
         <button
           type="button"
           role="tab"
-          :aria-selected="activeMode === 'qrcode'"
-          class="flex items-center justify-center gap-1.5 h-10 px-3 text-xs sm:text-[13px] font-medium cursor-pointer transition border-b sm:border-b-0 sm:border-r border-md-outline/60"
-          :class="
-            activeMode === 'qrcode'
-              ? 'bg-md-secondary-container text-md-on-secondary-container'
-              : 'text-md-on-surface hover:bg-md-surface-container'
-          "
+          class="md-tab"
+          :class="activeMode === 'qrcode' ? 'md-tab-active' : ''"
           @click="switchMode('qrcode')"
         >
-          <QrCode class="w-4 h-4 shrink-0" />
-          <span>手机扫码登录（推荐）</span>
+          扫码登录
         </button>
-
         <button
           type="button"
           role="tab"
-          :aria-selected="activeMode === 'password'"
-          class="flex items-center justify-center gap-1.5 h-10 px-3 text-xs sm:text-[13px] font-medium cursor-pointer transition border-b sm:border-b-0 sm:border-r border-md-outline/60"
-          :class="
-            activeMode === 'password'
-              ? 'bg-md-secondary-container text-md-on-secondary-container'
-              : 'text-md-on-surface hover:bg-md-surface-container'
-          "
+          class="md-tab"
+          :class="activeMode === 'password' ? 'md-tab-active' : ''"
           @click="switchMode('password')"
         >
-          <KeyRound class="w-4 h-4 shrink-0" />
-          <span>账号密码登录</span>
+          密码登录
         </button>
-
         <button
+          v-if="!presetBotId"
           type="button"
           role="tab"
-          :aria-selected="activeMode === 'offline'"
-          class="flex items-center justify-center gap-1.5 h-10 px-3 text-xs sm:text-[13px] font-medium cursor-pointer transition"
-          :class="
-            activeMode === 'offline'
-              ? 'bg-md-secondary-container text-md-on-secondary-container'
-              : 'text-md-on-surface hover:bg-md-surface-container'
-          "
+          class="md-tab"
+          :class="activeMode === 'offline' ? 'md-tab-active' : ''"
           @click="switchMode('offline')"
         >
-          <Settings2 class="w-4 h-4 shrink-0" />
-          <span>仅预建离线实例（高级）</span>
+          离线预建
         </button>
       </div>
 
-      <!-- Collapsible Compact Client Options (Shared by Mode 1 & Mode 2) -->
-      <div
-        v-if="activeMode !== 'offline'"
-        class="md-card-outlined overflow-hidden"
-      >
-        <button
-          type="button"
-          class="w-full px-4 py-3 flex items-center justify-between gap-2 text-left cursor-pointer hover:bg-md-surface-container-low transition"
-          @click="showAdvanced = !showAdvanced"
-        >
-          <div class="flex flex-wrap items-center gap-2 min-w-0">
-            <span class="md-label-large">客户端高级参数</span>
-            <span
-              class="px-2 py-0.5 rounded-md bg-md-surface-container font-mono md-label-small text-md-on-surface-variant"
-            >
-              {{ clientOpts.subProtocol }} · {{ clientOpts.deviceName || 'XBot-Linux' }}
-            </span>
-            <span
-              class="px-2 py-0.5 rounded-md md-label-small"
-              :class="
-                clientOpts.signServerUrl.trim()
-                  ? 'bg-md-primary-container text-md-on-primary-container'
-                  : 'bg-md-surface-container text-md-on-surface-variant'
-              "
-            >
-              {{ clientOpts.signServerUrl.trim() ? '自定义签名端' : '本地 ntqq-sign' }}
-            </span>
-            <span
-              v-if="clientOpts.signServerToken.trim()"
-              class="px-2 py-0.5 rounded-md bg-md-secondary-container text-md-on-secondary-container md-label-small"
-            >
-              Bearer 鉴权
-            </span>
-            <span
-              v-if="clientOpts.useIpv6"
-              class="px-2 py-0.5 rounded-md bg-md-secondary-container text-md-on-secondary-container md-label-small"
-            >
-              IPv6
-            </span>
-            <span
-              v-if="clientOpts.autoConnect"
-              class="px-2 py-0.5 rounded-md bg-md-surface-container text-md-on-surface-variant md-label-small"
-            >
-              自动重连
-            </span>
-          </div>
-          <ChevronUp
-            v-if="showAdvanced"
-            class="w-4 h-4 text-md-on-surface-variant shrink-0"
-          />
-          <ChevronDown
-            v-else
-            class="w-4 h-4 text-md-on-surface-variant shrink-0"
-          />
-        </button>
-
-        <div
-          v-if="showAdvanced"
-          class="px-4 pb-4 pt-2 border-t border-md-outline-variant/60 space-y-3.5"
-        >
-          <div class="space-y-1.5">
-            <label class="md-label-medium text-md-on-surface-variant">
-              NTQQ 协议端类型 (subProtocol)
-            </label>
-            <div class="md-segmented">
-              <button
-                v-for="sp in SUB_PROTOCOLS"
-                :key="sp.id"
-                type="button"
-                class="md-segmented-item !h-8 !px-3.5 !text-xs"
-                :class="
-                  clientOpts.subProtocol === sp.id ? 'md-segmented-active' : ''
-                "
-                @click="selectSubProtocol(sp.id)"
-              >
-                {{ sp.label }}
-              </button>
-            </div>
-          </div>
-
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div class="space-y-1">
-              <label class="md-label-medium text-md-on-surface-variant">
-                设备名称 (deviceName)
-              </label>
-              <input
-                v-model="clientOpts.deviceName"
-                type="text"
-                placeholder="XBot-Linux"
-                class="md-input font-mono !text-xs"
-              />
-            </div>
-
-            <div class="space-y-1">
-              <label class="md-label-medium text-md-on-surface-variant">
-                显示昵称（可选）
-              </label>
-              <input
-                v-model="clientOpts.nickname"
-                type="text"
-                placeholder="留空自动使用 QQ 账号昵称"
-                class="md-input !text-xs"
-              />
-            </div>
-
-            <div v-if="activeMode === 'qrcode'" class="space-y-1 sm:col-span-2">
-              <label class="md-label-medium text-md-on-surface-variant">
-                绑定实例 ID（可选，默认采用扫码 QQ 号）
-              </label>
-              <input
-                v-model="clientOpts.botIdInput"
-                type="text"
-                inputmode="numeric"
-                placeholder="留空自动采用扫码 UIN"
-                class="md-input font-mono !text-xs"
-              />
-            </div>
-          </div>
-
-          <div class="space-y-1.5">
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div class="space-y-1">
-                <label class="md-label-medium text-md-on-surface-variant">
-                  签名服务 URL（signServerUrl，可选）
-                </label>
-                <input
-                  ref="signServerUrlInput"
-                  v-model="clientOpts.signServerUrl"
-                  type="text"
-                  :placeholder="`留空默认使用本地容器 ${DEFAULT_LOCAL_SIGN_URL}`"
-                  class="md-input font-mono !text-xs"
-                />
-              </div>
-
-              <div class="space-y-1">
-                <label class="md-label-medium text-md-on-surface-variant">
-                  签名鉴权令牌（signServerToken，可选）
-                </label>
-                <div class="relative">
-                  <input
-                    v-model="clientOpts.signServerToken"
-                    :type="showSignToken ? 'text' : 'password'"
-                    autocomplete="off"
-                    placeholder="留空无鉴权；支持 /sec-sign Bearer Token"
-                    class="md-input font-mono !text-xs !pr-9"
-                  />
-                  <button
-                    type="button"
-                    class="md-icon-btn !w-7 !h-7 absolute right-1 top-1/2 -translate-y-1/2"
-                    :title="showSignToken ? '隐藏签名令牌' : '显示签名令牌'"
-                    @click="showSignToken = !showSignToken"
-                  >
-                    <EyeOff v-if="showSignToken" class="w-3.5 h-3.5" />
-                    <Eye v-else class="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <p class="md-body-small text-md-on-surface-variant leading-relaxed">
-              留空默认使用本地 <code class="font-mono">ntqq-sign</code> 容器（<code class="font-mono">{{ DEFAULT_LOCAL_SIGN_URL }}</code>）并自动通过 <code class="font-mono">/appinfo</code> 同步协议版本（避免手机 QQ 扫码提示「升级版本」）；对接外部 <code class="font-mono">HttpSigner</code>（<code class="font-mono">/sec-sign</code>）端点时可填写 <code class="font-mono">signServerToken</code> 启用 Bearer 鉴权。
-            </p>
-          </div>
-
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            <label
-              class="flex items-center justify-between gap-2.5 p-2.5 rounded-xl bg-md-surface-container"
-            >
-              <div>
-                <div class="md-label-large !text-xs">启用 IPv6 接入点</div>
-                <div class="md-body-small text-md-on-surface-variant">
-                  优先连接 msfwifiv6 服务器
-                </div>
-              </div>
-              <input v-model="clientOpts.useIpv6" type="checkbox" class="md-switch" />
-            </label>
-
-            <label
-              class="flex items-center justify-between gap-2.5 p-2.5 rounded-xl bg-md-surface-container"
-            >
-              <div>
-                <div class="md-label-large !text-xs">自动重连上线</div>
-                <div class="md-body-small text-md-on-surface-variant">
-                  网关重启后通过 Keystore 自动重连
-                </div>
-              </div>
-              <input v-model="clientOpts.autoConnect" type="checkbox" class="md-switch" />
-            </label>
-          </div>
-        </div>
-      </div>
-
-      <!-- Wizard Error Banner (SignServer / Login Start Diagnostics) -->
+      <!-- Wizard Error Banner -->
       <div
         v-if="activeWizardError"
         role="alert"
-        class="rounded-2xl bg-md-error-container text-md-on-error-container p-3.5 flex flex-col sm:flex-row sm:items-start justify-between gap-3 md-body-small"
+        class="rounded-2xl bg-md-error-container text-md-on-error-container p-3.5 flex items-start justify-between gap-3 md-body"
       >
-        <div class="flex items-start gap-2.5 min-w-0">
+        <div class="flex items-start gap-2 min-w-0">
           <AlertCircle class="w-4 h-4 shrink-0 mt-0.5" />
-          <div class="space-y-1 min-w-0">
-            <div v-if="activeWizardError.isSign" class="font-semibold">
-              签名服务（SignServer）调用失败
-            </div>
-            <p class="break-words leading-relaxed">
-              {{ activeWizardError.message }}
-            </p>
-            <p
-              v-if="activeWizardError.isSign"
-              class="text-xs opacity-90 leading-relaxed"
-            >
-              请检查本地 <code class="font-mono">ntqq-sign</code> 容器（<code class="font-mono">{{ DEFAULT_LOCAL_SIGN_URL }}</code>）是否运行，或在上方「客户端高级参数」中调整 <code class="font-mono">signServerUrl</code> / <code class="font-mono">signServerToken</code> 后重试。
-            </p>
+          <div class="space-y-0.5 min-w-0">
+            <div v-if="activeWizardError.isSign" class="font-medium">签名服务连接异常</div>
+            <p class="text-xs break-words leading-relaxed">{{ activeWizardError.message }}</p>
           </div>
         </div>
 
         <button
           type="button"
-          class="shrink-0 self-end sm:self-start px-3 py-1.5 rounded-xl bg-md-surface/85 text-md-on-surface hover:bg-md-surface md-label-small font-medium cursor-pointer transition"
+          class="md-btn-tonal md-btn-sm shrink-0"
           @click="openSignSettings"
         >
-          {{ showAdvanced ? '定位签名参数' : '展开客户端高级参数' }}
+          配置签名
         </button>
       </div>
 
-      <!-- ==================== MODE 1: QR CODE LOGIN ==================== -->
-      <div v-if="activeMode === 'qrcode'" class="space-y-4">
-        <div class="md-card-tonal p-5 flex flex-col items-center text-center space-y-4">
-          <!-- Status Badge -->
-          <span
-            class="inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full md-label-medium"
-            :class="qrStatusBadge.tone"
-          >
-            <Loader2
-              v-if="qrState === 'waitingForScan' || qrState === 'waitingForConfirm'"
-              class="w-3.5 h-3.5 animate-spin"
-            />
-            <CheckCircle2 v-else-if="qrState === 'confirmed'" class="w-3.5 h-3.5" />
-            <AlertCircle v-else-if="qrTerminal" class="w-3.5 h-3.5" />
-            <span>{{ qrStatusBadge.text }}</span>
-          </span>
+      <!-- ==================== MODE 1: QR CODE ==================== -->
+      <div v-if="activeMode === 'qrcode'" class="md-pane p-5 flex flex-col items-center text-center space-y-4">
+        <span class="md-badge" :class="qrStatusBadge.cls">
+          <Loader2
+            v-if="qrState === 'waitingForScan' || qrState === 'waitingForConfirm'"
+            class="w-3 h-3 animate-spin"
+          />
+          <CheckCircle2 v-else-if="qrState === 'confirmed'" class="w-3 h-3" />
+          <AlertCircle v-else-if="qrTerminal" class="w-3 h-3" />
+          <span>{{ qrStatusBadge.text }}</span>
+        </span>
 
-          <!-- QR Code Display Frame -->
+        <div
+          class="relative w-48 h-48 rounded-2xl bg-white p-3 shadow-[var(--md-elevation-1)] flex items-center justify-center overflow-hidden"
+        >
+          <img
+            v-if="qrDataUri"
+            :src="qrDataUri"
+            alt="QQ 登录二维码"
+            class="w-full h-full object-contain select-none"
+            :class="qrTerminal ? 'opacity-20 blur-[1px]' : ''"
+          />
+
           <div
-            class="relative w-52 h-52 rounded-2xl bg-white p-3 shadow-[var(--md-elevation-1)] flex items-center justify-center overflow-hidden"
+            v-else
+            class="flex flex-col items-center justify-center gap-2 text-neutral-500 px-3"
           >
-            <img
-              v-if="qrDataUri"
-              :src="qrDataUri"
-              alt="QQ 登录二维码"
-              class="w-full h-full object-contain select-none"
-              :class="qrTerminal ? 'opacity-25 blur-[1px]' : ''"
-            />
-
-            <div
-              v-else
-              class="flex flex-col items-center justify-center gap-2 text-slate-500 px-3"
-            >
-              <QrCode class="w-12 h-12 opacity-45" />
-              <span class="text-xs leading-relaxed">
-                使用手机 QQ 扫一扫授权登录 NTQQ {{ clientOpts.subProtocol }} 协议端
-              </span>
-            </div>
-
-            <!-- Clickable Refresh Overlay when Expired / Canceled / Error -->
-            <button
-              v-if="qrDataUri && qrTerminal"
-              type="button"
-              class="absolute inset-0 bg-slate-900/60 text-white flex flex-col items-center justify-center gap-2 p-3 cursor-pointer transition hover:bg-slate-900/70"
-              :disabled="qrLoading"
-              @click="startQrLogin"
-            >
-              <RefreshCw class="w-7 h-7" :class="qrLoading ? 'animate-spin' : ''" />
-              <span class="text-xs font-medium">{{ qrStatusBadge.text }}</span>
-            </button>
+            <QrCode class="w-11 h-11 opacity-40" />
+            <span class="text-xs">手机 QQ 扫码授权 ({{ clientOpts.subProtocol }})</span>
           </div>
 
-          <p class="md-body-small text-md-on-surface-variant max-w-md">
-            打开手机 QQ「扫一扫」扫描二维码并点击确认登录。二维码默认有效期约
-            {{ qrExpiresIn }} 秒，状态每 2 秒自动同步。
-          </p>
+          <button
+            v-if="qrDataUri && qrTerminal"
+            type="button"
+            class="absolute inset-0 bg-black/60 text-white flex flex-col items-center justify-center gap-1.5 p-3 cursor-pointer"
+            :disabled="qrLoading"
+            @click="startQrLogin"
+          >
+            <RefreshCw class="w-6 h-6" :class="qrLoading ? 'animate-spin' : ''" />
+            <span class="text-xs font-medium">点击刷新</span>
+          </button>
+        </div>
 
-          <div class="flex flex-wrap items-center justify-center gap-2.5">
-            <button
-              type="button"
-              class="md-btn-filled"
-              :disabled="qrLoading"
-              @click="startQrLogin"
-            >
-              <RefreshCw v-if="qrDataUri" class="w-4 h-4" :class="qrLoading ? 'animate-spin' : ''" />
-              <QrCode v-else class="w-4 h-4" />
-              <span>
-                {{
-                  qrLoading
-                    ? '正在请求二维码...'
-                    : qrDataUri
-                      ? '刷新登录二维码'
-                      : '获取登录二维码'
-                }}
-              </span>
-            </button>
+        <p class="md-caption">
+          使用手机 QQ 扫描二维码并确认（有效期 {{ qrExpiresIn }} 秒）
+        </p>
 
-            <button
-              type="button"
-              class="md-btn-text"
-              @click="handleClose"
-            >
-              关闭
-            </button>
-          </div>
+        <div class="flex items-center justify-center gap-2">
+          <button
+            type="button"
+            class="md-btn-filled"
+            :disabled="qrLoading"
+            @click="startQrLogin"
+          >
+            <RefreshCw v-if="qrDataUri" class="w-4 h-4" :class="qrLoading ? 'animate-spin' : ''" />
+            <QrCode v-else class="w-4 h-4" />
+            <span>
+              {{ qrLoading ? '请求中...' : qrDataUri ? '刷新二维码' : '获取二维码' }}
+            </span>
+          </button>
+          <button type="button" class="md-btn-text" @click="handleClose">关闭</button>
         </div>
       </div>
 
-      <!-- ==================== MODE 2: PASSWORD LOGIN ==================== -->
+      <!-- ==================== MODE 2: PASSWORD ==================== -->
       <div v-else-if="activeMode === 'password'" class="space-y-4">
-        <!-- Step A: Credentials Input -->
         <form
           v-if="pwdStep === 'idle' || pwdStep === 'failed' || pwdStep === 'expired'"
           class="space-y-4"
           @submit.prevent="submitPasswordStart"
         >
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div class="space-y-1">
-              <label class="md-label-medium text-md-on-surface-variant">
-                QQ 号 (UIN) <span class="text-md-error">*</span>
-              </label>
+              <label class="md-label text-md-on-surface-variant block">QQ 号</label>
               <input
                 v-model="pwdForm.uinInput"
                 type="text"
                 inputmode="numeric"
                 autocomplete="username"
-                placeholder="例如 123456789"
-                class="md-input font-mono"
+                placeholder="123456789"
+                class="md-field font-mono"
               />
             </div>
 
             <div class="space-y-1">
-              <label class="md-label-medium text-md-on-surface-variant">
-                QQ 登录密码 <span class="text-md-error">*</span>
-              </label>
+              <label class="md-label text-md-on-surface-variant block">密码</label>
               <div class="relative">
                 <input
                   v-model="pwdForm.password"
                   :type="showPassword ? 'text' : 'password'"
                   autocomplete="current-password"
-                  placeholder="输入密码（仅用于换取令牌，绝不明文落盘）"
-                  class="md-input !pr-10"
+                  placeholder="仅换取令牌，不明文存储"
+                  class="md-field pr-10"
                 />
                 <button
                   type="button"
-                  class="md-icon-btn !w-8 !h-8 absolute right-1 top-1/2 -translate-y-1/2"
-                  :title="showPassword ? '隐藏密码' : '显示密码'"
+                  class="md-icon-btn md-icon-btn-sm absolute right-1.5 top-1/2 -translate-y-1/2"
                   @click="showPassword = !showPassword"
                 >
                   <EyeOff v-if="showPassword" class="w-4 h-4" />
@@ -1186,217 +925,193 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <div class="flex items-center justify-end gap-2 pt-1">
-            <button type="button" class="md-btn-text" @click="handleClose">
-              取消
-            </button>
-            <button
-              type="submit"
-              class="md-btn-filled"
-              :disabled="pwdSubmitting"
-            >
+          <div class="flex items-center justify-end gap-2">
+            <button type="button" class="md-btn-text" @click="handleClose">取消</button>
+            <button type="submit" class="md-btn-filled" :disabled="pwdSubmitting">
               <Loader2 v-if="pwdSubmitting" class="w-4 h-4 animate-spin" />
-              <KeyRound v-else class="w-4 h-4" />
-              <span>{{ pwdSubmitting ? '正在验证登录...' : '发起密码登录' }}</span>
+              <span>{{ pwdSubmitting ? '验证中...' : '登录' }}</span>
             </button>
           </div>
         </form>
 
-        <!-- Step B: Manual Slider Captcha Ticket Callback -->
+        <!-- Slider Captcha Step -->
         <form
           v-else-if="pwdStep === 'needCaptcha'"
-          class="md-card-tonal p-5 space-y-4"
+          class="md-pane p-4 space-y-3.5"
           @submit.prevent="submitCaptchaTicket"
         >
-          <div class="flex items-start gap-3">
-            <ShieldAlert class="w-5 h-5 text-md-primary shrink-0 mt-0.5" />
-            <div class="space-y-1">
-              <div class="md-title-medium">安全滑块验证（人工回填票据）</div>
-              <p class="md-body-small text-md-on-surface-variant leading-relaxed">
-                在新标签页完成滑块验证后，从浏览器开发者工具网络请求粘贴 ticket 与 randstr
-              </p>
-              <p v-if="pwdMessage" class="md-body-small text-md-primary">
-                {{ pwdMessage }}
-              </p>
+          <div class="flex items-start gap-2.5">
+            <ShieldAlert class="w-4.5 h-4.5 text-md-primary shrink-0 mt-0.5" />
+            <div class="space-y-0.5">
+              <div class="md-title">安全滑块验证</div>
+              <p class="md-caption">{{ pwdMessage }}</p>
             </div>
           </div>
 
-          <div class="flex flex-wrap items-center gap-2.5">
+          <div>
             <a
               v-if="safeCaptchaUrl"
               :href="safeCaptchaUrl"
               target="_blank"
               rel="noopener noreferrer"
-              class="md-btn-tonal"
+              class="md-btn-tonal md-btn-sm"
             >
-              <ExternalLink class="w-4 h-4" />
-              <span>在新标签页打开滑块验证页面</span>
+              <ExternalLink class="w-3.5 h-3.5" />
+              <span>打开滑块验证页</span>
             </a>
-            <span
-              v-else
-              class="md-body-small text-md-error"
-            >
-              服务端未返回有效验证链接，请返回重试或改用手机扫码登录
-            </span>
+            <span v-else class="md-caption text-md-error">未获取到有效验证链接，请返回重试</span>
           </div>
 
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div class="space-y-1">
-              <label class="md-label-medium text-md-on-surface-variant">
-                验证票据 (ticket) <span class="text-md-error">*</span>
-              </label>
-              <input
-                v-model="captchaForm.ticket"
-                type="text"
-                placeholder="粘贴验证响应中的 ticket"
-                class="md-input font-mono !text-xs"
-              />
-            </div>
-
-            <div class="space-y-1">
-              <label class="md-label-medium text-md-on-surface-variant">
-                随机串 (randStr) <span class="text-md-error">*</span>
-              </label>
-              <input
-                v-model="captchaForm.randStr"
-                type="text"
-                placeholder="粘贴验证响应中的 randstr（如 @xxx）"
-                class="md-input font-mono !text-xs"
-              />
-            </div>
+            <input
+              v-model="captchaForm.ticket"
+              type="text"
+              placeholder="ticket"
+              class="md-field md-field-sm font-mono"
+            />
+            <input
+              v-model="captchaForm.randStr"
+              type="text"
+              placeholder="randStr (如 @xxx)"
+              class="md-field md-field-sm font-mono"
+            />
           </div>
 
-          <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+          <div class="flex items-center justify-between gap-2">
             <button
               type="button"
-              class="md-btn-text"
+              class="md-btn-text md-btn-sm"
               :disabled="submittingCaptcha"
               @click="resetPasswordFlow"
             >
-              返回修改账号密码
+              返回
             </button>
-
-            <button
-              type="submit"
-              class="md-btn-filled"
-              :disabled="submittingCaptcha"
-            >
-              <Loader2 v-if="submittingCaptcha" class="w-4 h-4 animate-spin" />
-              <span>{{ submittingCaptcha ? '正在提交票据...' : '提交验证票据' }}</span>
+            <button type="submit" class="md-btn-filled md-btn-sm" :disabled="submittingCaptcha">
+              {{ submittingCaptcha ? '提交中...' : '提交票据' }}
             </button>
           </div>
         </form>
 
-        <!-- Step C: New-Device QR Verification Polling -->
+        <!-- New Device QR Step -->
         <div
           v-else-if="pwdStep === 'needNewDeviceQr' || pwdStep === 'waitingForConfirm'"
-          class="md-card-tonal p-5 flex flex-col items-center text-center space-y-4"
+          class="md-pane p-5 flex flex-col items-center text-center space-y-3.5"
         >
-          <span
-            class="inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-md-primary-container text-md-on-primary-container md-label-medium"
-          >
-            <Loader2 class="w-3.5 h-3.5 animate-spin" />
-            <span>等待手机 QQ 扫码确认新设备登录...</span>
+          <span class="md-badge md-badge-tonal">
+            <Loader2 class="w-3 h-3 animate-spin" />
+            <span>等待手机扫码确认新设备</span>
           </span>
 
           <div
             v-if="newDeviceQrDataUri"
-            class="w-48 h-48 rounded-2xl bg-white p-3 shadow-[var(--md-elevation-1)] flex items-center justify-center"
+            class="w-44 h-44 rounded-2xl bg-white p-3 shadow-[var(--md-elevation-1)]"
           >
             <img
               :src="newDeviceQrDataUri"
-              alt="新设备安全验证二维码"
-              class="w-full h-full object-contain select-none"
+              alt="设备验证二维码"
+              class="w-full h-full object-contain"
             />
           </div>
 
-          <p class="md-body-small text-md-on-surface-variant max-w-md leading-relaxed">
-            {{ pwdMessage || '请使用登录该 QQ 号的手机客户端扫描二维码完成新设备安全认证，状态每 2 秒自动同步。' }}
-          </p>
+          <p class="md-caption max-w-sm">{{ pwdMessage }}</p>
 
-          <div class="flex flex-wrap items-center justify-center gap-2.5">
+          <div class="flex items-center gap-2">
             <a
               v-if="safeVerifyUrl"
               :href="safeVerifyUrl"
               target="_blank"
               rel="noopener noreferrer"
-              class="md-btn-outlined !h-9 !px-4"
+              class="md-btn-outlined md-btn-sm"
             >
-              <ExternalLink class="w-4 h-4" />
-              <span>在新标签页打开验证链接</span>
+              <ExternalLink class="w-3.5 h-3.5" />
+              <span>打开验证链接</span>
             </a>
-
-            <button
-              type="button"
-              class="md-btn-text"
-              @click="resetPasswordFlow"
-            >
-              返回重新登录
+            <button type="button" class="md-btn-text md-btn-sm" @click="resetPasswordFlow">
+              返回
             </button>
           </div>
         </div>
       </div>
 
-      <!-- ==================== MODE 3: PRE-CREATE OFFLINE ==================== -->
+      <!-- ==================== MODE 3: OFFLINE PRE-CREATE ==================== -->
       <form
         v-else
         class="space-y-4"
         @submit.prevent="submitCreateOffline"
       >
-        <div class="md-card-tonal p-4 space-y-1.5">
-          <div class="md-title-small">适用场景说明</div>
-          <p class="md-body-small text-md-on-surface-variant leading-relaxed">
-            预先注册离线 QQ 实例条目（<code class="font-mono">autoConnect: false</code>），便于提前配置 OneBot v11 HTTP/WebSocket 监听端口，或在数据目录已有持久化 <code class="font-mono">keystore.json</code> 时直接点击实例卡片上的「连接上线」恢复会话。
-          </p>
-          <p
-            v-if="presetBotId"
-            class="md-body-small text-md-primary font-medium pt-1"
-          >
-            提示：实例 #{{ presetBotId }} 已存在；如需刷新登录态，请切换到上方「手机扫码登录」或「账号密码登录」。
-          </p>
-        </div>
+        <p class="md-caption">
+          预先注册离线 QQ 实例，便于提前配置网关端口或复用已有 <code class="font-mono">keystore.json</code> 上线。
+        </p>
 
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div class="space-y-1">
-            <label class="md-label-medium text-md-on-surface-variant">
-              QQ 号 / 实例数字 ID（推荐填写 QQ 号）
-            </label>
+            <label class="md-label text-md-on-surface-variant block">QQ 号（可选）</label>
             <input
               v-model="clientOpts.botIdInput"
               type="text"
               inputmode="numeric"
-              placeholder="例如 123456789（留空自动分配）"
-              class="md-input font-mono"
+              placeholder="留空自动分配"
+              class="md-field font-mono"
             />
           </div>
-
           <div class="space-y-1">
-            <label class="md-label-medium text-md-on-surface-variant">
-              显示昵称（可选）
-            </label>
+            <label class="md-label text-md-on-surface-variant block">备注昵称（可选）</label>
             <input
               v-model="clientOpts.nickname"
               type="text"
-              placeholder="例如 XBot-QQ主号"
-              class="md-input"
+              placeholder="例如 QQ-主号"
+              class="md-field"
             />
           </div>
         </div>
 
-        <div class="md-card-outlined p-4 space-y-3.5">
-          <div class="space-y-1.5">
-            <label class="md-label-medium text-md-on-surface-variant">
-              NTQQ 协议端类型 (subProtocol)
-            </label>
+        <div class="flex items-center justify-end gap-2">
+          <button type="button" class="md-btn-text" @click="handleClose">取消</button>
+          <button type="submit" class="md-btn-filled" :disabled="creatingOffline">
+            {{ creatingOffline ? '创建中...' : '创建离线实例' }}
+          </button>
+        </div>
+      </form>
+
+      <!-- Single Shared Collapsible Advanced Options (Zero Duplication) -->
+      <div class="md-list">
+        <button
+          type="button"
+          class="w-full px-4 py-2.5 flex items-center justify-between gap-2 text-left cursor-pointer hover:bg-md-on-surface/4 transition-colors"
+          @click="showAdvanced = !showAdvanced"
+        >
+          <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+            <span class="md-label">协议与签名选项</span>
+            <span class="md-badge md-badge-neutral font-mono">
+              {{ clientOpts.subProtocol }}
+            </span>
+            <span
+              class="md-badge"
+              :class="clientOpts.signServerUrl.trim() ? 'md-badge-tonal' : 'md-badge-neutral'"
+            >
+              {{ clientOpts.signServerUrl.trim() ? '自定义签名' : '本地签名' }}
+            </span>
+            <span
+              v-if="clientOpts.signServerToken.trim() || hasSavedSignToken"
+              class="md-badge md-badge-tonal"
+            >
+              Token
+            </span>
+          </div>
+          <ChevronUp v-if="showAdvanced" class="w-4 h-4 text-md-on-surface-variant shrink-0" />
+          <ChevronDown v-else class="w-4 h-4 text-md-on-surface-variant shrink-0" />
+        </button>
+
+        <div v-if="showAdvanced" class="p-4 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="md-label text-md-on-surface-variant">协议端</span>
             <div class="md-segmented">
               <button
                 v-for="sp in SUB_PROTOCOLS"
                 :key="sp.id"
                 type="button"
-                class="md-segmented-item !h-8 !px-3.5 !text-xs"
-                :class="
-                  clientOpts.subProtocol === sp.id ? 'md-segmented-active' : ''
-                "
+                class="md-segmented-item"
+                :class="clientOpts.subProtocol === sp.id ? 'md-segmented-active' : ''"
                 @click="selectSubProtocol(sp.id)"
               >
                 {{ sp.label }}
@@ -1404,88 +1119,84 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <div class="space-y-1">
-            <label class="md-label-medium text-md-on-surface-variant">
-              设备名称 (deviceName)
-            </label>
-            <input
-              v-model="clientOpts.deviceName"
-              type="text"
-              placeholder="XBot-Linux"
-              class="md-input font-mono !text-xs"
-            />
-          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div class="space-y-1">
+              <label class="md-caption block">设备名称</label>
+              <input
+                v-model="clientOpts.deviceName"
+                type="text"
+                placeholder="XBot-Linux"
+                class="md-field md-field-sm font-mono"
+              />
+            </div>
 
-          <div class="space-y-1.5">
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div class="space-y-1">
-                <label class="md-label-medium text-md-on-surface-variant">
-                  签名服务 URL（signServerUrl，可选）
-                </label>
+            <div v-if="activeMode !== 'offline'" class="space-y-1">
+              <label class="md-caption block">显示昵称（可选）</label>
+              <input
+                v-model="clientOpts.nickname"
+                type="text"
+                placeholder="默认采用 QQ 昵称"
+                class="md-field md-field-sm"
+              />
+            </div>
+
+            <div v-if="activeMode === 'qrcode' && !presetBotId" class="space-y-1 sm:col-span-2">
+              <label class="md-caption block">指定实例 ID（可选，默认采用扫码 QQ 号）</label>
+              <input
+                v-model="clientOpts.botIdInput"
+                type="text"
+                inputmode="numeric"
+                placeholder="留空自动采用扫码 UIN"
+                class="md-field md-field-sm font-mono"
+              />
+            </div>
+
+            <div class="space-y-1">
+              <label class="md-caption block">签名服务 URL（可选）</label>
+              <input
+                ref="signServerUrlInput"
+                v-model="clientOpts.signServerUrl"
+                type="text"
+                :placeholder="DEFAULT_LOCAL_SIGN_URL"
+                class="md-field md-field-sm font-mono"
+              />
+            </div>
+
+            <div class="space-y-1">
+              <label class="md-caption block">签名 Token（可选）</label>
+              <div class="relative">
                 <input
-                  v-model="clientOpts.signServerUrl"
-                  type="text"
-                  :placeholder="`留空默认使用本地容器 ${DEFAULT_LOCAL_SIGN_URL}`"
-                  class="md-input font-mono !text-xs"
+                  v-model="clientOpts.signServerToken"
+                  :type="showSignToken ? 'text' : 'password'"
+                  autocomplete="off"
+                  :placeholder="hasSavedSignToken ? '已保存，留空不变' : 'Bearer Token'"
+                  class="md-field md-field-sm font-mono pr-8"
                 />
-              </div>
-
-              <div class="space-y-1">
-                <label class="md-label-medium text-md-on-surface-variant">
-                  签名鉴权令牌（signServerToken，可选）
-                </label>
-                <div class="relative">
-                  <input
-                    v-model="clientOpts.signServerToken"
-                    :type="showSignToken ? 'text' : 'password'"
-                    autocomplete="off"
-                    placeholder="留空无鉴权；支持 /sec-sign Bearer Token"
-                    class="md-input font-mono !text-xs !pr-9"
-                  />
-                  <button
-                    type="button"
-                    class="md-icon-btn !w-7 !h-7 absolute right-1 top-1/2 -translate-y-1/2"
-                    :title="showSignToken ? '隐藏签名令牌' : '显示签名令牌'"
-                    @click="showSignToken = !showSignToken"
-                  >
-                    <EyeOff v-if="showSignToken" class="w-3.5 h-3.5" />
-                    <Eye v-else class="w-3.5 h-3.5" />
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  class="md-icon-btn md-icon-btn-sm absolute right-1 top-1/2 -translate-y-1/2"
+                  @click="showSignToken = !showSignToken"
+                >
+                  <EyeOff v-if="showSignToken" class="w-3.5 h-3.5" />
+                  <Eye v-else class="w-3.5 h-3.5" />
+                </button>
               </div>
             </div>
-
-            <p class="md-body-small text-md-on-surface-variant leading-relaxed">
-              留空默认使用本地 <code class="font-mono">ntqq-sign</code> 容器（<code class="font-mono">{{ DEFAULT_LOCAL_SIGN_URL }}</code>）并自动同步 <code class="font-mono">AppInfo</code> 协议版本；外部 <code class="font-mono">/sec-sign</code> 端点可通过 <code class="font-mono">signServerToken</code> 配置 Bearer 鉴权。
-            </p>
           </div>
 
-          <label
-            class="flex items-center justify-between gap-3 p-3 rounded-xl bg-md-surface-container"
-          >
-            <div>
-              <div class="md-title-small">启用 IPv6 接入点 (useIpv6)</div>
-              <div class="md-body-small text-md-on-surface-variant">
-                后续连接 MSF 服务器时优先使用 IPv6 通道
-              </div>
-            </div>
-            <input v-model="clientOpts.useIpv6" type="checkbox" class="md-switch" />
-          </label>
-        </div>
+          <div class="flex flex-wrap items-center gap-5 pt-1">
+            <label class="inline-flex items-center gap-2 cursor-pointer">
+              <input v-model="clientOpts.useIpv6" type="checkbox" class="md-switch" />
+              <span class="md-label">优先 IPv6</span>
+            </label>
 
-        <div class="flex items-center justify-end gap-2 pt-1">
-          <button type="button" class="md-btn-text" @click="handleClose">
-            取消
-          </button>
-          <button
-            type="submit"
-            class="md-btn-filled"
-            :disabled="creatingOffline"
-          >
-            {{ creatingOffline ? '正在创建...' : '预建离线 QQ 实例' }}
-          </button>
+            <label v-if="activeMode !== 'offline'" class="inline-flex items-center gap-2 cursor-pointer">
+              <input v-model="clientOpts.autoConnect" type="checkbox" class="md-switch" />
+              <span class="md-label">启动时自动重连</span>
+            </label>
+          </div>
         </div>
-      </form>
+      </div>
     </div>
   </div>
 </template>
