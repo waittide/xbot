@@ -1,18 +1,13 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
-import {
-  AlertCircle,
-  ChevronDown,
-  ChevronUp,
-  Plus,
-  RefreshCw,
-  Save,
-  Trash2,
-} from 'lucide-vue-next'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
+import { Plus, RefreshCw, Save } from 'lucide-vue-next'
 import { apiFetch } from '../api/client'
 import type { AdapterRuntimeStatus, OneBotConfig } from '../api/types'
+import GatewayNodeCard from '../components/GatewayNodeCard.vue'
+import MdDialog from '../components/MdDialog.vue'
 import MdNumberField from '../components/MdNumberField.vue'
+import MdPasswordField from '../components/MdPasswordField.vue'
 import MdSelect, { type SelectOption } from '../components/MdSelect.vue'
 import {
   appStore,
@@ -21,16 +16,15 @@ import {
   refreshAccountsAndConnections,
   refreshConnectionsOnly,
 } from '../stores/app'
-import {
-  formatAdapterKindLabel,
-  formatAdapterStatus,
-  formatBotOptionLabel,
-  formatClockTime,
-} from '../utils/format'
+import { formatBotOptionLabel } from '../utils/format'
 
 type ConfigTab = 'httpServers' | 'httpClients' | 'wsServers' | 'wsClients' | 'general'
 type MsgFmt = 'array' | 'string'
 type WsRoleType = 'Universal' | 'Api' | 'Event'
+
+type UnsavedPrompt =
+  | { kind: 'switchBot'; nextBotId: string }
+  | { kind: 'leaveRoute'; targetPath: string }
 
 const messageFormatOptions: SelectOption<MsgFmt>[] = [
   { value: 'array', label: 'array (消息段)' },
@@ -44,13 +38,20 @@ const wsRoleOptions: SelectOption<WsRoleType>[] = [
 ]
 
 const route = useRoute()
+const router = useRouter()
 
 const selectedBotId = ref<string>('')
 const activeTab = ref<ConfigTab>('httpServers')
 const config = ref<OneBotConfig | null>(null)
+const savedSnapshot = ref<string>('')
 const loading = ref(false)
 const saving = ref(false)
 const expandedKeys = reactive<Record<string, boolean>>({})
+const unsavedPrompt = ref<UnsavedPrompt | null>(null)
+
+let allowLeaveOnce = false
+let connPollTimer: number | null = null
+const followUpTimers: number[] = []
 
 const botSelectOptions = computed<SelectOption[]>(() =>
   appStore.accounts.map((acc) => ({
@@ -64,6 +65,11 @@ const currentAdapters = computed<AdapterRuntimeStatus[]>(() => {
   return conn?.adapters || []
 })
 
+const isDirty = computed(() => {
+  if (!config.value) return false
+  return JSON.stringify(config.value) !== savedSnapshot.value
+})
+
 function findRuntimeStatus(kind: string, name: string): AdapterRuntimeStatus | undefined {
   return currentAdapters.value.find((a) => a.kind === kind && a.name === name)
 }
@@ -71,9 +77,6 @@ function findRuntimeStatus(kind: string, name: string): AdapterRuntimeStatus | u
 function toggleExpand(key: string) {
   expandedKeys[key] = !expandedKeys[key]
 }
-
-let connPollTimer: number | null = null
-const followUpTimers: number[] = []
 
 function clearFollowUpTimers() {
   while (followUpTimers.length > 0) {
@@ -96,6 +99,7 @@ function schedulePostReloadSync() {
 async function loadConfig(botId: string) {
   if (!botId) {
     config.value = null
+    savedSnapshot.value = ''
     return
   }
   loading.value = true
@@ -105,6 +109,7 @@ async function loadConfig(botId: string) {
       refreshConnectionsOnly(),
     ])
     config.value = res.config
+    savedSnapshot.value = JSON.stringify(res.config)
   } catch (e) {
     pushToast(e instanceof Error ? e.message : '读取网关配置失败', 'error')
   } finally {
@@ -112,12 +117,8 @@ async function loadConfig(botId: string) {
   }
 }
 
-watch(selectedBotId, (id) => {
-  if (id) void loadConfig(id)
-})
-
-async function saveConfig() {
-  if (!selectedBotId.value || !config.value) return
+async function saveConfig(): Promise<boolean> {
+  if (!selectedBotId.value || !config.value) return false
   saving.value = true
   try {
     const res = await apiFetch<{
@@ -132,6 +133,7 @@ async function saveConfig() {
     if (res.config) {
       config.value = res.config
     }
+    savedSnapshot.value = JSON.stringify(config.value)
     await refreshAccountsAndConnections()
     schedulePostReloadSync()
     if (res.errors && res.errors.length > 0) {
@@ -139,10 +141,54 @@ async function saveConfig() {
     } else {
       pushToast(res.message || '配置已保存并热重载', 'success')
     }
+    return true
   } catch (e) {
     pushToast(e instanceof Error ? e.message : '保存配置失败', 'error')
+    return false
   } finally {
     saving.value = false
+  }
+}
+
+function applyBotSwitch(nextId: string) {
+  selectedBotId.value = nextId
+  const nextQuery = { ...route.query, botId: nextId }
+  void router.replace({ path: route.path, query: nextQuery })
+  void loadConfig(nextId)
+}
+
+function requestBotSwitch(nextId: string) {
+  if (!nextId || nextId === selectedBotId.value) return
+  if (isDirty.value) {
+    unsavedPrompt.value = { kind: 'switchBot', nextBotId: nextId }
+    return
+  }
+  applyBotSwitch(nextId)
+}
+
+function discardAndProceed() {
+  const prompt = unsavedPrompt.value
+  unsavedPrompt.value = null
+  if (!prompt) return
+  if (prompt.kind === 'switchBot') {
+    applyBotSwitch(prompt.nextBotId)
+  } else {
+    allowLeaveOnce = true
+    void router.push(prompt.targetPath)
+  }
+}
+
+async function saveAndProceed() {
+  const prompt = unsavedPrompt.value
+  if (!prompt) return
+  const ok = await saveConfig()
+  if (!ok) return
+  unsavedPrompt.value = null
+  if (prompt.kind === 'switchBot') {
+    applyBotSwitch(prompt.nextBotId)
+  } else {
+    allowLeaveOnce = true
+    void router.push(prompt.targetPath)
   }
 }
 
@@ -216,20 +262,53 @@ function addWsClient() {
   expandedKeys[`wsClients-${idx}`] = true
 }
 
+function onWindowKeydown(ev: KeyboardEvent) {
+  if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') {
+    if (!selectedBotId.value || !config.value || saving.value) return
+    ev.preventDefault()
+    void saveConfig()
+  }
+}
+
+function onBeforeUnload(ev: BeforeUnloadEvent) {
+  if (isDirty.value) {
+    ev.preventDefault()
+  }
+}
+
+onBeforeRouteLeave((to) => {
+  if (!isDirty.value || allowLeaveOnce) {
+    allowLeaveOnce = false
+    return true
+  }
+  unsavedPrompt.value = { kind: 'leaveRoute', targetPath: to.fullPath }
+  return false
+})
+
 onMounted(async () => {
+  window.addEventListener('keydown', onWindowKeydown)
+  window.addEventListener('beforeunload', onBeforeUnload)
+
   await ensureAccountsLoaded()
   const queryId = typeof route.query.botId === 'string' ? route.query.botId : ''
-  if (queryId && appStore.accounts.some((a) => a.botId === queryId)) {
-    selectedBotId.value = queryId
-  } else if (appStore.accounts[0]) {
-    selectedBotId.value = appStore.accounts[0].botId
+  const initialId =
+    queryId && appStore.accounts.some((a) => a.botId === queryId)
+      ? queryId
+      : appStore.accounts[0]?.botId || ''
+
+  if (initialId) {
+    selectedBotId.value = initialId
+    await loadConfig(initialId)
   }
+
   connPollTimer = window.setInterval(() => {
     void refreshConnectionsOnly()
   }, 3000)
 })
 
 onUnmounted(() => {
+  window.removeEventListener('keydown', onWindowKeydown)
+  window.removeEventListener('beforeunload', onBeforeUnload)
   if (connPollTimer !== null) {
     window.clearInterval(connPollTimer)
   }
@@ -286,20 +365,23 @@ onUnmounted(() => {
       <div v-else />
 
       <div class="flex flex-wrap items-center gap-2">
+        <span v-if="isDirty" class="md-badge md-badge-warn">未保存</span>
+
         <MdSelect
-          v-model="selectedBotId"
+          :model-value="selectedBotId"
           :options="botSelectOptions"
           placeholder="暂无实例"
           size="sm"
           mono
           :disabled="appStore.accounts.length === 0"
           class="w-auto min-w-56"
+          @update:model-value="requestBotSwitch"
         />
 
         <button
           type="button"
           class="md-icon-btn md-icon-btn-sm"
-          title="重新加载"
+          title="重新读取服务端配置"
           :disabled="!selectedBotId || loading"
           @click="loadConfig(selectedBotId)"
         >
@@ -308,8 +390,10 @@ onUnmounted(() => {
 
         <button
           type="button"
-          class="md-btn-filled md-btn-sm"
+          class="md-btn-sm"
+          :class="isDirty ? 'md-btn-filled' : 'md-btn-tonal'"
           :disabled="!selectedBotId || !config || saving"
+          title="保存并热重载 (Ctrl+S)"
           @click="saveConfig"
         >
           <Save class="w-4 h-4" />
@@ -338,135 +422,77 @@ onUnmounted(() => {
         </div>
 
         <div v-else class="md-list">
-          <div v-for="(srv, idx) in config.networks.httpServers" :key="idx">
-            <div class="md-list-row">
-              <div class="flex items-center gap-3 min-w-0">
-                <input v-model="srv.enabled" type="checkbox" class="md-switch" />
-                <button
-                  type="button"
-                  class="text-left min-w-0 cursor-pointer"
-                  @click="toggleExpand(`httpServers-${idx}`)"
-                >
-                  <div class="flex flex-wrap items-center gap-2">
-                    <span class="md-body font-mono font-medium truncate">{{ srv.name }}</span>
-                    <span
-                      class="md-badge"
-                      :class="formatAdapterStatus(findRuntimeStatus('httpServers', srv.name), srv.enabled).cls"
-                      :title="formatAdapterStatus(findRuntimeStatus('httpServers', srv.name), srv.enabled).summary"
-                    >
-                      <span
-                        class="w-1.5 h-1.5 rounded-full"
-                        :class="formatAdapterStatus(findRuntimeStatus('httpServers', srv.name), srv.enabled).dotCls"
-                      />
-                      {{ formatAdapterStatus(findRuntimeStatus('httpServers', srv.name), srv.enabled).label }}
-                    </span>
-                  </div>
-                  <div class="md-caption font-mono truncate">
-                    http://{{ srv.host }}:{{ srv.port }}{{ srv.path }}
-                  </div>
-                </button>
+          <GatewayNodeCard
+            v-for="(srv, idx) in config.networks.httpServers"
+            :key="idx"
+            v-model:enabled="srv.enabled"
+            :name="srv.name"
+            :endpoint="`http://${srv.host}:${srv.port}${srv.path}`"
+            :runtime-status="findRuntimeStatus('httpServers', srv.name)"
+            :expanded="Boolean(expandedKeys[`httpServers-${idx}`])"
+            @toggle="toggleExpand(`httpServers-${idx}`)"
+            @remove="config.networks.httpServers.splice(idx, 1)"
+          >
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+              <div class="space-y-1">
+                <label class="md-caption block">名称</label>
+                <input v-model="srv.name" type="text" class="md-field md-field-sm font-mono" />
               </div>
-
-              <div class="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  class="md-icon-btn md-icon-btn-sm"
-                  @click="toggleExpand(`httpServers-${idx}`)"
-                >
-                  <ChevronUp v-if="expandedKeys[`httpServers-${idx}`]" class="w-4 h-4" />
-                  <ChevronDown v-else class="w-4 h-4" />
-                </button>
-                <button
-                  type="button"
-                  class="md-icon-btn md-icon-btn-sm hover:text-md-error"
-                  title="删除"
-                  @click="config.networks.httpServers.splice(idx, 1)"
-                >
-                  <Trash2 class="w-4 h-4" />
-                </button>
+              <div class="space-y-1">
+                <label class="md-caption block">监听地址</label>
+                <input v-model="srv.host" type="text" class="md-field md-field-sm font-mono" />
               </div>
-            </div>
-
-            <div
-              v-if="findRuntimeStatus('httpServers', srv.name)?.lastError"
-              class="mx-4.5 mb-3 rounded-xl bg-md-error-container/85 text-md-on-error-container px-3 py-2 flex items-start justify-between gap-2 text-xs"
-            >
-              <div class="flex items-start gap-2 min-w-0">
-                <AlertCircle class="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                <span class="font-mono break-all leading-relaxed">
-                  {{ findRuntimeStatus('httpServers', srv.name)!.lastError }}
-                </span>
+              <div class="space-y-1">
+                <label class="md-caption block">端口</label>
+                <MdNumberField v-model="srv.port" :min="1" :max="65535" size="sm" />
               </div>
-              <span
-                v-if="findRuntimeStatus('httpServers', srv.name)?.lastErrorAt"
-                class="font-mono opacity-80 shrink-0 tabular-nums"
-              >
-                {{ formatClockTime(findRuntimeStatus('httpServers', srv.name)!.lastErrorAt) }}
-              </span>
-            </div>
-
-            <div v-if="expandedKeys[`httpServers-${idx}`]" class="px-4.5 pb-4 pt-1 space-y-3">
-              <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-                <div class="space-y-1">
-                  <label class="md-caption block">名称</label>
-                  <input v-model="srv.name" type="text" class="md-field md-field-sm font-mono" />
-                </div>
-                <div class="space-y-1">
-                  <label class="md-caption block">监听地址</label>
-                  <input v-model="srv.host" type="text" class="md-field md-field-sm font-mono" />
-                </div>
-                <div class="space-y-1">
-                  <label class="md-caption block">端口</label>
-                  <MdNumberField v-model="srv.port" :min="1" :max="65535" size="sm" />
-                </div>
-                <div class="space-y-1">
-                  <label class="md-caption block">路径</label>
-                  <input v-model="srv.path" type="text" class="md-field md-field-sm font-mono" />
-                </div>
-                <div class="space-y-1">
-                  <label class="md-caption block">消息格式</label>
-                  <MdSelect
-                    v-model="srv.messageFormat"
-                    :options="messageFormatOptions"
-                    size="sm"
-                  />
-                </div>
-                <div class="space-y-1">
-                  <label class="md-caption block">最大负载 (Bytes)</label>
-                  <MdNumberField
-                    v-model="srv.maxPayloadBytes"
-                    :min="1024"
-                    :step="1048576"
-                    size="sm"
-                  />
-                </div>
-                <div class="space-y-1 sm:col-span-2">
-                  <label class="md-caption block">Access Token（可选）</label>
-                  <input
-                    v-model="srv.accessToken"
-                    type="password"
-                    placeholder="留空不鉴权"
-                    class="md-field md-field-sm font-mono"
-                  />
-                </div>
+              <div class="space-y-1">
+                <label class="md-caption block">路径</label>
+                <input v-model="srv.path" type="text" class="md-field md-field-sm font-mono" />
               </div>
-
-              <div class="flex flex-wrap items-center gap-5 pt-1">
-                <label class="inline-flex items-center gap-2 cursor-pointer">
-                  <input v-model="srv.enableSse" type="checkbox" class="md-switch" />
-                  <span class="md-label">启用 SSE (/_events)</span>
-                </label>
-                <label class="inline-flex items-center gap-2 cursor-pointer">
-                  <input v-model="srv.enableWebSocket" type="checkbox" class="md-switch" />
-                  <span class="md-label">同端口 WS 升级</span>
-                </label>
-                <label class="inline-flex items-center gap-2 cursor-pointer">
-                  <input v-model="srv.reportSelfMessage" type="checkbox" class="md-switch" />
-                  <span class="md-label">上报自身消息</span>
-                </label>
+              <div class="space-y-1">
+                <label class="md-caption block">消息格式</label>
+                <MdSelect
+                  v-model="srv.messageFormat"
+                  :options="messageFormatOptions"
+                  size="sm"
+                />
+              </div>
+              <div class="space-y-1">
+                <label class="md-caption block">最大负载 (Bytes)</label>
+                <MdNumberField
+                  v-model="srv.maxPayloadBytes"
+                  :min="1024"
+                  :step="1048576"
+                  size="sm"
+                />
+              </div>
+              <div class="space-y-1 sm:col-span-2">
+                <label class="md-caption block">Access Token（可选）</label>
+                <MdPasswordField
+                  v-model="srv.accessToken"
+                  size="sm"
+                  mono
+                  placeholder="留空不鉴权"
+                />
               </div>
             </div>
-          </div>
+
+            <div class="flex flex-wrap items-center gap-5 pt-1">
+              <label class="inline-flex items-center gap-2 cursor-pointer">
+                <input v-model="srv.enableSse" type="checkbox" class="md-switch" />
+                <span class="md-label">启用 SSE (/_events)</span>
+              </label>
+              <label class="inline-flex items-center gap-2 cursor-pointer">
+                <input v-model="srv.enableWebSocket" type="checkbox" class="md-switch" />
+                <span class="md-label">同端口 WS 升级</span>
+              </label>
+              <label class="inline-flex items-center gap-2 cursor-pointer">
+                <input v-model="srv.reportSelfMessage" type="checkbox" class="md-switch" />
+                <span class="md-label">上报自身消息</span>
+              </label>
+            </div>
+          </GatewayNodeCard>
         </div>
       </div>
 
@@ -485,105 +511,54 @@ onUnmounted(() => {
         </div>
 
         <div v-else class="md-list">
-          <div v-for="(cli, idx) in config.networks.httpClients" :key="idx">
-            <div class="md-list-row">
-              <div class="flex items-center gap-3 min-w-0">
-                <input v-model="cli.enabled" type="checkbox" class="md-switch" />
-                <button
-                  type="button"
-                  class="text-left min-w-0 cursor-pointer"
-                  @click="toggleExpand(`httpClients-${idx}`)"
-                >
-                  <div class="flex flex-wrap items-center gap-2">
-                    <span class="md-body font-mono font-medium truncate">{{ cli.name }}</span>
-                    <span
-                      class="md-badge"
-                      :class="formatAdapterStatus(findRuntimeStatus('httpClients', cli.name), cli.enabled).cls"
-                      :title="formatAdapterStatus(findRuntimeStatus('httpClients', cli.name), cli.enabled).summary"
-                    >
-                      <span
-                        class="w-1.5 h-1.5 rounded-full"
-                        :class="formatAdapterStatus(findRuntimeStatus('httpClients', cli.name), cli.enabled).dotCls"
-                      />
-                      {{ formatAdapterStatus(findRuntimeStatus('httpClients', cli.name), cli.enabled).label }}
-                    </span>
-                  </div>
-                  <div class="md-caption font-mono truncate">{{ cli.url }}</div>
-                </button>
+          <GatewayNodeCard
+            v-for="(cli, idx) in config.networks.httpClients"
+            :key="idx"
+            v-model:enabled="cli.enabled"
+            :name="cli.name"
+            :endpoint="cli.url"
+            :runtime-status="findRuntimeStatus('httpClients', cli.name)"
+            :expanded="Boolean(expandedKeys[`httpClients-${idx}`])"
+            @toggle="toggleExpand(`httpClients-${idx}`)"
+            @remove="config.networks.httpClients.splice(idx, 1)"
+          >
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+              <div class="space-y-1">
+                <label class="md-caption block">名称</label>
+                <input v-model="cli.name" type="text" class="md-field md-field-sm font-mono" />
               </div>
-
-              <div class="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  class="md-icon-btn md-icon-btn-sm"
-                  @click="toggleExpand(`httpClients-${idx}`)"
-                >
-                  <ChevronUp v-if="expandedKeys[`httpClients-${idx}`]" class="w-4 h-4" />
-                  <ChevronDown v-else class="w-4 h-4" />
-                </button>
-                <button
-                  type="button"
-                  class="md-icon-btn md-icon-btn-sm hover:text-md-error"
-                  title="删除"
-                  @click="config.networks.httpClients.splice(idx, 1)"
-                >
-                  <Trash2 class="w-4 h-4" />
-                </button>
+              <div class="space-y-1 sm:col-span-2">
+                <label class="md-caption block">Webhook URL</label>
+                <input v-model="cli.url" type="text" class="md-field md-field-sm font-mono" />
+              </div>
+              <div class="space-y-1">
+                <label class="md-caption block">超时 (ms)</label>
+                <MdNumberField v-model="cli.timeoutMs" :min="500" :step="500" size="sm" />
+              </div>
+              <div class="space-y-1">
+                <label class="md-caption block">消息格式</label>
+                <MdSelect
+                  v-model="cli.messageFormat"
+                  :options="messageFormatOptions"
+                  size="sm"
+                />
+              </div>
+              <div class="space-y-1 sm:col-span-3">
+                <label class="md-caption block">Secret / Access Token（可选）</label>
+                <MdPasswordField
+                  v-model="cli.accessToken"
+                  size="sm"
+                  mono
+                  placeholder="留空不签名"
+                />
               </div>
             </div>
 
-            <div
-              v-if="findRuntimeStatus('httpClients', cli.name)?.lastError"
-              class="mx-4.5 mb-3 rounded-xl bg-md-error-container/85 text-md-on-error-container px-3 py-2 flex items-start justify-between gap-2 text-xs"
-            >
-              <div class="flex items-start gap-2 min-w-0">
-                <AlertCircle class="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                <span class="font-mono break-all leading-relaxed">
-                  {{ findRuntimeStatus('httpClients', cli.name)!.lastError }}
-                </span>
-              </div>
-              <span
-                v-if="findRuntimeStatus('httpClients', cli.name)?.lastErrorAt"
-                class="font-mono opacity-80 shrink-0 tabular-nums"
-              >
-                {{ formatClockTime(findRuntimeStatus('httpClients', cli.name)!.lastErrorAt) }}
-              </span>
-            </div>
-
-            <div v-if="expandedKeys[`httpClients-${idx}`]" class="px-4.5 pb-4 pt-1 space-y-3">
-              <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-                <div class="space-y-1">
-                  <label class="md-caption block">名称</label>
-                  <input v-model="cli.name" type="text" class="md-field md-field-sm font-mono" />
-                </div>
-                <div class="space-y-1 sm:col-span-2">
-                  <label class="md-caption block">Webhook URL</label>
-                  <input v-model="cli.url" type="text" class="md-field md-field-sm font-mono" />
-                </div>
-                <div class="space-y-1">
-                  <label class="md-caption block">超时 (ms)</label>
-                  <MdNumberField v-model="cli.timeoutMs" :min="500" :step="500" size="sm" />
-                </div>
-                <div class="space-y-1">
-                  <label class="md-caption block">消息格式</label>
-                  <MdSelect
-                    v-model="cli.messageFormat"
-                    :options="messageFormatOptions"
-                    size="sm"
-                  />
-                </div>
-                <div class="space-y-1 sm:col-span-3">
-                  <label class="md-caption block">Secret / Access Token（可选）</label>
-                  <input v-model="cli.accessToken" type="password" class="md-field md-field-sm font-mono" />
-                </div>
-              </div>
-
-              <label class="inline-flex items-center gap-2 cursor-pointer pt-1">
-                <input v-model="cli.reportSelfMessage" type="checkbox" class="md-switch" />
-                <span class="md-label">上报自身消息</span>
-              </label>
-            </div>
-          </div>
+            <label class="inline-flex items-center gap-2 cursor-pointer pt-1">
+              <input v-model="cli.reportSelfMessage" type="checkbox" class="md-switch" />
+              <span class="md-label">上报自身消息</span>
+            </label>
+          </GatewayNodeCard>
         </div>
       </div>
 
@@ -602,125 +577,72 @@ onUnmounted(() => {
         </div>
 
         <div v-else class="md-list">
-          <div v-for="(ws, idx) in config.networks.wsServers" :key="idx">
-            <div class="md-list-row">
-              <div class="flex items-center gap-3 min-w-0">
-                <input v-model="ws.enabled" type="checkbox" class="md-switch" />
-                <button
-                  type="button"
-                  class="text-left min-w-0 cursor-pointer"
-                  @click="toggleExpand(`wsServers-${idx}`)"
-                >
-                  <div class="flex flex-wrap items-center gap-2">
-                    <span class="md-body font-mono font-medium truncate">{{ ws.name }}</span>
-                    <span class="md-badge md-badge-neutral font-mono">{{ ws.role }}</span>
-                    <span
-                      class="md-badge"
-                      :class="formatAdapterStatus(findRuntimeStatus('wsServers', ws.name), ws.enabled).cls"
-                      :title="formatAdapterStatus(findRuntimeStatus('wsServers', ws.name), ws.enabled).summary"
-                    >
-                      <span
-                        class="w-1.5 h-1.5 rounded-full"
-                        :class="formatAdapterStatus(findRuntimeStatus('wsServers', ws.name), ws.enabled).dotCls"
-                      />
-                      {{ formatAdapterStatus(findRuntimeStatus('wsServers', ws.name), ws.enabled).label }}
-                    </span>
-                  </div>
-                  <div class="md-caption font-mono truncate">
-                    ws://{{ ws.host }}:{{ ws.port }}{{ ws.path }}
-                  </div>
-                </button>
+          <GatewayNodeCard
+            v-for="(ws, idx) in config.networks.wsServers"
+            :key="idx"
+            v-model:enabled="ws.enabled"
+            :name="ws.name"
+            :role-badge="ws.role"
+            :endpoint="`ws://${ws.host}:${ws.port}${ws.path}`"
+            :runtime-status="findRuntimeStatus('wsServers', ws.name)"
+            :expanded="Boolean(expandedKeys[`wsServers-${idx}`])"
+            @toggle="toggleExpand(`wsServers-${idx}`)"
+            @remove="config.networks.wsServers.splice(idx, 1)"
+          >
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+              <div class="space-y-1">
+                <label class="md-caption block">名称</label>
+                <input v-model="ws.name" type="text" class="md-field md-field-sm font-mono" />
               </div>
-
-              <div class="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  class="md-icon-btn md-icon-btn-sm"
-                  @click="toggleExpand(`wsServers-${idx}`)"
-                >
-                  <ChevronUp v-if="expandedKeys[`wsServers-${idx}`]" class="w-4 h-4" />
-                  <ChevronDown v-else class="w-4 h-4" />
-                </button>
-                <button
-                  type="button"
-                  class="md-icon-btn md-icon-btn-sm hover:text-md-error"
-                  title="删除"
-                  @click="config.networks.wsServers.splice(idx, 1)"
-                >
-                  <Trash2 class="w-4 h-4" />
-                </button>
+              <div class="space-y-1">
+                <label class="md-caption block">监听地址</label>
+                <input v-model="ws.host" type="text" class="md-field md-field-sm font-mono" />
+              </div>
+              <div class="space-y-1">
+                <label class="md-caption block">端口</label>
+                <MdNumberField v-model="ws.port" :min="1" :max="65535" size="sm" />
+              </div>
+              <div class="space-y-1">
+                <label class="md-caption block">路径</label>
+                <input v-model="ws.path" type="text" class="md-field md-field-sm font-mono" />
+              </div>
+              <div class="space-y-1">
+                <label class="md-caption block">角色</label>
+                <MdSelect v-model="ws.role" :options="wsRoleOptions" size="sm" />
+              </div>
+              <div class="space-y-1">
+                <label class="md-caption block">消息格式</label>
+                <MdSelect
+                  v-model="ws.messageFormat"
+                  :options="messageFormatOptions"
+                  size="sm"
+                />
+              </div>
+              <div class="space-y-1">
+                <label class="md-caption block">最大负载 (Bytes)</label>
+                <MdNumberField
+                  v-model="ws.maxPayloadBytes"
+                  :min="1024"
+                  :step="1048576"
+                  size="sm"
+                />
+              </div>
+              <div class="space-y-1">
+                <label class="md-caption block">Access Token（可选）</label>
+                <MdPasswordField
+                  v-model="ws.accessToken"
+                  size="sm"
+                  mono
+                  placeholder="留空不鉴权"
+                />
               </div>
             </div>
 
-            <div
-              v-if="findRuntimeStatus('wsServers', ws.name)?.lastError"
-              class="mx-4.5 mb-3 rounded-xl bg-md-error-container/85 text-md-on-error-container px-3 py-2 flex items-start justify-between gap-2 text-xs"
-            >
-              <div class="flex items-start gap-2 min-w-0">
-                <AlertCircle class="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                <span class="font-mono break-all leading-relaxed">
-                  {{ findRuntimeStatus('wsServers', ws.name)!.lastError }}
-                </span>
-              </div>
-              <span
-                v-if="findRuntimeStatus('wsServers', ws.name)?.lastErrorAt"
-                class="font-mono opacity-80 shrink-0 tabular-nums"
-              >
-                {{ formatClockTime(findRuntimeStatus('wsServers', ws.name)!.lastErrorAt) }}
-              </span>
-            </div>
-
-            <div v-if="expandedKeys[`wsServers-${idx}`]" class="px-4.5 pb-4 pt-1 space-y-3">
-              <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-                <div class="space-y-1">
-                  <label class="md-caption block">名称</label>
-                  <input v-model="ws.name" type="text" class="md-field md-field-sm font-mono" />
-                </div>
-                <div class="space-y-1">
-                  <label class="md-caption block">Host</label>
-                  <input v-model="ws.host" type="text" class="md-field md-field-sm font-mono" />
-                </div>
-                <div class="space-y-1">
-                  <label class="md-caption block">Port</label>
-                  <MdNumberField v-model="ws.port" :min="1" :max="65535" size="sm" />
-                </div>
-                <div class="space-y-1">
-                  <label class="md-caption block">Path</label>
-                  <input v-model="ws.path" type="text" class="md-field md-field-sm font-mono" />
-                </div>
-                <div class="space-y-1">
-                  <label class="md-caption block">角色</label>
-                  <MdSelect v-model="ws.role" :options="wsRoleOptions" size="sm" />
-                </div>
-                <div class="space-y-1">
-                  <label class="md-caption block">消息格式</label>
-                  <MdSelect
-                    v-model="ws.messageFormat"
-                    :options="messageFormatOptions"
-                    size="sm"
-                  />
-                </div>
-                <div class="space-y-1">
-                  <label class="md-caption block">最大负载 (Bytes)</label>
-                  <MdNumberField
-                    v-model="ws.maxPayloadBytes"
-                    :min="1024"
-                    :step="1048576"
-                    size="sm"
-                  />
-                </div>
-                <div class="space-y-1">
-                  <label class="md-caption block">Access Token</label>
-                  <input v-model="ws.accessToken" type="password" class="md-field md-field-sm font-mono" />
-                </div>
-              </div>
-
-              <label class="inline-flex items-center gap-2 cursor-pointer pt-1">
-                <input v-model="ws.reportSelfMessage" type="checkbox" class="md-switch" />
-                <span class="md-label">上报自身消息</span>
-              </label>
-            </div>
-          </div>
+            <label class="inline-flex items-center gap-2 cursor-pointer pt-1">
+              <input v-model="ws.reportSelfMessage" type="checkbox" class="md-switch" />
+              <span class="md-label">上报自身消息</span>
+            </label>
+          </GatewayNodeCard>
         </div>
       </div>
 
@@ -739,215 +661,164 @@ onUnmounted(() => {
         </div>
 
         <div v-else class="md-list">
-          <div v-for="(wsc, idx) in config.networks.wsClients" :key="idx">
-            <div class="md-list-row">
-              <div class="flex items-center gap-3 min-w-0">
-                <input v-model="wsc.enabled" type="checkbox" class="md-switch" />
-                <button
-                  type="button"
-                  class="text-left min-w-0 cursor-pointer"
-                  @click="toggleExpand(`wsClients-${idx}`)"
-                >
-                  <div class="flex flex-wrap items-center gap-2">
-                    <span class="md-body font-mono font-medium truncate">{{ wsc.name }}</span>
-                    <span class="md-badge md-badge-neutral font-mono">{{ wsc.role }}</span>
-                    <span
-                      class="md-badge"
-                      :class="formatAdapterStatus(findRuntimeStatus('wsClients', wsc.name), wsc.enabled).cls"
-                      :title="formatAdapterStatus(findRuntimeStatus('wsClients', wsc.name), wsc.enabled).summary"
-                    >
-                      <span
-                        class="w-1.5 h-1.5 rounded-full"
-                        :class="formatAdapterStatus(findRuntimeStatus('wsClients', wsc.name), wsc.enabled).dotCls"
-                      />
-                      {{ formatAdapterStatus(findRuntimeStatus('wsClients', wsc.name), wsc.enabled).label }}
-                    </span>
-                  </div>
-                  <div class="md-caption font-mono truncate">{{ wsc.url }}</div>
-                </button>
-              </div>
-
-              <div class="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  class="md-icon-btn md-icon-btn-sm"
-                  @click="toggleExpand(`wsClients-${idx}`)"
-                >
-                  <ChevronUp v-if="expandedKeys[`wsClients-${idx}`]" class="w-4 h-4" />
-                  <ChevronDown v-else class="w-4 h-4" />
-                </button>
-                <button
-                  type="button"
-                  class="md-icon-btn md-icon-btn-sm hover:text-md-error"
-                  title="删除"
-                  @click="config.networks.wsClients.splice(idx, 1)"
-                >
-                  <Trash2 class="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-
-            <div
-              v-if="findRuntimeStatus('wsClients', wsc.name)?.lastError"
-              class="mx-4.5 mb-3 rounded-xl bg-md-error-container/85 text-md-on-error-container px-3 py-2 flex items-start justify-between gap-2 text-xs"
-            >
-              <div class="flex items-start gap-2 min-w-0">
-                <AlertCircle class="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                <span class="font-mono break-all leading-relaxed">
-                  {{ findRuntimeStatus('wsClients', wsc.name)!.lastError }}
-                </span>
-              </div>
-              <span
-                v-if="findRuntimeStatus('wsClients', wsc.name)?.lastErrorAt"
-                class="font-mono opacity-80 shrink-0 tabular-nums"
-              >
-                {{ formatClockTime(findRuntimeStatus('wsClients', wsc.name)!.lastErrorAt) }}
-              </span>
-            </div>
-
-            <div v-if="expandedKeys[`wsClients-${idx}`]" class="px-4.5 pb-4 pt-1 space-y-3">
-              <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-                <div class="space-y-1">
-                  <label class="md-caption block">名称</label>
-                  <input v-model="wsc.name" type="text" class="md-field md-field-sm font-mono" />
-                </div>
-                <div class="space-y-1 sm:col-span-2">
-                  <label class="md-caption block">远端 WS URL</label>
-                  <input v-model="wsc.url" type="text" class="md-field md-field-sm font-mono" />
-                </div>
-                <div class="space-y-1">
-                  <label class="md-caption block">重连间隔 (ms)</label>
-                  <MdNumberField
-                    v-model="wsc.reconnectIntervalMs"
-                    :min="1000"
-                    :step="500"
-                    size="sm"
-                  />
-                </div>
-                <div class="space-y-1">
-                  <label class="md-caption block">角色</label>
-                  <MdSelect v-model="wsc.role" :options="wsRoleOptions" size="sm" />
-                </div>
-                <div class="space-y-1">
-                  <label class="md-caption block">消息格式</label>
-                  <MdSelect
-                    v-model="wsc.messageFormat"
-                    :options="messageFormatOptions"
-                    size="sm"
-                  />
-                </div>
-                <div class="space-y-1">
-                  <label class="md-caption block">最大负载 (Bytes)</label>
-                  <MdNumberField
-                    v-model="wsc.maxPayloadBytes"
-                    :min="1024"
-                    :step="1048576"
-                    size="sm"
-                  />
-                </div>
-                <div class="space-y-1">
-                  <label class="md-caption block">Access Token</label>
-                  <input v-model="wsc.accessToken" type="password" class="md-field md-field-sm font-mono" />
-                </div>
-              </div>
-
-              <label class="inline-flex items-center gap-2 cursor-pointer pt-1">
-                <input v-model="wsc.reportSelfMessage" type="checkbox" class="md-switch" />
-                <span class="md-label">上报自身消息</span>
-              </label>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <!-- Tab 5: General & Runtime Status -->
-      <div v-else class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        <div class="lg:col-span-7 space-y-2.5">
-          <h3 class="md-title px-1">通用策略</h3>
-
-          <div class="md-list">
-            <label class="md-list-row cursor-pointer">
-              <div>
-                <div class="md-body font-medium">启用状态触发指令</div>
-                <div class="md-caption">收到指定触发词时自动回复运行状态</div>
-              </div>
-              <input v-model="config.statusCommand.enabled" type="checkbox" class="md-switch" />
-            </label>
-
-            <div v-if="config.statusCommand.enabled" class="p-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <GatewayNodeCard
+            v-for="(wsc, idx) in config.networks.wsClients"
+            :key="idx"
+            v-model:enabled="wsc.enabled"
+            :name="wsc.name"
+            :role-badge="wsc.role"
+            :endpoint="wsc.url"
+            :runtime-status="findRuntimeStatus('wsClients', wsc.name)"
+            :expanded="Boolean(expandedKeys[`wsClients-${idx}`])"
+            @toggle="toggleExpand(`wsClients-${idx}`)"
+            @remove="config.networks.wsClients.splice(idx, 1)"
+          >
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
               <div class="space-y-1">
-                <label class="md-caption block">触发词</label>
-                <input v-model="config.statusCommand.trigger" type="text" class="md-field md-field-sm font-mono" />
+                <label class="md-caption block">名称</label>
+                <input v-model="wsc.name" type="text" class="md-field md-field-sm font-mono" />
+              </div>
+              <div class="space-y-1 sm:col-span-2">
+                <label class="md-caption block">远端 WS URL</label>
+                <input v-model="wsc.url" type="text" class="md-field md-field-sm font-mono" />
               </div>
               <div class="space-y-1">
-                <label class="md-caption block">冷却时间 (秒)</label>
+                <label class="md-caption block">重连间隔 (ms)</label>
                 <MdNumberField
-                  v-model="config.statusCommand.cooldownSeconds"
-                  :min="0"
-                  :step="1"
+                  v-model="wsc.reconnectIntervalMs"
+                  :min="1000"
+                  :step="500"
                   size="sm"
                 />
               </div>
-            </div>
-
-            <label v-if="config.statusCommand.enabled" class="md-list-row cursor-pointer">
-              <div>
-                <div class="md-body font-medium">拦截状态指令</div>
-                <div class="md-caption">不继续向下游插件广播该条消息</div>
+              <div class="space-y-1">
+                <label class="md-caption block">角色</label>
+                <MdSelect v-model="wsc.role" :options="wsRoleOptions" size="sm" />
               </div>
-              <input v-model="config.statusCommand.swallow" type="checkbox" class="md-switch" />
-            </label>
-
-            <label class="md-list-row cursor-pointer">
-              <div>
-                <div class="md-body font-medium">SQLite 消息与媒体持久化</div>
-                <div class="md-caption">支撑 get_msg 与历史消息查询，关闭后跳过落盘</div>
-              </div>
-              <input v-model="config.historySync.enabled" type="checkbox" class="md-switch" />
-            </label>
-          </div>
-        </div>
-
-        <div class="lg:col-span-5 space-y-2.5">
-          <h3 class="md-title px-1">节点运行状态</h3>
-
-          <div v-if="currentAdapters.length === 0" class="md-pane p-6 text-center md-caption">
-            当前实例尚未启用网络节点
-          </div>
-
-          <div v-else class="md-list">
-            <div
-              v-for="ad in currentAdapters"
-              :key="`${ad.kind}-${ad.name}`"
-              class="md-list-row"
-            >
-              <div class="min-w-0 space-y-0.5">
-                <div class="md-body font-mono font-medium truncate">{{ ad.name }}</div>
-                <div class="md-caption truncate">
-                  {{ formatAdapterKindLabel(ad.kind) }} · {{ ad.detail }}
-                </div>
-                <div v-if="ad.lastError" class="text-xs text-md-error font-mono break-all">
-                  {{ ad.lastError }}
-                  <span v-if="ad.lastErrorAt" class="opacity-75">
-                    ({{ formatClockTime(ad.lastErrorAt) }})
-                  </span>
-                </div>
-              </div>
-              <span
-                class="md-badge shrink-0"
-                :class="formatAdapterStatus(ad).cls"
-                :title="formatAdapterStatus(ad).summary"
-              >
-                <span
-                  class="w-1.5 h-1.5 rounded-full"
-                  :class="formatAdapterStatus(ad).dotCls"
+              <div class="space-y-1">
+                <label class="md-caption block">消息格式</label>
+                <MdSelect
+                  v-model="wsc.messageFormat"
+                  :options="messageFormatOptions"
+                  size="sm"
                 />
-                {{ formatAdapterStatus(ad).label }}
-              </span>
+              </div>
+              <div class="space-y-1">
+                <label class="md-caption block">最大负载 (Bytes)</label>
+                <MdNumberField
+                  v-model="wsc.maxPayloadBytes"
+                  :min="1024"
+                  :step="1048576"
+                  size="sm"
+                />
+              </div>
+              <div class="space-y-1">
+                <label class="md-caption block">Access Token（可选）</label>
+                <MdPasswordField
+                  v-model="wsc.accessToken"
+                  size="sm"
+                  mono
+                  placeholder="留空不鉴权"
+                />
+              </div>
             </div>
-          </div>
+
+            <label class="inline-flex items-center gap-2 cursor-pointer pt-1">
+              <input v-model="wsc.reportSelfMessage" type="checkbox" class="md-switch" />
+              <span class="md-label">上报自身消息</span>
+            </label>
+          </GatewayNodeCard>
         </div>
       </div>
+
+      <!-- Tab 5: General Policy (Single-Column Clean Layout) -->
+      <div v-else class="md-list">
+        <label class="md-list-row cursor-pointer">
+          <div>
+            <div class="md-body font-medium">启用状态触发指令</div>
+            <div class="md-caption">收到指定触发词时自动回复运行状态</div>
+          </div>
+          <input v-model="config.statusCommand.enabled" type="checkbox" class="md-switch" />
+        </label>
+
+        <div
+          v-if="config.statusCommand.enabled"
+          class="p-4 grid grid-cols-1 sm:grid-cols-2 gap-3"
+        >
+          <div class="space-y-1">
+            <label class="md-caption block">触发词</label>
+            <input
+              v-model="config.statusCommand.trigger"
+              type="text"
+              class="md-field md-field-sm font-mono"
+            />
+          </div>
+          <div class="space-y-1">
+            <label class="md-caption block">冷却时间 (秒)</label>
+            <MdNumberField
+              v-model="config.statusCommand.cooldownSeconds"
+              :min="0"
+              :step="1"
+              size="sm"
+            />
+          </div>
+        </div>
+
+        <label v-if="config.statusCommand.enabled" class="md-list-row cursor-pointer">
+          <div>
+            <div class="md-body font-medium">拦截状态指令</div>
+            <div class="md-caption">不继续向下游插件广播该条消息</div>
+          </div>
+          <input v-model="config.statusCommand.swallow" type="checkbox" class="md-switch" />
+        </label>
+
+        <label class="md-list-row cursor-pointer">
+          <div>
+            <div class="md-body font-medium">SQLite 消息与媒体持久化</div>
+            <div class="md-caption">支撑 get_msg 与历史消息查询，关闭后跳过落盘</div>
+          </div>
+          <input v-model="config.historySync.enabled" type="checkbox" class="md-switch" />
+        </label>
+      </div>
     </template>
+
+    <!-- Unsaved Changes Guard Dialog -->
+    <MdDialog
+      :open="Boolean(unsavedPrompt)"
+      :persistent="saving"
+      class="space-y-4"
+      @close="unsavedPrompt = null"
+    >
+      <h3 class="md-title-lg">有未保存的网关配置</h3>
+      <p class="md-body text-md-on-surface-variant">
+        当前网关配置已修改但尚未保存重载，直接离开将丢失这些更改。
+      </p>
+      <div class="flex flex-wrap items-center justify-end gap-2">
+        <button
+          type="button"
+          class="md-btn-text"
+          :disabled="saving"
+          @click="unsavedPrompt = null"
+        >
+          取消
+        </button>
+        <button
+          type="button"
+          class="md-btn-danger"
+          :disabled="saving"
+          @click="discardAndProceed"
+        >
+          放弃更改
+        </button>
+        <button
+          type="button"
+          class="md-btn-filled"
+          :disabled="saving"
+          @click="saveAndProceed"
+        >
+          {{ saving ? '保存中...' : '保存并继续' }}
+        </button>
+      </div>
+    </MdDialog>
   </div>
 </template>
