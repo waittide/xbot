@@ -1853,3 +1853,155 @@ pub async fn execute_quick_operation(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+    use tokio::sync::broadcast;
+    use xbot_adapter_sandbox::SandboxSession;
+    use xbot_infra::SqliteMessageStore;
+
+    fn make_test_ctx() -> ActionExecContext {
+        let session: Arc<dyn ProtocolSession> =
+            SandboxSession::new(100_861_001, "XBot-Test".to_string(), 888_001);
+        let store: Arc<dyn MessageStorePort> =
+            Arc::new(SqliteMessageStore::open_in_memory().unwrap());
+        let converter = Arc::new(EventConverter::new(Arc::clone(&store)));
+        let (event_broadcaster, _) = broadcast::channel(64);
+        let (debug_tx, _) = broadcast::channel(64);
+        ActionExecContext {
+            session,
+            store,
+            converter,
+            event_broadcaster,
+            debug_tx,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_action_catalog_completeness_and_dispatch() {
+        let catalog = action_catalog();
+        let names: HashSet<&str> = catalog.iter().map(|a| a.name).collect();
+        assert_eq!(
+            names.len(),
+            catalog.len(),
+            "duplicate action names in catalog"
+        );
+
+        for required in [
+            "upload_forward_msg",
+            "forward_friend_single_msg",
+            "forward_group_single_msg",
+            "get_group_honor_info",
+            "get_online_clients",
+            "clean_cache",
+            "check_url_safely",
+        ] {
+            assert!(
+                names.contains(required),
+                "missing `{required}` in action_catalog()"
+            );
+        }
+
+        let ctx = make_test_ctx();
+        ctx.session.connect().await.unwrap();
+
+        for meta in &catalog {
+            let res = dispatch_action(&ctx, meta.name, &json!({})).await;
+            assert!(
+                !matches!(res, Err(OneBotError::UnknownAction(_))),
+                "catalog action `{}` returned UnknownAction",
+                meta.name
+            );
+            for alias in &meta.aliases {
+                let alias_res = dispatch_action(&ctx, alias, &json!({})).await;
+                assert!(
+                    !matches!(alias_res, Err(OneBotError::UnknownAction(_))),
+                    "catalog alias `{alias}` returned UnknownAction"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_private_emoji_likes_rejected_and_forward_reply_lookup() {
+        let ctx = make_test_ctx();
+        ctx.session.connect().await.unwrap();
+
+        let priv_sent = dispatch_action(
+            &ctx,
+            "send_private_msg",
+            &json!({ "user_id": 20001, "message": "private hello" }),
+        )
+        .await
+        .unwrap();
+        let priv_mid = priv_sent["message_id"].as_i64().unwrap();
+
+        let emoji_err = dispatch_action(
+            &ctx,
+            "get_msg_emoji_likes",
+            &json!({ "message_id": priv_mid }),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(emoji_err, OneBotError::BadParam(ref f, _) if f == "message_id"));
+
+        let m1_sent = dispatch_action(
+            &ctx,
+            "send_group_msg",
+            &json!({ "group_id": 888_001, "message": "root group msg" }),
+        )
+        .await
+        .unwrap();
+        let m1_id = m1_sent["message_id"].as_i64().unwrap() as i32;
+
+        let m2_sent = dispatch_action(
+            &ctx,
+            "send_group_msg",
+            &json!({
+                "group_id": 888_001,
+                "message": format!("[CQ:reply,id={m1_id}]replying to root")
+            }),
+        )
+        .await
+        .unwrap();
+        let m2_id = m2_sent["message_id"].as_i64().unwrap() as i32;
+
+        let fwd_single = dispatch_action(
+            &ctx,
+            "forward_group_single_msg",
+            &json!({ "group_id": 888_001, "message_id": m2_id }),
+        )
+        .await
+        .unwrap();
+        let fwd_single_id = fwd_single["message_id"].as_i64().unwrap() as i32;
+        let fwd_single_row = ctx.store.get_message(fwd_single_id).unwrap().unwrap();
+        let orig_m1_row = ctx.store.get_message(m1_id).unwrap().unwrap();
+        assert!(fwd_single_row.elements.iter().any(|el| matches!(
+            el,
+            MessageElement::Reply { sequence, .. } if *sequence == orig_m1_row.sequence
+        )));
+
+        let fwd_multi = dispatch_action(
+            &ctx,
+            "send_group_forward_msg",
+            &json!({
+                "group_id": 888_001,
+                "messages": [{ "type": "node", "data": { "id": m2_id.to_string() } }]
+            }),
+        )
+        .await
+        .unwrap();
+        let res_id = fwd_multi["res_id"].as_str().unwrap().to_string();
+
+        let fetched = dispatch_action(&ctx, "get_forward_msg", &json!({ "id": res_id }))
+            .await
+            .unwrap();
+        let reply_seg_id = fetched["messages"][0]["data"]["message"][0]["data"]["id"]
+            .as_str()
+            .unwrap();
+        assert_eq!(reply_seg_id, m1_id.to_string());
+    }
+}

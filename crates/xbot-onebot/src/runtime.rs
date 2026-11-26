@@ -405,4 +405,491 @@ mod tests {
         rt.shutdown().await;
         let _ = session.disconnect().await;
     }
+
+    #[tokio::test]
+    async fn test_history_sync_disabled_wiretap_and_message_id_random() {
+        assert!(OneBotConfig::default().history_sync.enabled);
+        let parsed_default: OneBotConfig = serde_json::from_str("{}").unwrap();
+        assert!(parsed_default.history_sync.enabled);
+
+        let deser_frame: DebugWireFrame = serde_json::from_value(json!({
+            "kind": "event",
+            "botId": "100861001",
+            "event": { "post_type": "message_sent" }
+        }))
+        .unwrap();
+        match deser_frame {
+            DebugWireFrame::Event { bot_id, .. } => assert_eq!(bot_id, "100861001"),
+            _ => panic!("expected Event frame"),
+        }
+
+        let session: Arc<dyn ProtocolSession> =
+            SandboxSession::new(100_861_001, "XBot-NoSync".to_string(), 888_001);
+        session.connect().await.unwrap();
+        let store: Arc<dyn MessageStorePort> =
+            Arc::new(SqliteMessageStore::open_in_memory().unwrap());
+        let (dbg_tx, mut dbg_rx) = broadcast::channel(64);
+
+        let mut cfg = OneBotConfig::default();
+        cfg.history_sync.enabled = false;
+
+        let rt = OneBotRuntime::new(Arc::clone(&session), Arc::clone(&store), cfg, dbg_tx);
+        let mut ev_rx = rt.subscribe_events();
+
+        let send_resp = rt
+            .invoke_action(
+                "send_group_msg",
+                json!({ "group_id": 888_001, "message": "outbound without history sync" }),
+                None,
+            )
+            .await;
+        assert_eq!(send_resp.retcode, 0);
+        assert_eq!(store.storage_stats().message_count, 0);
+
+        let mut saw_outbound_wiretap = false;
+        while let Ok(frame) = dbg_rx.try_recv() {
+            if let DebugWireFrame::Event { bot_id, event } = frame
+                && bot_id == "100861001"
+                && event["post_type"] == "message_sent"
+            {
+                saw_outbound_wiretap = true;
+            }
+        }
+        assert!(
+            saw_outbound_wiretap,
+            "outbound message_sent should be emitted on debug_tx"
+        );
+        let _ = ev_rx.try_recv();
+
+        let mk_inbound = |random: u32| InboundMessage {
+            is_group: true,
+            group_id: Some(888_001),
+            group_name: "Test Group".to_string(),
+            sender_id: 20001,
+            sender_name: "Alice".to_string(),
+            sender_card: "Alice".to_string(),
+            sender_level: 80,
+            sender_role: GroupRole::Owner,
+            target_id: 100_861_001,
+            sequence: 9001,
+            client_sequence: 9001,
+            random,
+            time: 1_730_001_000,
+            elements: vec![
+                MessageElement::Image {
+                    file: "img_nosync.png".to_string(),
+                    url: "https://example.com/img_nosync.png".to_string(),
+                    summary: "[图片]".to_string(),
+                    sub_type: 0,
+                },
+                MessageElement::Text {
+                    text: "hello".to_string(),
+                },
+            ],
+        };
+
+        session.inject_event(DomainEvent::MessageReceived(mk_inbound(111)));
+        let ev1 = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        session.inject_event(DomainEvent::MessageReceived(mk_inbound(222)));
+        let ev2 = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_ne!(ev1["message_id"], ev2["message_id"]);
+        assert_eq!(store.storage_stats().message_count, 0);
+        assert!(
+            store
+                .get_media("image", "img_nosync.png")
+                .unwrap()
+                .is_none()
+        );
+
+        session.inject_event(DomainEvent::GroupMessageRecalled {
+            group_id: 888_001,
+            operator_id: 20001,
+            author_id: 20001,
+            sequence: 9001,
+            random: 222,
+            time: 1_730_001_000,
+        });
+        let recall_ev = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recall_ev["notice_type"], "group_recall");
+        assert_eq!(recall_ev["message_id"], ev2["message_id"]);
+
+        rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_ws_binary_frame_api_calls_forward_and_reverse() {
+        use crate::config::WsClientConfig;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+        let session: Arc<dyn ProtocolSession> =
+            SandboxSession::new(100_861_002, "XBot-WSBin".to_string(), 888_001);
+        session.connect().await.unwrap();
+        let store: Arc<dyn MessageStorePort> =
+            Arc::new(SqliteMessageStore::open_in_memory().unwrap());
+        let (dbg_tx, _) = broadcast::channel(32);
+
+        let ws_srv_port = pick_free_port().await;
+        let rev_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rev_port = rev_listener.local_addr().unwrap().port();
+
+        let cfg = OneBotConfig {
+            networks: NetworkConfigs {
+                http_servers: vec![],
+                http_clients: vec![],
+                ws_servers: vec![WsServerConfig {
+                    name: "ws-bin-srv".to_string(),
+                    enabled: true,
+                    host: "127.0.0.1".to_string(),
+                    port: ws_srv_port,
+                    path: "/".to_string(),
+                    role: WsRole::Api,
+                    max_payload_bytes: 1024 * 1024,
+                    access_token: String::new(),
+                    message_format: MessageFormat::Array,
+                    report_self_message: false,
+                }],
+                ws_clients: vec![WsClientConfig {
+                    name: "ws-bin-cli".to_string(),
+                    enabled: true,
+                    url: format!("ws://127.0.0.1:{rev_port}/ws"),
+                    role: WsRole::Api,
+                    reconnect_interval_ms: 1_000,
+                    max_payload_bytes: 1024 * 1024,
+                    access_token: String::new(),
+                    message_format: MessageFormat::Array,
+                    report_self_message: false,
+                }],
+            },
+            ..Default::default()
+        };
+
+        let rt = OneBotRuntime::new(Arc::clone(&session), store, cfg.clone(), dbg_tx);
+        let errs = rt.apply_config(cfg).await;
+        assert!(errs.is_empty(), "ws bind errors: {errs:?}");
+
+        let (mut fwd_ws, _) = connect_async(format!("ws://127.0.0.1:{ws_srv_port}/"))
+            .await
+            .unwrap();
+        let bin_req = json!({
+            "action": "get_version_info",
+            "params": {},
+            "echo": "fwd-bin-1"
+        })
+        .to_string()
+        .into_bytes();
+        fwd_ws.send(WsMsg::Binary(bin_req.into())).await.unwrap();
+        let fwd_reply = tokio::time::timeout(Duration::from_secs(2), fwd_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let fwd_json: Value = serde_json::from_str(fwd_reply.to_text().unwrap()).unwrap();
+        assert_eq!(fwd_json["retcode"], 0);
+        assert_eq!(fwd_json["echo"], "fwd-bin-1");
+
+        let (tcp_stream, _) = tokio::time::timeout(Duration::from_secs(2), rev_listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut rev_ws = accept_async(tcp_stream).await.unwrap();
+        let rev_bin_req = json!({
+            "action": "get_login_info",
+            "params": {},
+            "echo": "rev-bin-1"
+        })
+        .to_string()
+        .into_bytes();
+        rev_ws
+            .send(WsMsg::Binary(rev_bin_req.into()))
+            .await
+            .unwrap();
+        let rev_reply = tokio::time::timeout(Duration::from_secs(2), rev_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let rev_json: Value = serde_json::from_str(rev_reply.to_text().unwrap()).unwrap();
+        assert_eq!(rev_json["retcode"], 0);
+        assert_eq!(rev_json["echo"], "rev-bin-1");
+        assert_eq!(rev_json["data"]["user_id"], 100_861_002);
+
+        rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_active_ws_and_sse_terminate_on_hot_reload_and_shutdown() {
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+        let session: Arc<dyn ProtocolSession> =
+            SandboxSession::new(100_861_003, "XBot-Shutdown".to_string(), 888_001);
+        session.connect().await.unwrap();
+        let store: Arc<dyn MessageStorePort> =
+            Arc::new(SqliteMessageStore::open_in_memory().unwrap());
+        let (dbg_tx, _) = broadcast::channel(32);
+
+        let make_cfg = |http_port: u16, ws_port: u16| OneBotConfig {
+            networks: NetworkConfigs {
+                http_servers: vec![HttpServerConfig {
+                    name: "http-leak-test".to_string(),
+                    enabled: true,
+                    host: "127.0.0.1".to_string(),
+                    port: http_port,
+                    path: "/".to_string(),
+                    enable_web_socket: true,
+                    enable_sse: true,
+                    max_payload_bytes: 1024 * 1024,
+                    access_token: String::new(),
+                    message_format: MessageFormat::Array,
+                    report_self_message: false,
+                }],
+                http_clients: vec![],
+                ws_servers: vec![WsServerConfig {
+                    name: "ws-leak-test".to_string(),
+                    enabled: true,
+                    host: "127.0.0.1".to_string(),
+                    port: ws_port,
+                    path: "/".to_string(),
+                    role: WsRole::Universal,
+                    max_payload_bytes: 1024 * 1024,
+                    access_token: String::new(),
+                    message_format: MessageFormat::Array,
+                    report_self_message: false,
+                }],
+                ws_clients: vec![],
+            },
+            ..Default::default()
+        };
+
+        let http_port1 = pick_free_port().await;
+        let ws_port1 = pick_free_port().await;
+        let cfg1 = make_cfg(http_port1, ws_port1);
+
+        let rt = OneBotRuntime::new(Arc::clone(&session), store, cfg1.clone(), dbg_tx);
+        assert!(rt.apply_config(cfg1).await.is_empty());
+
+        let client = reqwest::Client::new();
+        let mut sse_resp1 = client
+            .get(format!("http://127.0.0.1:{http_port1}/_events"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sse_resp1.status(), 200);
+        assert!(sse_resp1.chunk().await.unwrap().is_some());
+
+        let (mut ws1, _) = connect_async(format!("ws://127.0.0.1:{ws_port1}/"))
+            .await
+            .unwrap();
+        let _ = ws1.next().await;
+
+        // Hot-reload to empty networks: active SSE & WS connections must close immediately.
+        assert!(rt.apply_config(OneBotConfig::default()).await.is_empty());
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sse_resp1.chunk().await.unwrap().is_some() {}
+        })
+        .await
+        .expect("SSE stream should terminate on adapter hot-reload");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(Ok(msg)) = ws1.next().await {
+                if matches!(msg, WsMsg::Close(_)) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("WS connection should terminate on adapter hot-reload");
+
+        // Re-enable and verify shutdown() drops all Arc<OneBotRuntime> references.
+        let http_port2 = pick_free_port().await;
+        let ws_port2 = pick_free_port().await;
+        assert!(
+            rt.apply_config(make_cfg(http_port2, ws_port2))
+                .await
+                .is_empty()
+        );
+
+        let mut sse_resp2 = client
+            .get(format!("http://127.0.0.1:{http_port2}/_events"))
+            .send()
+            .await
+            .unwrap();
+        assert!(sse_resp2.chunk().await.unwrap().is_some());
+
+        let (mut ws2, _) = connect_async(format!("ws://127.0.0.1:{http_port2}/ws"))
+            .await
+            .unwrap();
+        let _ = ws2.next().await;
+
+        let weak_rt = Arc::downgrade(&rt);
+        rt.shutdown().await;
+        drop(rt);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sse_resp2.chunk().await.unwrap().is_some() {}
+        })
+        .await
+        .expect("SSE stream should terminate on shutdown()");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(Ok(msg)) = ws2.next().await {
+                if matches!(msg, WsMsg::Close(_)) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("WS connection should terminate on shutdown()");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while weak_rt.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("Arc<OneBotRuntime> should be fully dropped after shutdown()");
+    }
+
+    #[tokio::test]
+    async fn test_webhook_concurrency_and_response_body_cap() {
+        use crate::config::HttpClientConfig;
+        use axum::Router;
+        use axum::routing::post;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Barrier;
+
+        let barrier = Arc::new(Barrier::new(4));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+        let b_clone = Arc::clone(&barrier);
+        let inf_clone = Arc::clone(&in_flight);
+        let max_clone = Arc::clone(&max_in_flight);
+
+        let webhook_app = Router::new()
+            .route(
+                "/concurrent",
+                post(move || {
+                    let b = Arc::clone(&b_clone);
+                    let inf = Arc::clone(&inf_clone);
+                    let mx = Arc::clone(&max_clone);
+                    async move {
+                        let cur = inf.fetch_add(1, Ordering::SeqCst) + 1;
+                        mx.fetch_max(cur, Ordering::SeqCst);
+                        let _ = tokio::time::timeout(Duration::from_secs(2), b.wait()).await;
+                        inf.fetch_sub(1, Ordering::SeqCst);
+                        "{}"
+                    }
+                }),
+            )
+            .route(
+                "/oversized",
+                post(|| async move {
+                    let mut huge = " ".repeat(1_200_000);
+                    huge.push_str(r#"{"reply":"should_be_ignored","at_sender":false}"#);
+                    huge
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let wh_port = listener.local_addr().unwrap().port();
+        let wh_srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, webhook_app).await;
+        });
+
+        let session: Arc<dyn ProtocolSession> =
+            SandboxSession::new(100_861_004, "XBot-Webhook".to_string(), 888_001);
+        session.connect().await.unwrap();
+        let store: Arc<dyn MessageStorePort> =
+            Arc::new(SqliteMessageStore::open_in_memory().unwrap());
+        let (dbg_tx, _) = broadcast::channel(64);
+
+        let cfg = OneBotConfig {
+            networks: NetworkConfigs {
+                http_servers: vec![],
+                http_clients: vec![
+                    HttpClientConfig {
+                        name: "wh-concurrent".to_string(),
+                        enabled: true,
+                        url: format!("http://127.0.0.1:{wh_port}/concurrent"),
+                        timeout_ms: 3_000,
+                        access_token: "sec".to_string(),
+                        message_format: MessageFormat::Array,
+                        report_self_message: false,
+                    },
+                    HttpClientConfig {
+                        name: "wh-oversized".to_string(),
+                        enabled: true,
+                        url: format!("http://127.0.0.1:{wh_port}/oversized"),
+                        timeout_ms: 3_000,
+                        access_token: String::new(),
+                        message_format: MessageFormat::Array,
+                        report_self_message: false,
+                    },
+                ],
+                ws_servers: vec![],
+                ws_clients: vec![],
+            },
+            ..Default::default()
+        };
+
+        let rt = OneBotRuntime::new(
+            Arc::clone(&session),
+            Arc::clone(&store),
+            cfg.clone(),
+            dbg_tx,
+        );
+        assert!(rt.apply_config(cfg).await.is_empty());
+
+        for seq in 1..=4 {
+            session.inject_event(DomainEvent::MessageReceived(InboundMessage {
+                is_group: true,
+                group_id: Some(888_001),
+                group_name: "Webhook Group".to_string(),
+                sender_id: 20001,
+                sender_name: "Alice".to_string(),
+                sender_card: "Alice".to_string(),
+                sender_level: 80,
+                sender_role: GroupRole::Owner,
+                target_id: 100_861_004,
+                sequence: 5000 + seq,
+                client_sequence: 5000 + seq,
+                random: seq as u32,
+                time: 1_730_002_000 + seq as i64,
+                elements: vec![MessageElement::Text {
+                    text: format!("msg-{seq}"),
+                }],
+            }));
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while max_in_flight.load(Ordering::SeqCst) < 4 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("4 webhooks should execute concurrently without head-of-line blocking");
+
+        // Give oversized response handler time to complete and confirm its quick-op reply was NOT executed.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            store.storage_stats().message_count,
+            4,
+            "oversized >1MiB webhook response must not trigger quick-op reply message"
+        );
+
+        rt.shutdown().await;
+        wh_srv.abort();
+    }
 }

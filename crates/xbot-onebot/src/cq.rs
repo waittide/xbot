@@ -526,4 +526,41 @@ mod tests {
         let parsed = parse_cq_string(&cq);
         assert_eq!(parsed, segs);
     }
+
+    #[test]
+    fn test_unclosed_and_malformed_cq_text_merging() {
+        assert_eq!(
+            parse_cq_string("[CQ:foo"),
+            vec![OneBotSegment::text("[CQ:foo")]
+        );
+        assert_eq!(
+            parse_cq_string("prefix [CQ:unclosed"),
+            vec![OneBotSegment::text("prefix [CQ:unclosed")]
+        );
+        assert_eq!(
+            parse_cq_string("a[CQ:bad!]b[CQ:also_unclosed"),
+            vec![OneBotSegment::text("a[CQ:bad!]b[CQ:also_unclosed")]
+        );
+        assert_eq!(
+            parse_cq_string("hi [CQ:at,qq=20001] [CQ:unclosed"),
+            vec![
+                OneBotSegment::text("hi "),
+                OneBotSegment::at("20001"),
+                OneBotSegment::text(" [CQ:unclosed"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_reply_segment_missing_lookup_falls_back_to_zero_seq() {
+        let elems = segments_to_elements(&[OneBotSegment::reply(-123_456_789)], |_| None).unwrap();
+        assert_eq!(
+            elems,
+            vec![MessageElement::Reply {
+                sequence: 0,
+                sender_id: 0,
+                timestamp: 0,
+            }]
+        );
+    }
 }
