@@ -63,9 +63,12 @@
 - **Keystore 会话持久化与 EasyLogin 自动重连**：
   - 登录票据（`D2`、`D2Key`、`A2`、`A1`、`Uid`、`SKey`/`PsKey`）原子化保存在 `data/<bot_id>/keystore.json`，未完成认证的悬空登录会话具备 5 分钟 TTL 与最多 32 个并发上限自动回收机制。
   - 实例启动或重连时优先使用 `D2 + A2` 直连 `SsoInfoSync` 快速恢复（维持 `Alive` 与 270s `SsoHeartBeat` 心跳）；若会话票据过期且存在 `A1` 令牌，自动回退执行 `KeyExchange` + `SsoNTLoginEasyLogin` 快捷免密续期并刷新 Keystore。
-- **子协议端与 SignServer 签名配置**：
-  - `subProtocol`：可选 `Linux`（默认）、`MacOs`、`Windows` 客户端 AppInfo 标识。
-  - `signServerUrl`：可配置自定义 HTTP 签名服务端点（兼容 Lagrange 签名服务接口，留空时默认采用内置 Linux 签名配置），同时支持自定义虚拟设备名 `deviceName`（默认 `XBot-Linux`）与 IPv6 MSF 接入点（`useIpv6`）。
+- **子协议端、本地 `ntqq-sign` 签名容器与 `/appinfo` 自动同步**：
+  - `subProtocol`：可选 `Linux`（默认，内置对齐 `3.2.35-54395` / `54395` / `SubAppId=537391511`）、`MacOs`、`Windows` 客户端 AppInfo 标识。
+  - **本地 Docker 签名服务 (`ntqq-sign`)**：由 `/data/app/docker/var/compose.yaml` 中的 `ntqq-sign` 服务提供，默认监听 `http://127.0.0.1:13006`（可通过 `docker compose -f /data/app/docker/var/compose.yaml up -d --no-deps ntqq-sign` 独立拉起），同时暴露经典 Lagrange `/api/sign`、`Lagrange.Milky` `/sign/sec-sign` 与 `/api/sign/appinfo` 端点。
+  - `signServerUrl` 与 `signServerToken`：留空时按 `显式配置 -> XBOT_QQ_SIGN_URL / XBOT_QQ_SIGN_TOKEN 环境变量 -> http://127.0.0.1:13006/api/sign` 顺序解析；无缝兼容经典 `{ cmd, seq, src, uin }`（`value` / `data` / 扁平 JSON）与 Milky `/sec-sign` 方言及 `Authorization: Bearer <token>` 鉴权（`signServerToken` 在日志 `Debug` 与 REST API 响应中均自动掩码为 `[REDACTED]`）。
+  - **动态 `/appinfo` 同步与关键登录指令 Fail-Fast 保护**：Linux 协议在扫码、连接及密码登录前会自动以 3s 超时探测签名服务的 `/appinfo` 接口并热同步 `CurrentVersion`、`AppClientVersion`、`SubAppId`、`Qua` 等客户端指纹；同时对 `wtlogin.trans_emp`、`wtlogin.login`、`SsoKeyExchange`、`SsoNTLoginPasswordLogin`、`SsoNTLoginEasyLogin` 等关键认证指令启用强制签名校验，若签名服务不可达、鉴权失败或返回空签名将立即返回可读的中文诊断错误，杜绝生成无签名二维码导致手机 QQ 弹出「请升级版本」拦截。
+  - 同时支持自定义虚拟设备名 `deviceName`（默认 `XBot-Linux`）与 IPv6 MSF 接入点（`useIpv6`）。
 - **完整 OneBot v11 全链路能力**：
   - **消息与富媒体**：支持群聊/私聊文本、系统表情、@提及、引用回复、JSON/XML 卡片、合并转发（`LongMsgSend` / `LongMsgRecv`）、消息撤回、群消息表情回应与戳一戳；支持图片、语音、短视频及群/私聊文件的 NTV2 富媒体申请与 BDH Highway 分块上传/下载解析（兼容本地路径、`file://`、`http(s)://`、`base64://`）。
   - **联系人与群务管理**：支持好友列表、陌生人资料、群列表、群成员、群系统通知查询，资料卡点赞，群成员踢出、单人/全员禁言、管理员设置、群名片/群名称/专属头衔修改、退群，加好友/加群请求审批，以及平台 Cookies 与 `SKey` BKN CSRF Token 获取。
@@ -112,6 +115,8 @@ cargo run --release -- --host 127.0.0.1 --port 5099 --data-dir . --web-dist web/
 - `XBOT_WEB_PASSWORD`：首次初始化时的管理员密码（满足强度要求时无需强制改密）
 - `XBOT_TRUST_PROXY`：设为 `1` 或 `true` 时，登录限流信任反向代理传入的 `X-Forwarded-For` 客户端 IP（默认关闭，仅使用直连对端 Socket IP）
 - `XBOT_CORS_ORIGIN`：可选允许的跨域来源列表（默认同源严格策略）
+- `XBOT_QQ_SIGN_URL`：QQ 南向适配器全局默认 HTTP 签名服务地址（当实例未显式填写 `signServerUrl` 时生效，未设置时默认 `http://127.0.0.1:13006/api/sign`）
+- `XBOT_QQ_SIGN_TOKEN`：QQ 南向适配器全局默认签名服务 Bearer Token（当实例未显式填写 `signServerToken` 时生效）
 
 若未设置 `XBOT_WEB_PASSWORD`，首次启动时会自动生成高强度随机密码并仅通过标准错误流（`stderr`）打印在终端提示中（哈希持久化于 `config/web.json`，且首次登录后需修改初始密码）。
 
@@ -134,6 +139,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 # 运行全工作区单元与端到端集成测试
 cargo test --workspace
+
+# 针对本地运行的 ntqq-sign 容器 (127.0.0.1:13006) 与腾讯 MSF 执行实网扫码签名联调验证
+cargo test -p xbot-adapter-qq -- --ignored --nocapture
 
 # 前端类型检查与生产构建
 cd web && pnpm run build
