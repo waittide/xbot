@@ -114,7 +114,7 @@ async function handleLogin() {
             <div class="md-body-small">
               <div class="font-medium">可插拔多协议架构</div>
               <div class="text-md-on-surface-variant mt-0.5">
-                内置本地 Sandbox 完整仿真会话与 QQ 防腐层骨架，按需扩展任意协议。
+                内置本地 Sandbox 完整仿真会话与 QQ (NTQQ Linux/PC) 协议支持，按需扩展任意协议。
               </div>
             </div>
           </div>

@@ -9,6 +9,7 @@ import {
   Layers,
   Network,
   Plus,
+  QrCode,
   RefreshCw,
   Sparkles,
   TerminalSquare,
@@ -158,6 +159,14 @@ onUnmounted(() => {
         <button
           type="button"
           class="md-btn-filled"
+          @click="router.push({ path: '/accounts', query: { create: 'qq' } })"
+        >
+          <QrCode class="w-4 h-4" />
+          <span>接入 QQ 实例</span>
+        </button>
+        <button
+          type="button"
+          class="md-btn-tonal !bg-md-surface/85 !text-md-on-surface"
           :disabled="creatingSandbox"
           @click="quickCreateSandbox"
         >
@@ -214,7 +223,7 @@ onUnmounted(() => {
           </span>
         </div>
         <div class="md-body-small text-md-on-surface-variant">
-          含 Sandbox 仿真与 QQ 防腐层骨架
+          内置 Sandbox 仿真与 QQ (NTQQ Linux/PC)
         </div>
       </div>
 
@@ -315,7 +324,7 @@ onUnmounted(() => {
             v-if="appStore.accounts.length === 0"
             class="py-8 text-center md-body-medium text-md-on-surface-variant border border-dashed border-md-outline-variant rounded-2xl"
           >
-            暂无机器人实例，可点击上方「快速创建沙盒实例」立即体验完整 OneBot v11 管线。
+            暂无机器人实例，可点击上方「接入 QQ 实例」扫码登录，或「快速创建沙盒实例」体验完整 OneBot v11 管线。
           </div>
 
           <div v-else class="space-y-2.5">
