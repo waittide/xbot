@@ -1,11 +1,11 @@
 use std::path::PathBuf;
 
-use ntqq_server::ServerOptions;
+use xbot_server::ServerOptions;
 
 #[tokio::main]
 async fn main() {
-    let mut host = std::env::var("NTQQ_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
-    let mut port: u16 = std::env::var("NTQQ_PORT")
+    let mut host = std::env::var("XBOT_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+    let mut port: u16 = std::env::var("XBOT_PORT")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(5099);
@@ -39,11 +39,11 @@ async fn main() {
         host,
         port,
         work_dir,
-        webui_dist: PathBuf::from("webui/dist"),
+        web_dist: PathBuf::from("web/dist"),
     };
 
-    if let Err(e) = ntqq_server::run_server(opts).await {
-        eprintln!("fatal server error: {e}");
+    if let Err(e) = xbot_server::run_server(opts).await {
+        eprintln!("fatal xbot server error: {e}");
         std::process::exit(1);
     }
 }

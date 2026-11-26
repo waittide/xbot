@@ -1,0 +1,23 @@
+[package]
+name = "xbot-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+axum.workspace = true
+dashmap.workspace = true
+futures-util.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+xbot-adapter-qq = { path = "../adapters/xbot-adapter-qq" }
+xbot-adapter-sandbox = { path = "../adapters/xbot-adapter-sandbox" }
+xbot-app = { path = "../xbot-app" }
+xbot-domain = { path = "../xbot-domain" }
+xbot-infra = { path = "../xbot-infra" }
+xbot-onebot = { path = "../xbot-onebot" }
