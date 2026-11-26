@@ -2,12 +2,16 @@
 
 pub mod app_info;
 pub mod binary;
+pub mod client;
 pub mod crypto;
 pub mod error;
 pub mod frame;
 pub mod keystore;
+pub mod message;
 pub mod proto;
+pub mod services;
 pub mod sign;
+pub mod wtlogin;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
