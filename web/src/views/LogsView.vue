@@ -41,13 +41,13 @@ const filteredLogs = computed(() => {
 function levelBadgeClass(lv: string): string {
   switch (lv.toLowerCase()) {
     case 'error':
-      return 'bg-md-error-container text-md-on-error-container'
+      return 'md-badge-error'
     case 'warn':
-      return 'bg-amber-500/20 text-amber-800 dark:text-amber-200'
+      return 'md-badge-warn'
     case 'info':
-      return 'bg-md-primary-container text-md-on-primary-container'
+      return 'md-badge-tonal'
     default:
-      return 'bg-md-surface-container-highest text-md-on-surface-variant'
+      return 'md-badge-neutral'
   }
 }
 
@@ -67,7 +67,7 @@ async function updateRuntimeLevel(nextLv: string) {
       body: JSON.stringify({ level: nextLv }),
     })
     runtimeLevel.value = res.level
-    pushToast(`服务端日志采集级别已切换为 ${res.level.toUpperCase()}`, 'success')
+    pushToast(`采集级别已切换为 ${res.level.toUpperCase()}`, 'success')
   } catch (e) {
     pushToast(e instanceof Error ? e.message : '切换日志级别失败', 'error')
   }
@@ -84,7 +84,7 @@ async function exportLogs() {
     }
     const text = await resp.text()
     if (!resp.ok) {
-      let errMsg = `导出日志文件失败 (HTTP ${resp.status})`
+      let errMsg = `导出失败 (HTTP ${resp.status})`
       try {
         const data = text ? (JSON.parse(text) as { message?: string }) : {}
         if (data.message) errMsg = data.message
@@ -101,9 +101,9 @@ async function exportLogs() {
     a.download = `xbot_${Date.now()}.log`
     a.click()
     URL.revokeObjectURL(url)
-    pushToast('已导出追踪日志文件', 'success')
+    pushToast('已导出追踪日志', 'success')
   } catch (e) {
-    pushToast(e instanceof Error ? e.message : '导出日志文件失败', 'error')
+    pushToast(e instanceof Error ? e.message : '导出日志失败', 'error')
   }
 }
 
@@ -114,7 +114,7 @@ async function clearServerLogs() {
       body: JSON.stringify({ scope: 'logs' }),
     })
     logs.value = []
-    pushToast('已清空内存环形日志缓冲', 'info')
+    pushToast('已清空日志缓冲', 'info')
   } catch (e) {
     pushToast(e instanceof Error ? e.message : '清空日志失败', 'error')
   }
@@ -150,30 +150,30 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="h-[calc(100dvh-7.5rem)] flex flex-col gap-4">
-    <!-- Filter & Control Toolbar -->
-    <div class="md-card-elevated p-4 flex flex-wrap items-center justify-between gap-3 shrink-0">
-      <div class="flex flex-wrap items-center gap-2.5 flex-1 min-w-60">
-        <div class="relative flex-1 min-w-48 max-w-xs">
+  <div class="h-[calc(100dvh-10.5rem)] min-h-96 flex flex-col gap-3">
+    <!-- Compact Toolbar -->
+    <div class="flex flex-wrap items-center justify-between gap-2 shrink-0">
+      <div class="flex flex-wrap items-center gap-2 flex-1 min-w-56">
+        <div class="relative flex-1 min-w-44 max-w-xs">
           <Search
-            class="w-4 h-4 text-md-on-surface-variant absolute left-3 top-1/2 -translate-y-1/2"
+            class="w-4 h-4 text-md-on-surface-variant absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
           />
           <input
             v-model="keyword"
             type="text"
             placeholder="检索模块或日志内容..."
-            class="md-input !pl-9 !py-1.5"
+            class="md-search"
           />
         </div>
 
-        <select v-model="filterLevel" class="md-select !w-auto !py-1.5">
-          <option value="all">显示级别：全部</option>
+        <select v-model="filterLevel" class="md-field md-field-sm w-auto">
+          <option value="all">全部级别</option>
           <option v-for="lv in levels" :key="lv" :value="lv">
-            仅看 {{ lv.toUpperCase() }}
+            {{ lv.toUpperCase() }}
           </option>
         </select>
 
-        <select v-model="filterBotId" class="md-select !w-auto !py-1.5 font-mono">
+        <select v-model="filterBotId" class="md-field md-field-sm w-auto font-mono">
           <option value="all">全部实例</option>
           <option
             v-for="acc in appStore.accounts"
@@ -185,42 +185,40 @@ onUnmounted(() => {
         </select>
       </div>
 
-      <div class="flex flex-wrap items-center gap-2">
-        <div class="flex items-center gap-1.5">
-          <span class="md-label-small text-md-on-surface-variant">采集级别</span>
-          <select
-            :value="runtimeLevel"
-            class="md-select !w-auto !py-1.5 font-mono"
-            @change="updateRuntimeLevel(($event.target as HTMLSelectElement).value)"
-          >
-            <option v-for="lv in levels" :key="lv" :value="lv">
-              {{ lv.toUpperCase() }}
-            </option>
-          </select>
-        </div>
+      <div class="flex flex-wrap items-center gap-1.5">
+        <span class="md-caption">采集</span>
+        <select
+          :value="runtimeLevel"
+          class="md-field md-field-sm w-auto font-mono"
+          @change="updateRuntimeLevel(($event.target as HTMLSelectElement).value)"
+        >
+          <option v-for="lv in levels" :key="lv" :value="lv">
+            {{ lv.toUpperCase() }}
+          </option>
+        </select>
 
         <button
           type="button"
-          class="md-btn-tonal !h-9 !px-3.5"
+          class="md-btn-tonal md-btn-sm"
           @click="paused = !paused"
         >
-          <Play v-if="paused" class="w-4 h-4" />
-          <Pause v-else class="w-4 h-4" />
-          <span>{{ paused ? '继续滚动' : '暂停滚动' }}</span>
+          <Play v-if="paused" class="w-3.5 h-3.5" />
+          <Pause v-else class="w-3.5 h-3.5" />
+          <span>{{ paused ? '继续' : '暂停' }}</span>
         </button>
 
         <button
           type="button"
-          class="md-btn-outlined !h-9 !px-3.5"
+          class="md-btn-outlined md-btn-sm"
           @click="exportLogs"
         >
-          <Download class="w-4 h-4" />
+          <Download class="w-3.5 h-3.5" />
           <span>导出</span>
         </button>
 
         <button
           type="button"
-          class="md-icon-btn hover:!text-md-error"
+          class="md-icon-btn md-icon-btn-sm hover:text-md-error"
           title="清空日志缓冲"
           @click="clearServerLogs"
         >
@@ -229,14 +227,14 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <!-- Live Log Stream Viewport -->
+    <!-- Log Stream Viewport -->
     <div
       ref="scrollContainer"
-      class="flex-1 md-card-outlined p-3 overflow-y-auto font-mono text-xs space-y-1"
+      class="flex-1 md-pane p-3 overflow-y-auto font-mono text-xs space-y-0.5"
     >
       <div
         v-if="filteredLogs.length === 0"
-        class="h-full flex items-center justify-center text-md-on-surface-variant font-sans md-body-medium"
+        class="h-full flex items-center justify-center font-sans md-caption"
       >
         暂无匹配的日志条目
       </div>
@@ -244,20 +242,20 @@ onUnmounted(() => {
       <div
         v-for="item in filteredLogs"
         :key="item.id"
-        class="flex items-start gap-2.5 px-2.5 py-1.5 rounded-lg hover:bg-md-surface-container-low leading-relaxed"
+        class="flex items-start gap-2 px-2 py-1 rounded-lg hover:bg-md-on-surface/4 leading-relaxed"
       >
         <span class="text-md-on-surface-variant shrink-0 tabular-nums">
           {{ item.time.slice(11, 19) || item.time }}
         </span>
         <span
-          class="px-2 py-0.2 rounded-md text-[10px] font-semibold uppercase shrink-0"
+          class="inline-flex items-center h-4.5 px-1.5 rounded-full text-[10px] font-medium uppercase shrink-0"
           :class="levelBadgeClass(item.level)"
         >
           {{ item.level }}
         </span>
         <span
           v-if="item.bot_id"
-          class="px-1.5 rounded bg-md-secondary-container text-md-on-secondary-container text-[11px] shrink-0 tabular-nums"
+          class="text-md-on-surface-variant shrink-0 tabular-nums"
         >
           #{{ item.bot_id }}
         </span>

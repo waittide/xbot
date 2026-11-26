@@ -126,21 +126,24 @@ html.dark {
     "Roboto Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
-body {
-  background-color: var(--md-sys-color-surface);
-  color: var(--md-sys-color-on-surface);
-  font-family: var(--font-sans);
-  letter-spacing: 0.01em;
+@layer base {
+  body {
+    background-color: var(--md-sys-color-surface);
+    color: var(--md-sys-color-on-surface);
+    font-family: var(--font-sans);
+    letter-spacing: 0.01em;
+  }
+
+  ::selection {
+    background-color: var(--md-sys-color-primary-container);
+    color: var(--md-sys-color-on-primary-container);
+  }
 }
 
-::selection {
-  background-color: var(--md-sys-color-primary-container);
-  color: var(--md-sys-color-on-primary-container);
-}
-
-.tabular-nums {
-  font-variant-numeric: tabular-nums;
-}
+@layer components {
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
 
 /* ==========================================================================
    MD3 Typography Scale (Compact 6-Step Hierarchy)
@@ -619,4 +622,5 @@ textarea.md-field {
 
 .md-dialog-lg {
   max-width: 34rem;
+}
 }

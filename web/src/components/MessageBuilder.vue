@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import { Plus, Trash2, ArrowUp, ArrowDown, Upload } from 'lucide-vue-next'
-import { getStoredToken } from '../api/client'
+import { ArrowDown, ArrowUp, Plus, Trash2, Upload } from 'lucide-vue-next'
+import { apiFetch } from '../api/client'
 import type { OneBotSegment } from '../api/types'
 import { pushToast } from '../stores/app'
 
@@ -23,7 +23,7 @@ const segmentTypes = [
   { type: 'image', label: '图片' },
   { type: 'record', label: '语音' },
   { type: 'video', label: '视频' },
-  { type: 'json', label: 'JSON卡片' },
+  { type: 'json', label: 'JSON' },
   { type: 'poke', label: '戳一戳' },
   { type: 'dice', label: '骰子' },
   { type: 'rps', label: '猜拳' },
@@ -101,27 +101,22 @@ async function handleUploadMedia(idx: number, ev: Event) {
   uploadingIdx.value = idx
   try {
     const buf = await file.arrayBuffer()
-    const resp = await fetch(
-      `/api/debug/upload?filename=${encodeURIComponent(file.name)}`,
-      {
-        method: 'POST',
-        headers: {
-          'X-XBot-Token': getStoredToken(),
-          'Content-Type': 'application/octet-stream',
-        },
-        body: buf,
-      },
-    )
-    const data = (await resp.json()) as {
+    const data = await apiFetch<{
       status?: string
       path?: string
       message?: string
-    }
-    if (!resp.ok || !data.path) {
+    }>(`/api/debug/upload?filename=${encodeURIComponent(file.name)}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+      },
+      body: buf,
+    })
+    if (!data.path) {
       throw new Error(data.message || '上传失败')
     }
     updateField(idx, 'file', `file://${data.path}`)
-    pushToast(`已上传文件并填充路径 (${file.name})`, 'success')
+    pushToast(`已上传 ${file.name}`, 'success')
   } catch (e) {
     pushToast(e instanceof Error ? e.message : '上传本地媒体失败', 'error')
   } finally {
@@ -131,8 +126,8 @@ async function handleUploadMedia(idx: number, ev: Event) {
 </script>
 
 <template>
-  <div class="space-y-3.5">
-    <div class="flex flex-wrap gap-2">
+  <div class="space-y-3">
+    <div class="flex flex-wrap gap-1.5">
       <button
         v-for="st in segmentTypes"
         :key="st.type"
@@ -147,49 +142,47 @@ async function handleUploadMedia(idx: number, ev: Event) {
 
     <div
       v-if="modelValue.length === 0"
-      class="md-body-small text-md-on-surface-variant py-6 text-center border border-dashed border-md-outline-variant rounded-2xl"
+      class="md-pane-high py-6 text-center md-caption"
     >
-      点击上方辅助标签（Assist Chips）添加 OneBot v11 消息段
+      点击上方标签添加消息段
     </div>
 
-    <div class="space-y-2.5">
+    <div v-else class="space-y-2">
       <div
         v-for="(seg, idx) in modelValue"
         :key="idx"
-        class="md-card-outlined p-3.5 space-y-2.5"
+        class="md-pane-high p-3.5 space-y-2.5"
       >
         <div class="flex items-center justify-between">
-          <span
-            class="px-2.5 py-0.5 rounded-full md-label-medium font-mono bg-md-primary-container text-md-on-primary-container"
-          >
+          <span class="md-badge md-badge-tonal font-mono">
             #{{ idx + 1 }} · {{ seg.type }}
           </span>
           <div class="flex items-center gap-0.5">
             <button
               type="button"
-              class="md-icon-btn !w-8 !h-8"
+              class="md-icon-btn md-icon-btn-sm"
               :disabled="idx === 0"
               title="上移"
               @click="moveSegment(idx, -1)"
             >
-              <ArrowUp class="w-4 h-4" />
+              <ArrowUp class="w-3.5 h-3.5" />
             </button>
             <button
               type="button"
-              class="md-icon-btn !w-8 !h-8"
+              class="md-icon-btn md-icon-btn-sm"
               :disabled="idx === modelValue.length - 1"
               title="下移"
               @click="moveSegment(idx, 1)"
             >
-              <ArrowDown class="w-4 h-4" />
+              <ArrowDown class="w-3.5 h-3.5" />
             </button>
             <button
               type="button"
-              class="md-icon-btn !w-8 !h-8 hover:!text-md-error"
-              title="删除该消息段"
+              class="md-icon-btn md-icon-btn-sm hover:text-md-error"
+              title="删除"
               @click="removeSegment(idx)"
             >
-              <Trash2 class="w-4 h-4" />
+              <Trash2 class="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
@@ -212,16 +205,14 @@ async function handleUploadMedia(idx: number, ev: Event) {
             "
           >
             <div class="flex items-center justify-between">
-              <span class="md-label-medium font-mono text-md-on-surface-variant">
-                {{ key }}
-              </span>
+              <span class="md-caption font-mono">{{ key }}</span>
 
               <label
                 v-if="isMediaFileField(seg.type, String(key))"
-                class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full md-label-small bg-md-secondary-container text-md-on-secondary-container cursor-pointer hover:brightness-95"
+                class="md-badge md-badge-tonal cursor-pointer hover:opacity-90"
               >
                 <Upload class="w-3 h-3" />
-                <span>{{ uploadingIdx === idx ? '上传中...' : '上传本地文件' }}</span>
+                <span>{{ uploadingIdx === idx ? '上传中...' : '上传文件' }}</span>
                 <input
                   type="file"
                   class="hidden"
@@ -233,7 +224,7 @@ async function handleUploadMedia(idx: number, ev: Event) {
             <input
               :value="String(val ?? '')"
               type="text"
-              class="md-input !py-1.5 !text-xs font-mono"
+              class="md-field md-field-sm font-mono"
               @input="
                 updateField(idx, String(key), ($event.target as HTMLInputElement).value)
               "

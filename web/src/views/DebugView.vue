@@ -1,11 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import {
-  BookOpen,
-  Layers,
   Play,
-  Radio,
   Search,
   Send,
   Sparkles,
@@ -16,10 +13,11 @@ import { connectSse, type SseSubscription } from '../api/sse'
 import type { ActionMeta, OneBotSegment } from '../api/types'
 import JsonTree from '../components/JsonTree.vue'
 import MessageBuilder from '../components/MessageBuilder.vue'
+import LogsView from './LogsView.vue'
 import {
   appStore,
+  ensureAccountsLoaded,
   pushToast,
-  refreshAccountsAndConnections,
 } from '../stores/app'
 
 interface WireItem {
@@ -31,10 +29,13 @@ interface WireItem {
   payload: unknown
 }
 
+type DebugTab = 'tester' | 'composer' | 'wiretap' | 'logs'
+
 const route = useRoute()
+const router = useRouter()
 
 const selectedBotId = ref('')
-const activeTab = ref<'tester' | 'composer' | 'wiretap' | 'catalog'>('tester')
+const activeTab = ref<DebugTab>('tester')
 
 const actions = ref<ActionMeta[]>([])
 const actionSearch = ref('')
@@ -46,7 +47,7 @@ const paramValues = reactive<Record<string, unknown>>({})
 const invoking = ref(false)
 const invokeResult = ref<unknown>(null)
 
-// Inbound simulator state
+// Inbound simulator state (contextual inside Wiretap)
 const simForm = reactive({
   messageType: 'group' as 'group' | 'private',
   groupId: 888001,
@@ -60,7 +61,7 @@ const simulating = ref(false)
 const composerTargetType = ref<'group' | 'private'>('group')
 const composerTargetId = ref('888001')
 const segments = ref<OneBotSegment[]>([
-  { type: 'text', data: { text: '你好，这是来自 XBot 可视化消息构建器的测试消息！' } },
+  { type: 'text', data: { text: '你好，XBot！' } },
 ])
 const sendingComposer = ref(false)
 
@@ -135,6 +136,29 @@ const filteredWireFrames = computed(() =>
     if (wireKindFilter.value !== 'all' && w.kind !== wireKindFilter.value) return false
     return true
   }),
+)
+
+function syncTabFromRoute() {
+  const t = route.query.tab
+  if (t === 'tester' || t === 'composer' || t === 'wiretap' || t === 'logs') {
+    activeTab.value = t
+  }
+}
+
+function switchTab(next: DebugTab) {
+  activeTab.value = next
+  const nextQuery = { ...route.query }
+  if (next === 'tester') {
+    delete nextQuery.tab
+  } else {
+    nextQuery.tab = next
+  }
+  void router.replace({ path: route.path, query: nextQuery })
+}
+
+watch(
+  () => route.query.tab,
+  () => syncTabFromRoute(),
 )
 
 function isNumericParamType(type: string): boolean {
@@ -242,7 +266,7 @@ function toggleRawJsonMode(ev: Event) {
   } else {
     if (!applyRawJsonToForm(rawJsonText.value)) {
       input.checked = true
-      pushToast('原始 JSON 格式有误（需为合法 JSON 对象），请修正后再切回表单模式', 'error')
+      pushToast('JSON 格式有误，请修正后再切回表单模式', 'error')
       return
     }
     rawJsonMode.value = false
@@ -277,11 +301,6 @@ watch(currentAction, (meta) => {
   resetActionParams(meta)
 })
 
-function selectActionForTest(name: string) {
-  activeActionName.value = name
-  activeTab.value = 'tester'
-}
-
 function buildParamsObject(): Record<string, unknown> {
   if (rawJsonMode.value) {
     const parsed = JSON.parse(rawJsonText.value || '{}') as unknown
@@ -295,7 +314,7 @@ function buildParamsObject(): Record<string, unknown> {
 
 async function invokeSelectedAction() {
   if (!selectedBotId.value) {
-    pushToast('请先选择一个机器人实例', 'error')
+    pushToast('请先选择实例', 'error')
     return
   }
   let params: Record<string, unknown>
@@ -308,7 +327,7 @@ async function invokeSelectedAction() {
 
   invoking.value = true
   try {
-    const res = await apiFetch('/api/debug/invoke', {
+    invokeResult.value = await apiFetch('/api/debug/invoke', {
       method: 'POST',
       body: JSON.stringify({
         bot_id: selectedBotId.value,
@@ -316,7 +335,6 @@ async function invokeSelectedAction() {
         params,
       }),
     })
-    invokeResult.value = res
   } catch (e) {
     pushToast(e instanceof Error ? e.message : '调用动作失败', 'error')
   } finally {
@@ -326,7 +344,7 @@ async function invokeSelectedAction() {
 
 async function sendFromComposer() {
   if (!selectedBotId.value) {
-    pushToast('请先选择一个机器人实例', 'error')
+    pushToast('请先选择实例', 'error')
     return
   }
   const targetNum = Number.parseInt(composerTargetId.value.trim(), 10)
@@ -342,7 +360,7 @@ async function sendFromComposer() {
       composerTargetType.value === 'group'
         ? { group_id: targetNum, message: segments.value }
         : { user_id: targetNum, message: segments.value }
-    const res = await apiFetch('/api/debug/invoke', {
+    invokeResult.value = await apiFetch('/api/debug/invoke', {
       method: 'POST',
       body: JSON.stringify({
         bot_id: selectedBotId.value,
@@ -350,10 +368,9 @@ async function sendFromComposer() {
         params,
       }),
     })
-    invokeResult.value = res
-    pushToast('已通过 OneBot v11 引擎投递消息段', 'success')
+    pushToast('消息段已发送', 'success')
   } catch (e) {
-    pushToast(e instanceof Error ? e.message : '发送消息段失败', 'error')
+    pushToast(e instanceof Error ? e.message : '发送失败', 'error')
   } finally {
     sendingComposer.value = false
   }
@@ -361,7 +378,7 @@ async function sendFromComposer() {
 
 async function triggerSimulateInbound() {
   if (!selectedBotId.value) {
-    pushToast('请先选择一个在线实例', 'error')
+    pushToast('请先选择在线实例', 'error')
     return
   }
   simulating.value = true
@@ -377,7 +394,7 @@ async function triggerSimulateInbound() {
         text: simForm.text,
       }),
     })
-    pushToast('已注入模拟入站消息，可在「实时抓包」查看完整事件流', 'success')
+    pushToast('已注入模拟入站事件', 'success')
   } catch (e) {
     pushToast(e instanceof Error ? e.message : '注入模拟事件失败', 'error')
   } finally {
@@ -386,7 +403,8 @@ async function triggerSimulateInbound() {
 }
 
 onMounted(async () => {
-  await refreshAccountsAndConnections()
+  syncTabFromRoute()
+  await ensureAccountsLoaded()
   const queryId = typeof route.query.botId === 'string' ? route.query.botId : ''
   if (queryId && appStore.accounts.some((a) => a.botId === queryId)) {
     selectedBotId.value = queryId
@@ -438,168 +456,137 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="space-y-5">
-    <!-- Top Instance Selector & Inbound Simulator -->
-    <div class="md-card-elevated p-4 space-y-3">
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <div class="flex items-center gap-2.5">
-          <span class="md-label-large text-md-on-surface-variant">调试实例</span>
-          <select v-model="selectedBotId" class="md-select !w-auto min-w-56 font-mono">
-            <option v-if="appStore.accounts.length === 0" value="">暂无实例</option>
-            <option
-              v-for="acc in appStore.accounts"
-              :key="acc.botId"
-              :value="acc.botId"
-            >
-              {{ acc.nickname }} (#{{ acc.botId }} · {{ acc.protocol }})
-            </option>
-          </select>
-        </div>
-
-        <div class="flex flex-wrap items-center gap-2">
-          <span class="md-label-medium text-md-primary flex items-center gap-1">
-            <Sparkles class="w-3.5 h-3.5" />
-            模拟入站事件
-          </span>
-          <select v-model="simForm.messageType" class="md-select !w-auto !py-1.5">
-            <option value="group">群聊 group</option>
-            <option value="private">私聊 private</option>
-          </select>
-          <input
-            v-model="simForm.text"
-            type="text"
-            placeholder="消息内容，例如 #xbot"
-            class="md-input !w-44 !py-1.5 font-mono"
-          />
-          <button
-            type="button"
-            class="md-btn-tonal !h-9 !px-4"
-            :disabled="!selectedBotId || simulating"
-            @click="triggerSimulateInbound"
-          >
-            <Send class="w-3.5 h-3.5" />
-            <span>注入事件</span>
-          </button>
-        </div>
+  <div class="space-y-4">
+    <!-- Single Unified Header: Primary Tabs + Target Bot Selector -->
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div class="md-tabs">
+        <button
+          type="button"
+          class="md-tab"
+          :class="activeTab === 'tester' ? 'md-tab-active' : ''"
+          @click="switchTab('tester')"
+        >
+          动作测试
+        </button>
+        <button
+          type="button"
+          class="md-tab"
+          :class="activeTab === 'composer' ? 'md-tab-active' : ''"
+          @click="switchTab('composer')"
+        >
+          消息构建
+        </button>
+        <button
+          type="button"
+          class="md-tab"
+          :class="activeTab === 'wiretap' ? 'md-tab-active' : ''"
+          @click="switchTab('wiretap')"
+        >
+          实时抓包 ({{ filteredWireFrames.length }})
+        </button>
+        <button
+          type="button"
+          class="md-tab"
+          :class="activeTab === 'logs' ? 'md-tab-active' : ''"
+          @click="switchTab('logs')"
+        >
+          实时日志
+        </button>
       </div>
-    </div>
 
-    <!-- MD3 Primary Tabs -->
-    <div class="md-tabs-bar">
-      <button
-        type="button"
-        class="md-tab-btn"
-        :class="activeTab === 'tester' ? 'md-tab-btn-active' : ''"
-        @click="activeTab = 'tester'"
+      <select
+        v-if="activeTab !== 'logs'"
+        v-model="selectedBotId"
+        class="md-field md-field-sm w-auto min-w-48 font-mono"
+        :disabled="appStore.accounts.length === 0"
       >
-        <Play class="w-4 h-4" />
-        <span>动作测试台</span>
-      </button>
-      <button
-        type="button"
-        class="md-tab-btn"
-        :class="activeTab === 'composer' ? 'md-tab-btn-active' : ''"
-        @click="activeTab = 'composer'"
-      >
-        <Layers class="w-4 h-4" />
-        <span>可视化消息构建器</span>
-      </button>
-      <button
-        type="button"
-        class="md-tab-btn"
-        :class="activeTab === 'wiretap' ? 'md-tab-btn-active' : ''"
-        @click="activeTab = 'wiretap'"
-      >
-        <Radio class="w-4 h-4" />
-        <span>实时抓包 ({{ filteredWireFrames.length }})</span>
-      </button>
-      <button
-        type="button"
-        class="md-tab-btn"
-        :class="activeTab === 'catalog' ? 'md-tab-btn-active' : ''"
-        @click="activeTab = 'catalog'"
-      >
-        <BookOpen class="w-4 h-4" />
-        <span>OneBot API 字典 ({{ actions.length }})</span>
-      </button>
+        <option v-if="appStore.accounts.length === 0" value="">暂无实例</option>
+        <option
+          v-for="acc in appStore.accounts"
+          :key="acc.botId"
+          :value="acc.botId"
+        >
+          {{ acc.nickname }} (#{{ acc.botId }})
+        </option>
+      </select>
     </div>
 
     <!-- Tab 1: Action Tester -->
-    <div v-if="activeTab === 'tester'" class="grid grid-cols-1 lg:grid-cols-12 gap-5">
-      <div class="lg:col-span-4 md-card-outlined p-4 space-y-3 max-h-[640px] flex flex-col">
+    <div v-if="activeTab === 'tester'" class="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+      <div class="lg:col-span-4 md-pane p-3.5 space-y-3 max-h-[calc(100dvh-10.5rem)] flex flex-col">
         <div class="relative">
           <Search
-            class="w-4 h-4 text-md-on-surface-variant absolute left-3 top-1/2 -translate-y-1/2"
+            class="w-4 h-4 text-md-on-surface-variant absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
           />
           <input
             v-model="actionSearch"
             type="text"
-            placeholder="搜索动作名称或说明..."
-            class="md-input !pl-9 !py-1.5"
+            placeholder="搜索 API 或别名..."
+            class="md-search"
           />
         </div>
 
         <div class="flex flex-wrap gap-1.5">
           <button
             type="button"
-            class="md-chip !h-7 !px-2.5 !text-xs"
-            :class="selectedCategory === 'all' ? 'md-chip-selected' : ''"
+            class="md-chip"
+            :class="selectedCategory === 'all' ? 'md-chip-active' : ''"
             @click="selectedCategory = 'all'"
           >
-            全部
+            全部 ({{ actions.length }})
           </button>
           <button
             v-for="cat in categories"
             :key="cat"
             type="button"
-            class="md-chip !h-7 !px-2.5 !text-xs"
-            :class="selectedCategory === cat ? 'md-chip-selected' : ''"
+            class="md-chip"
+            :class="selectedCategory === cat ? 'md-chip-active' : ''"
             @click="selectedCategory = cat"
           >
             {{ cat }}
           </button>
         </div>
 
-        <div class="flex-1 overflow-y-auto space-y-1 pr-1">
+        <div class="flex-1 overflow-y-auto space-y-0.5 pr-0.5">
           <button
             v-for="act in filteredActions"
             :key="act.name"
             type="button"
-            class="w-full text-left px-3 py-2.5 rounded-xl transition cursor-pointer"
+            class="w-full text-left px-3 py-2 rounded-xl transition cursor-pointer"
             :class="
               activeActionName === act.name
                 ? 'bg-md-secondary-container text-md-on-secondary-container'
-                : 'hover:bg-md-surface-container'
+                : 'hover:bg-md-on-surface/5'
             "
             @click="activeActionName = act.name"
           >
             <div class="font-mono text-xs font-medium truncate">{{ act.name }}</div>
-            <div class="md-body-small text-md-on-surface-variant truncate">
-              {{ act.summary }}
-            </div>
+            <div class="md-caption truncate">{{ act.summary }}</div>
           </button>
         </div>
       </div>
 
       <div class="lg:col-span-8 space-y-4">
-        <div v-if="currentAction" class="md-card-outlined p-5 space-y-4">
+        <div v-if="currentAction" class="md-pane p-5 space-y-4">
           <div class="flex flex-wrap items-start justify-between gap-3">
             <div>
-              <div class="flex items-center gap-2">
-                <h3 class="md-title-large font-mono">{{ currentAction.name }}</h3>
+              <div class="flex flex-wrap items-center gap-2">
+                <h3 class="md-title-lg font-mono">{{ currentAction.name }}</h3>
+                <span class="md-badge md-badge-tonal">{{ currentAction.category }}</span>
                 <span
-                  class="px-2.5 py-0.5 rounded-full bg-md-primary-container text-md-on-primary-container md-label-small"
+                  v-if="currentAction.aliases.length > 0"
+                  class="md-caption font-mono"
                 >
-                  {{ currentAction.category }}
+                  别名: {{ currentAction.aliases.join(', ') }}
                 </span>
               </div>
-              <p class="md-body-small text-md-on-surface-variant mt-1">
-                {{ currentAction.summary }} · 返回：{{ currentAction.returns }}
+              <p class="md-caption mt-0.5">
+                {{ currentAction.summary }} · 返回 {{ currentAction.returns }}
               </p>
             </div>
 
-            <label class="inline-flex items-center gap-2 md-label-medium">
-              <span>原始 JSON 模式</span>
+            <label class="inline-flex items-center gap-2 cursor-pointer">
+              <span class="md-label">JSON</span>
               <input
                 :checked="rawJsonMode"
                 type="checkbox"
@@ -613,15 +600,12 @@ onUnmounted(() => {
             <textarea
               v-model="rawJsonText"
               rows="6"
-              class="md-textarea font-mono !text-xs"
+              class="md-field font-mono text-xs"
             />
           </div>
 
-          <div
-            v-else-if="currentAction.params.length === 0"
-            class="md-body-small text-md-on-surface-variant py-3"
-          >
-            该动作无需请求参数，可直接执行调用。
+          <div v-else-if="currentAction.params.length === 0" class="md-caption py-2">
+            无需请求参数，可直接执行。
           </div>
 
           <div v-else class="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -631,19 +615,19 @@ onUnmounted(() => {
               class="space-y-1"
               :class="isStructuredParamType(p.type) ? 'sm:col-span-2' : ''"
             >
-              <label class="md-label-medium flex items-center justify-between">
-                <span class="font-mono">
+              <label class="md-caption flex items-center justify-between">
+                <span class="font-mono text-md-on-surface">
                   {{ p.name }}
                   <span v-if="p.required" class="text-md-error">*</span>
                 </span>
-                <span class="text-md-on-surface-variant font-mono">{{ p.type }}</span>
+                <span class="font-mono">{{ p.type }}</span>
               </label>
 
               <label
                 v-if="p.type === 'bool'"
-                class="flex items-center justify-between p-2.5 rounded-xl bg-md-surface-container"
+                class="md-pane-high px-3 py-2 flex items-center justify-between gap-2 cursor-pointer"
               >
-                <span class="md-body-small text-md-on-surface-variant">{{ p.desc }}</span>
+                <span class="md-caption">{{ p.desc }}</span>
                 <input v-model="paramValues[p.name]" type="checkbox" class="md-switch" />
               </label>
 
@@ -653,7 +637,7 @@ onUnmounted(() => {
                 type="text"
                 :inputmode="isNumericParamType(p.type) ? 'numeric' : undefined"
                 :placeholder="p.desc"
-                class="md-input font-mono !text-xs"
+                class="md-field md-field-sm font-mono"
               />
             </div>
           </div>
@@ -661,46 +645,46 @@ onUnmounted(() => {
           <div class="flex justify-end">
             <button
               type="button"
-              class="md-btn-filled"
+              class="md-btn-filled md-btn-sm"
               :disabled="invoking || !selectedBotId"
               @click="invokeSelectedAction"
             >
               <Play class="w-4 h-4" />
-              <span>{{ invoking ? '调用中...' : '执行 OneBot 动作' }}</span>
+              <span>{{ invoking ? '调用中...' : '执行动作' }}</span>
             </button>
           </div>
         </div>
 
-        <div v-if="invokeResult !== null" class="space-y-2">
-          <div class="md-label-large">动作返回报文 (ApiResponse)</div>
+        <div v-if="invokeResult !== null" class="space-y-1.5">
+          <div class="md-label px-1">响应报文</div>
           <JsonTree :value="invokeResult" />
         </div>
       </div>
     </div>
 
     <!-- Tab 2: Visual Message Composer -->
-    <div v-else-if="activeTab === 'composer'" class="grid grid-cols-1 lg:grid-cols-12 gap-5">
-      <div class="lg:col-span-7 md-card-outlined p-5 space-y-4">
-        <div class="flex flex-wrap items-center justify-between gap-3">
-          <h3 class="md-title-medium">OneBot v11 消息段编排</h3>
-          <div class="flex items-center gap-2">
-            <select v-model="composerTargetType" class="md-select !w-auto !py-1.5">
-              <option value="group">发送至群聊</option>
-              <option value="private">发送至私聊</option>
+    <div v-else-if="activeTab === 'composer'" class="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+      <div class="lg:col-span-7 md-pane p-4.5 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h3 class="md-title">消息段编排</h3>
+          <div class="flex flex-wrap items-center gap-2">
+            <select v-model="composerTargetType" class="md-field md-field-sm w-auto">
+              <option value="group">群聊</option>
+              <option value="private">私聊</option>
             </select>
             <input
               v-model="composerTargetId"
               type="text"
-              placeholder="目标群号或用户 ID"
-              class="md-input !w-36 !py-1.5 font-mono"
+              placeholder="群号 / 用户 ID"
+              class="md-field md-field-sm w-36 font-mono"
             />
             <button
               type="button"
-              class="md-btn-filled !h-9"
+              class="md-btn-filled md-btn-sm"
               :disabled="sendingComposer || !selectedBotId"
               @click="sendFromComposer"
             >
-              <Send class="w-4 h-4" />
+              <Send class="w-3.5 h-3.5" />
               <span>发送</span>
             </button>
           </div>
@@ -710,23 +694,24 @@ onUnmounted(() => {
       </div>
 
       <div class="lg:col-span-5 space-y-4">
-        <div class="md-card-outlined p-4 space-y-2">
-          <div class="md-label-large">等效 CQ 码预览</div>
+        <div class="space-y-1.5">
+          <div class="md-label px-1">CQ 码预览</div>
           <pre
-            class="p-3 rounded-xl bg-md-surface-container font-mono text-xs whitespace-pre-wrap break-all"
+            class="md-pane p-3.5 font-mono text-xs whitespace-pre-wrap break-all"
           >{{ cqPreview || '(空)' }}</pre>
         </div>
-        <div class="space-y-2">
-          <div class="md-label-large">Array 消息段 JSON</div>
+        <div class="space-y-1.5">
+          <div class="md-label px-1">Array JSON</div>
           <JsonTree :value="segments" max-height="280px" />
         </div>
       </div>
     </div>
 
-    <!-- Tab 3: Live Wiretap -->
-    <div v-else-if="activeTab === 'wiretap'" class="space-y-4">
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <div class="flex flex-wrap items-center gap-2.5">
+    <!-- Tab 3: Live Wiretap + Contextual Simulator -->
+    <div v-else-if="activeTab === 'wiretap'" class="space-y-3.5">
+      <!-- Filter & Inbound Simulator Strip -->
+      <div class="flex flex-wrap items-center justify-between gap-2.5">
+        <div class="flex flex-wrap items-center gap-2">
           <div class="md-segmented">
             <button
               type="button"
@@ -734,7 +719,7 @@ onUnmounted(() => {
               :class="wireBotFilter === 'selected' ? 'md-segmented-active' : ''"
               @click="wireBotFilter = 'selected'"
             >
-              当前实例{{ selectedBotId ? ` (#${selectedBotId})` : '' }}
+              当前实例
             </button>
             <button
               type="button"
@@ -742,7 +727,7 @@ onUnmounted(() => {
               :class="wireBotFilter === 'all' ? 'md-segmented-active' : ''"
               @click="wireBotFilter = 'all'"
             >
-              全部实例
+              全部
             </button>
           </div>
 
@@ -753,7 +738,7 @@ onUnmounted(() => {
               :class="wireKindFilter === 'all' ? 'md-segmented-active' : ''"
               @click="wireKindFilter = 'all'"
             >
-              全部报文
+              全部
             </button>
             <button
               type="button"
@@ -761,7 +746,7 @@ onUnmounted(() => {
               :class="wireKindFilter === 'event' ? 'md-segmented-active' : ''"
               @click="wireKindFilter = 'event'"
             >
-              Event 事件
+              Event
             </button>
             <button
               type="button"
@@ -769,94 +754,80 @@ onUnmounted(() => {
               :class="wireKindFilter === 'action' ? 'md-segmented-active' : ''"
               @click="wireKindFilter = 'action'"
             >
-              Action 调用
+              Action
             </button>
           </div>
         </div>
 
-        <button
-          type="button"
-          class="md-btn-text"
-          @click="wireFrames = []"
-        >
-          <Trash2 class="w-4 h-4" />
-          <span>清空抓包</span>
-        </button>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <select v-model="simForm.messageType" class="md-field md-field-sm w-auto">
+            <option value="group">模拟群聊</option>
+            <option value="private">模拟私聊</option>
+          </select>
+          <input
+            v-model="simForm.text"
+            type="text"
+            placeholder="消息内容，如 #xbot"
+            class="md-field md-field-sm w-40 font-mono"
+          />
+          <button
+            type="button"
+            class="md-btn-tonal md-btn-sm"
+            :disabled="!selectedBotId || simulating"
+            @click="triggerSimulateInbound"
+          >
+            <Sparkles class="w-3.5 h-3.5" />
+            <span>注入</span>
+          </button>
+          <button
+            v-if="wireFrames.length > 0"
+            type="button"
+            class="md-icon-btn md-icon-btn-sm hover:text-md-error"
+            title="清空抓包"
+            @click="wireFrames = []"
+          >
+            <Trash2 class="w-4 h-4" />
+          </button>
+        </div>
       </div>
 
       <div
         v-if="filteredWireFrames.length === 0"
-        class="md-card-tonal p-10 text-center md-body-medium text-md-on-surface-variant"
+        class="md-pane p-10 text-center md-caption"
       >
-        正在监听实时信令流... 点击顶部「注入事件」或执行任意动作即可捕获完整报文。
+        正在监听信令流，可执行动作或点击右上角「注入」捕获实时报文
       </div>
 
-      <div v-else class="space-y-3">
+      <div v-else class="md-list">
         <details
           v-for="frame in filteredWireFrames"
           :key="frame.seq"
-          class="md-card-outlined p-4 group"
+          class="group"
         >
-          <summary class="flex items-center justify-between gap-3 cursor-pointer list-none">
+          <summary class="md-list-row cursor-pointer list-none hover:bg-md-on-surface/4">
             <div class="flex items-center gap-2.5 min-w-0">
-              <span class="font-mono text-xs text-md-on-surface-variant tabular-nums">
+              <span class="font-mono text-xs text-md-on-surface-variant tabular-nums shrink-0">
                 {{ frame.time }}
               </span>
               <span
-                class="px-2.5 py-0.5 rounded-full md-label-small font-mono uppercase"
-                :class="
-                  frame.kind === 'event'
-                    ? 'bg-md-primary-container text-md-on-primary-container'
-                    : 'bg-md-tertiary-container text-md-on-tertiary-container'
-                "
+                class="md-badge font-mono uppercase shrink-0"
+                :class="frame.kind === 'event' ? 'md-badge-tonal' : 'md-badge-neutral'"
               >
                 {{ frame.kind }}
               </span>
-              <span class="font-mono text-xs text-md-primary">#{{ frame.botId }}</span>
-              <span class="md-body-small truncate">{{ frame.summary }}</span>
+              <span class="font-mono text-xs text-md-primary shrink-0">#{{ frame.botId }}</span>
+              <span class="md-body truncate">{{ frame.summary }}</span>
             </div>
-            <span class="md-label-small text-md-on-surface-variant shrink-0">展开 JSON</span>
+            <span class="md-caption shrink-0">JSON</span>
           </summary>
-          <div class="pt-3">
-            <JsonTree :value="frame.payload" max-height="300px" />
+          <div class="px-4 pb-4">
+            <JsonTree :value="frame.payload" max-height="280px" />
           </div>
         </details>
       </div>
     </div>
 
-    <!-- Tab 4: Action Catalog -->
-    <div v-else class="grid grid-cols-1 md:grid-cols-2 gap-4">
-      <div
-        v-for="act in actions"
-        :key="act.name"
-        class="md-card-outlined p-4 flex flex-col justify-between gap-3"
-      >
-        <div class="space-y-1.5">
-          <div class="flex items-center justify-between gap-2">
-            <span class="font-mono md-title-small text-md-primary">{{ act.name }}</span>
-            <span class="px-2 py-0.5 rounded-md bg-md-surface-container md-label-small">
-              {{ act.category }}
-            </span>
-          </div>
-          <p class="md-body-small text-md-on-surface-variant">{{ act.summary }}</p>
-          <div v-if="act.aliases.length > 0" class="md-label-small font-mono text-md-on-surface-variant">
-            别名：{{ act.aliases.join(', ') }}
-          </div>
-        </div>
-
-        <div class="flex items-center justify-between pt-2 border-t border-md-outline-variant/40">
-          <span class="md-label-small text-md-on-surface-variant">
-            参数 {{ act.params.length }} 个 · 返回 {{ act.returns }}
-          </span>
-          <button
-            type="button"
-            class="md-btn-text !h-8 !px-3"
-            @click="selectActionForTest(act.name)"
-          >
-            去测试台调用
-          </button>
-        </div>
-      </div>
-    </div>
+    <!-- Tab 4: Integrated Live Logs -->
+    <LogsView v-else />
   </div>
 </template>
