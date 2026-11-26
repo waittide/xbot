@@ -474,12 +474,115 @@ async fn post_ui_prefs(
     Json(json!({ "success": true, "appearance": updated }))
 }
 
+pub fn redact_account_settings(settings: &Value) -> Value {
+    match settings {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                let is_secret = matches!(
+                    k.as_str(),
+                    "signServerToken"
+                        | "sign_server_token"
+                        | "signToken"
+                        | "sign_token"
+                        | "secret"
+                        | "token"
+                        | "accessToken"
+                        | "access_token"
+                        | "password"
+                );
+                if is_secret {
+                    match v {
+                        Value::String(s) if s.is_empty() => {
+                            out.insert(k.clone(), Value::String(String::new()));
+                        }
+                        Value::Null => {
+                            out.insert(k.clone(), Value::Null);
+                        }
+                        _ => {
+                            out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
+                        }
+                    }
+                } else {
+                    out.insert(k.clone(), redact_account_settings(v));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(redact_account_settings).collect()),
+        other => other.clone(),
+    }
+}
+
+fn account_summary_json(orchestrator: &BotOrchestrator, summary: &AccountSummary) -> Value {
+    let mut val = serde_json::to_value(summary).unwrap_or_else(|_| json!({}));
+    if let Value::Object(ref mut map) = val {
+        if let Some(existing_settings) = map.get("settings").cloned() {
+            map.insert(
+                "settings".to_string(),
+                redact_account_settings(&existing_settings),
+            );
+        } else if let Ok(bot_id) = summary.bot_id.parse::<i64>()
+            && let Some(bot) = orchestrator.get_bot(bot_id)
+        {
+            map.insert(
+                "settings".to_string(),
+                redact_account_settings(&bot.settings),
+            );
+        }
+    }
+    val
+}
+
+async fn accounts_list_json(orchestrator: &BotOrchestrator) -> Vec<Value> {
+    let summaries = orchestrator.accounts_list().await;
+    summaries
+        .iter()
+        .map(|s| account_summary_json(orchestrator, s))
+        .collect()
+}
+
+fn redact_state_event_json(orchestrator: &BotOrchestrator, ev: &Value) -> Value {
+    if ev.get("resource").and_then(Value::as_str) != Some("accounts") {
+        return ev.clone();
+    }
+    let Some(arr) = ev.get("data").and_then(Value::as_array) else {
+        return ev.clone();
+    };
+    let redacted_items: Vec<Value> = arr
+        .iter()
+        .map(|item| {
+            let mut cloned = item.clone();
+            if let Value::Object(ref mut map) = cloned {
+                if let Some(existing) = map.get("settings").cloned() {
+                    map.insert("settings".to_string(), redact_account_settings(&existing));
+                } else if let Some(bot_id) = map
+                    .get("botId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<i64>().ok())
+                    && let Some(bot) = orchestrator.get_bot(bot_id)
+                {
+                    map.insert(
+                        "settings".to_string(),
+                        redact_account_settings(&bot.settings),
+                    );
+                }
+            }
+            cloned
+        })
+        .collect();
+    json!({
+        "resource": "accounts",
+        "data": redacted_items,
+    })
+}
+
 async fn get_protocols(State(st): State<Arc<WebAppState>>) -> Json<Value> {
     Json(json!({ "list": st.orchestrator.protocols() }))
 }
 
 async fn get_accounts(State(st): State<Arc<WebAppState>>) -> Json<Value> {
-    Json(json!({ "list": st.orchestrator.accounts_list().await }))
+    Json(json!({ "list": accounts_list_json(&st.orchestrator).await }))
 }
 
 async fn post_create_account(
@@ -487,7 +590,11 @@ async fn post_create_account(
     Json(cmd): Json<CreateAccountCommand>,
 ) -> Response {
     match st.orchestrator.create_account(cmd).await {
-        Ok(acc) => Json(json!({ "success": true, "account": acc })).into_response(),
+        Ok(acc) => Json(json!({
+            "success": true,
+            "account": account_summary_json(&st.orchestrator, &acc),
+        }))
+        .into_response(),
         Err(msg) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "success": false, "message": msg })),
@@ -574,7 +681,7 @@ async fn get_qq_qrcode_poll(
                             "success": true,
                             "sessionId": poll.session_id,
                             "state": "confirmed",
-                            "account": summary,
+                            "account": account_summary_json(&st.orchestrator, &summary),
                         });
                         if let Some(uin) = poll.uin {
                             body["uin"] = json!(uin);
@@ -639,7 +746,7 @@ async fn finalize_password_step_response(
                 let mut body = json!({
                     "success": true,
                     "state": "online",
-                    "account": summary,
+                    "account": account_summary_json(&st.orchestrator, &summary),
                 });
                 if let Some(sid) = step.session_id {
                     body["sessionId"] = json!(sid);
@@ -785,7 +892,11 @@ async fn post_create_sandbox(
         settings: json!({}),
     };
     match st.orchestrator.create_account(cmd).await {
-        Ok(acc) => Json(json!({ "success": true, "account": acc })).into_response(),
+        Ok(acc) => Json(json!({
+            "success": true,
+            "account": account_summary_json(&st.orchestrator, &acc),
+        }))
+        .into_response(),
         Err(msg) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "success": false, "message": msg })),
@@ -835,7 +946,7 @@ async fn get_connections(State(st): State<Arc<WebAppState>>) -> Json<Value> {
 }
 
 async fn get_state_stream(State(st): State<Arc<WebAppState>>) -> Response {
-    let accounts = st.orchestrator.accounts_list().await;
+    let accounts = accounts_list_json(&st.orchestrator).await;
     let conns = st.orchestrator.connections_list().await;
 
     let boot = vec![
@@ -849,11 +960,16 @@ async fn get_state_stream(State(st): State<Arc<WebAppState>>) -> Response {
     ];
 
     let rx = st.orchestrator.subscribe_state();
-    let live = BroadcastStream::new(rx).filter_map(|res| async move {
-        let ev = res.ok()?;
-        Some(Ok::<Event, Infallible>(
-            Event::default().data(ev.to_string()),
-        ))
+    let orch = Arc::clone(&st.orchestrator);
+    let live = BroadcastStream::new(rx).filter_map(move |res| {
+        let orch = Arc::clone(&orch);
+        async move {
+            let ev = res.ok()?;
+            let redacted = redact_state_event_json(&orch, &ev);
+            Some(Ok::<Event, Infallible>(
+                Event::default().data(redacted.to_string()),
+            ))
+        }
     });
 
     Sse::new(futures_util::stream::iter(boot).chain(live))
@@ -1480,7 +1596,13 @@ mod tests {
                 "botId": 10000,
                 "nickname": "QQ-Offline",
                 "autoConnect": false,
-                "settings": { "subProtocol": "Linux", "deviceName": "XBot-Linux" }
+                "settings": {
+                    "subProtocol": "Linux",
+                    "deviceName": "XBot-Linux",
+                    "signServerUrl": "http://127.0.0.1:13006/sign/sec-sign",
+                    "signServerToken": "plain_bearer_token_do_not_leak",
+                    "secret": "webhook_secret_do_not_leak"
+                }
             }))
             .send()
             .await
@@ -1492,6 +1614,47 @@ mod tests {
         assert_eq!(qq_offline_res["account"]["protocol"], "qq");
         assert_eq!(qq_offline_res["account"]["protocolImplemented"], true);
         assert_eq!(qq_offline_res["account"]["status"], "offline");
+        assert_eq!(
+            qq_offline_res["account"]["settings"]["signServerUrl"],
+            "http://127.0.0.1:13006/sign/sec-sign"
+        );
+        assert_eq!(
+            qq_offline_res["account"]["settings"]["signServerToken"],
+            "[REDACTED]"
+        );
+        assert_eq!(
+            qq_offline_res["account"]["settings"]["secret"],
+            "[REDACTED]"
+        );
+
+        let accounts_list_res: Value = client
+            .get(format!("{base}/api/accounts"))
+            .header("X-XBot-Token", &token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let qq_offline_in_list = accounts_list_res["list"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["botId"] == "10000")
+            .expect("offline qq account listed");
+        assert_eq!(
+            qq_offline_in_list["settings"]["signServerToken"],
+            "[REDACTED]"
+        );
+        assert_eq!(
+            orchestrator
+                .get_bot(10000)
+                .unwrap()
+                .settings
+                .get("signServerToken")
+                .and_then(Value::as_str),
+            Some("plain_bearer_token_do_not_leak")
+        );
 
         let qq_res: Value = client
             .post(format!("{base}/api/accounts"))
@@ -1879,7 +2042,12 @@ mod tests {
             .collect();
         assert_eq!(
             field_keys,
-            vec!["subProtocol", "signServerUrl", "deviceName"]
+            vec![
+                "subProtocol",
+                "signServerUrl",
+                "signServerToken",
+                "deviceName"
+            ]
         );
 
         // 2. Verify must_change_password blocks mutating QQ login routes with 403 Forbidden

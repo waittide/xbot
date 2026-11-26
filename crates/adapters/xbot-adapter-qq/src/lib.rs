@@ -40,6 +40,7 @@ pub use crate::login::{
     LOGIN_SESSION_TTL, MAX_PENDING_LOGIN_SESSIONS, PasswordStartRequest, PasswordStepResult,
     QqLoginManager, QrPollResult, QrStartRequest, QrStartResponse, ReadyQqAccount,
 };
+pub use crate::sign::{DEFAULT_LOCAL_SIGN_URL, SIGN_TOKEN_ENV, SIGN_URL_ENV};
 pub use factory_impl::QQ_DEFAULT_DATA_DIR;
 
 fn default_sub_protocol() -> String {
@@ -50,13 +51,15 @@ fn default_device_name() -> String {
     "XBot-Linux".to_string()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QqAdapterSettings {
     #[serde(default = "default_sub_protocol")]
     pub sub_protocol: String,
     #[serde(default)]
     pub sign_server_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sign_server_token: String,
     #[serde(default = "default_device_name")]
     pub device_name: String,
     #[serde(default)]
@@ -65,11 +68,25 @@ pub struct QqAdapterSettings {
     pub msf_endpoint: Option<String>,
 }
 
+impl std::fmt::Debug for QqAdapterSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QqAdapterSettings")
+            .field("sub_protocol", &self.sub_protocol)
+            .field("sign_server_url", &self.sign_server_url)
+            .field("sign_server_token", &"[REDACTED]")
+            .field("device_name", &self.device_name)
+            .field("use_ipv6", &self.use_ipv6)
+            .field("msf_endpoint", &self.msf_endpoint)
+            .finish()
+    }
+}
+
 impl Default for QqAdapterSettings {
     fn default() -> Self {
         Self {
             sub_protocol: default_sub_protocol(),
             sign_server_url: String::new(),
+            sign_server_token: String::new(),
             device_name: default_device_name(),
             use_ipv6: false,
             msf_endpoint: None,
@@ -160,9 +177,18 @@ mod factory_impl {
                         label: "签名服务地址 (可选)",
                         field_type: "text",
                         required: false,
-                        placeholder: "留空使用内置 Linux 默认签名服务",
+                        placeholder: "留空默认使用本地容器 http://127.0.0.1:13006/api/sign",
                         default_value: "",
-                        help: "自定义 HTTP 签名服务端点（如 https://sign.example.com/api/sign），留空使用默认配置",
+                        help: "HTTP 签名服务端点（兼容经典 Lagrange /api/sign 与 Milky /sec-sign，留空优先读取 XBOT_QQ_SIGN_URL，默认使用 http://127.0.0.1:13006/api/sign 并自动同步 /appinfo）",
+                    },
+                    ProtocolFieldSpec {
+                        key: "signServerToken",
+                        label: "签名服务 Token (可选)",
+                        field_type: "password",
+                        required: false,
+                        placeholder: "留空不使用或读取 XBOT_QQ_SIGN_TOKEN",
+                        default_value: "",
+                        help: "签名服务 Bearer 鉴权令牌（用于开启 Token 鉴权的 /sec-sign 或自定义签名服务）",
                     },
                     ProtocolFieldSpec {
                         key: "deviceName",
@@ -289,6 +315,8 @@ impl QqProtocolSession {
             use_ipv6_network: self.settings.use_ipv6,
             sign_url: (!self.settings.sign_server_url.trim().is_empty())
                 .then(|| self.settings.sign_server_url.trim().to_string()),
+            sign_token: (!self.settings.sign_server_token.trim().is_empty())
+                .then(|| self.settings.sign_server_token.trim().to_string()),
             msf_endpoint_override: self.settings.msf_endpoint.clone(),
             ..BotConfig::default()
         }

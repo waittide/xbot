@@ -108,9 +108,11 @@ impl NtqqClient {
         event_tx: broadcast::Sender<DomainEvent>,
     ) -> Arc<Self> {
         let app_info = BotAppInfo::for_protocol(config.protocol);
-        let sign_provider: Arc<dyn BotSignProvider> = Arc::new(
-            DefaultSignProvider::from_config_or_env(config.sign_url.as_deref(), None),
-        );
+        let sign_provider: Arc<dyn BotSignProvider> =
+            Arc::new(DefaultSignProvider::from_config_or_env(
+                config.sign_url.as_deref(),
+                config.sign_token.as_deref(),
+            ));
 
         Arc::new(Self {
             config,

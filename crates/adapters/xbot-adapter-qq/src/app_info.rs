@@ -273,7 +273,7 @@ impl BotAppInfoOverride {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct BotConfig {
     pub protocol: Protocols,
     pub auto_reconnect: bool,
@@ -283,7 +283,26 @@ pub struct BotConfig {
     pub highway_concurrent: usize,
     pub auto_relogin: bool,
     pub sign_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_token: Option<String>,
     pub msf_endpoint_override: Option<String>,
+}
+
+impl std::fmt::Debug for BotConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BotConfig")
+            .field("protocol", &self.protocol)
+            .field("auto_reconnect", &self.auto_reconnect)
+            .field("use_ipv6_network", &self.use_ipv6_network)
+            .field("get_optimum_server", &self.get_optimum_server)
+            .field("highway_chunk_size", &self.highway_chunk_size)
+            .field("highway_concurrent", &self.highway_concurrent)
+            .field("auto_relogin", &self.auto_relogin)
+            .field("sign_url", &self.sign_url)
+            .field("sign_token", &"[REDACTED]")
+            .field("msf_endpoint_override", &self.msf_endpoint_override)
+            .finish()
+    }
 }
 
 impl Default for BotConfig {
@@ -297,6 +316,7 @@ impl Default for BotConfig {
             highway_concurrent: 4,
             auto_relogin: true,
             sign_url: None,
+            sign_token: None,
             msf_endpoint_override: None,
         }
     }

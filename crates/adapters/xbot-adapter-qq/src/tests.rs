@@ -1404,7 +1404,15 @@ fn test_factory_descriptor_and_dual_namespace_compatibility() {
     assert_eq!(desc.display_name, "QQ (NTQQ Linux/PC)");
     assert_eq!(desc.badge, "Linux / PC");
     let keys: Vec<&str> = desc.fields.iter().map(|f| f.key).collect();
-    assert_eq!(keys, vec!["subProtocol", "signServerUrl", "deviceName"]);
+    assert_eq!(
+        keys,
+        vec![
+            "subProtocol",
+            "signServerUrl",
+            "signServerToken",
+            "deviceName"
+        ]
+    );
 
     let _ = std::fs::remove_dir_all(&custom_dir);
 }
@@ -2016,6 +2024,7 @@ async fn test_login_manager_password_captcha_new_device_ttl_and_max_sessions_cle
             password: "UserPlaintextPassword!2026".to_string(),
             sub_protocol: Some("Linux".to_string()),
             sign_server_url: Some(format!("http://{http_addr}/sign")),
+            sign_server_token: None,
             device_name: Some("XBot-Linux-Test".to_string()),
             use_ipv6: Some(false),
             auto_connect: Some(true),

@@ -24,7 +24,7 @@ pub const LOGIN_SESSION_TTL: Duration = Duration::from_secs(300);
 pub const MAX_PENDING_LOGIN_SESSIONS: usize = 32;
 pub const QR_EXPIRES_IN_SECS: u64 = 120;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QrStartRequest {
     #[serde(default)]
@@ -35,12 +35,29 @@ pub struct QrStartRequest {
     pub sub_protocol: Option<String>,
     #[serde(default)]
     pub sign_server_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_server_token: Option<String>,
     #[serde(default)]
     pub device_name: Option<String>,
     #[serde(default)]
     pub use_ipv6: Option<bool>,
     #[serde(default)]
     pub auto_connect: Option<bool>,
+}
+
+impl std::fmt::Debug for QrStartRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QrStartRequest")
+            .field("bot_id", &self.bot_id)
+            .field("nickname", &self.nickname)
+            .field("sub_protocol", &self.sub_protocol)
+            .field("sign_server_url", &self.sign_server_url)
+            .field("sign_server_token", &"[REDACTED]")
+            .field("device_name", &self.device_name)
+            .field("use_ipv6", &self.use_ipv6)
+            .field("auto_connect", &self.auto_connect)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +111,8 @@ pub struct PasswordStartRequest {
     pub sub_protocol: Option<String>,
     #[serde(default)]
     pub sign_server_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_server_token: Option<String>,
     #[serde(default)]
     pub device_name: Option<String>,
     #[serde(default)]
@@ -110,6 +129,7 @@ impl std::fmt::Debug for PasswordStartRequest {
             .field("nickname", &self.nickname)
             .field("sub_protocol", &self.sub_protocol)
             .field("sign_server_url", &self.sign_server_url)
+            .field("sign_server_token", &"[REDACTED]")
             .field("device_name", &self.device_name)
             .field("use_ipv6", &self.use_ipv6)
             .field("auto_connect", &self.auto_connect)
@@ -296,6 +316,7 @@ impl QqLoginManager {
         &self,
         sub_protocol: Option<&str>,
         sign_server_url: Option<&str>,
+        sign_server_token: Option<&str>,
         device_name: Option<&str>,
         use_ipv6: Option<bool>,
     ) -> QqAdapterSettings {
@@ -305,6 +326,9 @@ impl QqLoginManager {
         }
         if let Some(url) = sign_server_url.map(str::trim) {
             settings.sign_server_url = url.to_string();
+        }
+        if let Some(tok) = sign_server_token.map(str::trim) {
+            settings.sign_server_token = tok.to_string();
         }
         if let Some(dev) = device_name.map(str::trim).filter(|s| !s.is_empty()) {
             settings.device_name = dev.to_string();
@@ -324,6 +348,8 @@ impl QqLoginManager {
             use_ipv6_network: settings.use_ipv6,
             sign_url: (!settings.sign_server_url.trim().is_empty())
                 .then(|| settings.sign_server_url.trim().to_string()),
+            sign_token: (!settings.sign_server_token.trim().is_empty())
+                .then(|| settings.sign_server_token.trim().to_string()),
             msf_endpoint_override: settings
                 .msf_endpoint
                 .clone()
@@ -390,6 +416,7 @@ impl QqLoginManager {
         let settings = self.build_settings(
             req.sub_protocol.as_deref(),
             req.sign_server_url.as_deref(),
+            req.sign_server_token.as_deref(),
             req.device_name.as_deref(),
             req.use_ipv6,
         );
@@ -619,6 +646,7 @@ impl QqLoginManager {
         let settings = self.build_settings(
             req.sub_protocol.as_deref(),
             req.sign_server_url.as_deref(),
+            req.sign_server_token.as_deref(),
             req.device_name.as_deref(),
             req.use_ipv6,
         );
