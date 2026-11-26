@@ -14,6 +14,9 @@ pub mod services;
 pub mod sign;
 pub mod wtlogin;
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock as StdRwLock};
