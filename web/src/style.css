@@ -415,6 +415,26 @@ html.dark {
   padding-inline: 0.625rem;
 }
 
+select.md-field {
+  appearance: none;
+  cursor: pointer;
+  padding-right: 2.125rem;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%237e848d' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 0.625rem center;
+  background-size: 1rem 1rem;
+}
+
+select.md-field.md-field-sm {
+  padding-right: 1.875rem;
+  background-position: right 0.5rem center;
+}
+
+select.md-field option {
+  background-color: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
+}
+
 textarea.md-field {
   height: auto;
   padding-block: 0.5rem;
