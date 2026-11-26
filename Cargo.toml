@@ -1,5 +1,13 @@
 [workspace]
-members = ["crates/ntqq-core", "crates/ntqq-onebot", "crates/ntqq-server"]
+members = [
+    "crates/ntqq-core",
+    "crates/ntqq-onebot",
+    "crates/ntqq-server",
+    "crates/xbot-domain",
+    "crates/xbot-infra",
+    "crates/adapters/xbot-adapter-sandbox",
+    "crates/adapters/xbot-adapter-qq",
+]
 resolver = "2"
 
 [workspace.package]

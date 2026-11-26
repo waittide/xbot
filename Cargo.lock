@@ -2438,6 +2438,63 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
+name = "xbot-adapter-qq"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "tokio",
+ "xbot-domain",
+]
+
+[[package]]
+name = "xbot-adapter-sandbox"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "dashmap",
+ "rand 0.8.8",
+ "serde_json",
+ "tokio",
+ "xbot-domain",
+]
+
+[[package]]
+name = "xbot-domain"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "sha1",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "xbot-infra"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "dashmap",
+ "hex",
+ "hmac",
+ "qrcode",
+ "rand 0.8.8",
+ "rusqlite",
+ "scrypt",
+ "serde",
+ "serde_json",
+ "sha1",
+ "subtle",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "xbot-domain",
+]
+
+[[package]]
 name = "yoke"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
