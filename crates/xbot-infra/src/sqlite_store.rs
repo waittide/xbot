@@ -534,4 +534,183 @@ mod tests {
         let got = store.get_message(-4242).unwrap().unwrap();
         assert_eq!(got.sequence, 88);
     }
+
+    fn make_msg(
+        message_id: i32,
+        session_id: i64,
+        sequence: u64,
+        random: u32,
+        timestamp: i64,
+        text: &str,
+    ) -> StoredMessage {
+        StoredMessage {
+            message_id,
+            is_group: true,
+            session_id,
+            sender_id: 20001,
+            sender: SenderSnapshot {
+                user_id: 20001,
+                nickname: "Tester".to_string(),
+                card: None,
+                role: None,
+                level: None,
+            },
+            sequence,
+            client_sequence: sequence,
+            random,
+            timestamp,
+            elements: vec![MessageElement::Text {
+                text: text.to_string(),
+            }],
+            event_json: json!({
+                "post_type": "message",
+                "message_id": message_id,
+                "raw_message": text,
+            }),
+        }
+    }
+
+    #[test]
+    fn test_message_id_collision_does_not_overwrite_across_sessions() {
+        let store = SqliteMessageStore::open_in_memory().unwrap();
+        let msg_a = make_msg(777_777, 100_001, 1, 11, 1_730_000_001, "Session A msg");
+        let msg_b = make_msg(777_777, 200_002, 1, 22, 1_730_000_002, "Session B msg");
+
+        store.save_message(&msg_a).unwrap();
+        store.save_message(&msg_b).unwrap();
+
+        assert_eq!(store.storage_stats().message_count, 2);
+
+        let found_a = store.find_by_sequence(true, 100_001, 1).unwrap().unwrap();
+        let found_b = store.find_by_sequence(true, 200_002, 1).unwrap().unwrap();
+        assert_eq!(found_a.event_json["raw_message"], "Session A msg");
+        assert_eq!(found_b.event_json["raw_message"], "Session B msg");
+
+        // Latest collided message is returned by get_message
+        let latest = store.get_message(777_777).unwrap().unwrap();
+        assert_eq!(latest.session_id, 200_002);
+
+        // Updating the exact same session/sequence/random/timestamp updates in place
+        let msg_a_updated = make_msg(777_777, 100_001, 1, 11, 1_730_000_001, "Session A edited");
+        store.save_message(&msg_a_updated).unwrap();
+        assert_eq!(store.storage_stats().message_count, 2);
+        let found_a2 = store.find_by_sequence(true, 100_001, 1).unwrap().unwrap();
+        assert_eq!(found_a2.event_json["raw_message"], "Session A edited");
+    }
+
+    #[test]
+    fn test_legacy_messages_schema_migrates_seamlessly() {
+        let dir = std::env::temp_dir().join(format!(
+            "xbot_sqlite_migrate_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("messages.db");
+
+        {
+            let legacy_conn = Connection::open(&db_path).unwrap();
+            legacy_conn
+                .execute_batch(
+                    "CREATE TABLE messages (
+                        message_hash INTEGER PRIMARY KEY,
+                        is_group INTEGER NOT NULL,
+                        session_id INTEGER NOT NULL,
+                        sequence INTEGER NOT NULL,
+                        client_sequence INTEGER NOT NULL DEFAULT 0,
+                        random INTEGER NOT NULL DEFAULT 0,
+                        timestamp INTEGER NOT NULL DEFAULT 0,
+                        sender_id INTEGER NOT NULL DEFAULT 0,
+                        sender_json TEXT NOT NULL DEFAULT '{}',
+                        elements_json TEXT NOT NULL DEFAULT '[]',
+                        data TEXT NOT NULL
+                    );",
+                )
+                .unwrap();
+            legacy_conn
+                .execute(
+                    "INSERT INTO messages (
+                        message_hash, is_group, session_id, sequence, client_sequence,
+                        random, timestamp, sender_id, sender_json, elements_json, data
+                    ) VALUES (99, 1, 555001, 10, 10, 42, 1730000100, 1001, '{}', '[]', '{\"legacy\":true}')",
+                    [],
+                )
+                .unwrap();
+        }
+
+        let store = SqliteMessageStore::open_in_dir(&dir).unwrap();
+        let migrated = store.get_message(99).unwrap().unwrap();
+        assert_eq!(migrated.session_id, 555_001);
+        assert_eq!(migrated.event_json["legacy"], true);
+
+        // Colliding hash on another session now coexists without overwriting legacy row
+        let msg2 = make_msg(99, 666_002, 11, 99, 1_730_000_200, "Post-migration");
+        store.save_message(&msg2).unwrap();
+        assert_eq!(store.storage_stats().message_count, 2);
+        assert!(store.find_by_sequence(true, 555_001, 10).unwrap().is_some());
+        assert!(store.find_by_sequence(true, 666_002, 11).unwrap().is_some());
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cleanup_category_all_and_disk_shrink() {
+        let dir = std::env::temp_dir().join(format!(
+            "xbot_sqlite_shrink_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let store = SqliteMessageStore::open_in_dir(&dir).unwrap();
+        let big_text = "X".repeat(4096);
+
+        for seq in 1..=200 {
+            let m = make_msg(
+                seq as i32,
+                900_001,
+                seq,
+                seq as u32,
+                1_730_000_000 + seq as i64,
+                &big_text,
+            );
+            store.save_message(&m).unwrap();
+        }
+        store
+            .save_media(&MediaIndexEntry {
+                media_type: "image".to_string(),
+                file_key: "img_1".to_string(),
+                file_uuid: "uuid_1".to_string(),
+                file_name: "1.png".to_string(),
+                file_size: 1024,
+                url: "https://example.com/1.png".to_string(),
+                local_path: String::new(),
+            })
+            .unwrap();
+        store
+            .update_reaction(900_001, 1, "66", 20001, true, 1_730_000_010)
+            .unwrap();
+
+        let before = store.storage_stats();
+        assert_eq!(before.message_count, 200);
+        assert!(before.total_bytes > 500_000);
+        assert!(before.media_bytes > 0);
+        assert!(before.reactions_bytes > 0);
+
+        store.cleanup_category("all").unwrap();
+
+        let after = store.storage_stats();
+        assert_eq!(after.message_count, 0);
+        assert_eq!(after.messages_bytes, 0);
+        assert_eq!(after.media_bytes, 0);
+        assert_eq!(after.reactions_bytes, 0);
+        assert!(
+            after.total_bytes < before.total_bytes / 4,
+            "expected SQLite disk files to shrink significantly after VACUUM: before={}, after={}",
+            before.total_bytes,
+            after.total_bytes
+        );
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

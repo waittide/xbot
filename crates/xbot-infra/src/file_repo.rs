@@ -118,3 +118,64 @@ impl AccountRepository for FileAccountRepository {
         Ok(Arc::new(store))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_file_repo_atomic_write_delete_cleanup_and_corrupt_propagation() {
+        let base = std::env::temp_dir().join(format!(
+            "xbot_file_repo_test_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let data_dir = base.join("data");
+        let cfg_dir = base.join("config");
+        let repo = FileAccountRepository::new(data_dir.clone(), cfg_dir.clone());
+
+        let acc = PersistedAccount {
+            bot_id: 10086,
+            protocol: "sandbox".to_string(),
+            nickname: "SandboxBot".to_string(),
+            auto_connect: true,
+            settings: json!({}),
+        };
+        repo.save_account(&acc).unwrap();
+        repo.save_gateway_config(10086, &json!({ "http": true }))
+            .unwrap();
+
+        let store = repo.open_message_store(10086).unwrap();
+        drop(store);
+
+        assert!(cfg_dir.join("accounts.json").is_file());
+        assert!(cfg_dir.join("onebot_10086.json").is_file());
+        assert!(data_dir.join("10086").is_dir());
+
+        // Ensure no leftover temporary files exist
+        let tmp_leftovers: Vec<_> = fs::read_dir(&cfg_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(tmp_leftovers.is_empty());
+
+        // delete_account removes account entry, gateway config, and bot data directory
+        repo.delete_account(10086).unwrap();
+        assert!(repo.load_accounts().unwrap().is_empty());
+        assert!(!cfg_dir.join("onebot_10086.json").exists());
+        assert!(!data_dir.join("10086").exists());
+
+        // Corrupt accounts.json must propagate error in save_account & delete_account
+        fs::write(cfg_dir.join("accounts.json"), "{invalid_json").unwrap();
+        assert!(repo.save_account(&acc).is_err());
+        assert!(repo.delete_account(10086).is_err());
+        assert_eq!(
+            fs::read_to_string(cfg_dir.join("accounts.json")).unwrap(),
+            "{invalid_json"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

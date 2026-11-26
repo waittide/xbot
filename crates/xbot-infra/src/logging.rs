@@ -284,3 +284,48 @@ impl<S: Subscriber> Layer<S> for HubTracingLayer {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_initial_level_and_noisy_crate_filter() {
+        assert_eq!(parse_initial_level_from_str("DEBUG"), Some("debug".into()));
+        assert_eq!(
+            parse_initial_level_from_str("warn,hyper=error"),
+            Some("warn".into())
+        );
+        assert_eq!(parse_initial_level_from_str("xbot=trace"), None);
+
+        let directive = build_filter_directive("debug");
+        assert_eq!(
+            directive,
+            "debug,hyper=warn,h2=warn,rustls=warn,reqwest=warn,tungstenite=warn,tokio_tungstenite=warn"
+        );
+    }
+
+    #[test]
+    fn test_structured_tracing_fields_appended_to_message() {
+        let hub = LogHub::new_standalone();
+        let subscriber = tracing_subscriber::registry().with(HubTracingLayer {
+            hub: Arc::clone(&hub),
+        });
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(
+                bot_id = 10086_i64,
+                protocol = "sandbox",
+                port = 5099_u16,
+                "gateway started"
+            );
+        });
+
+        let logs = hub.recent(10);
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].bot_id.as_deref(), Some("10086"));
+        assert!(logs[0].message.contains("gateway started"));
+        assert!(logs[0].message.contains("protocol=sandbox"));
+        assert!(logs[0].message.contains("port=5099"));
+    }
+}

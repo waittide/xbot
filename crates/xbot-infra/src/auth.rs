@@ -683,3 +683,133 @@ impl AuthService {
         cfg.appearance.clone()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_cfg_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "xbot_auth_test_{tag}_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_corrupt_web_json_is_not_overwritten() {
+        let dir = temp_cfg_dir("corrupt");
+        let web_json = dir.join("web.json");
+        fs::write(&web_json, "{corrupt_json").unwrap();
+
+        let err = match AuthService::load_or_init(&dir) {
+            Ok(_) => panic!("expected Err when web.json is corrupt"),
+            Err(e) => e,
+        };
+        assert!(err.contains("parse existing"));
+        assert_eq!(fs::read_to_string(&web_json).unwrap(), "{corrupt_json");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_password_length_limit_and_failed_attempts_cap() {
+        let dir = temp_cfg_dir("pwd_len");
+        let (auth, boot) = AuthService::load_or_init(&dir).unwrap();
+        let pwd = boot.unwrap();
+
+        let overlong = format!("Aa1!{}", "x".repeat(300));
+        let (valid, _) = check_password_strength(&overlong);
+        assert!(!valid);
+
+        let out = auth.login("10.0.0.1", &overlong, None, None).await;
+        assert!(matches!(out, LoginOutcome::InvalidCredentials(_)));
+
+        let tok = match auth.login("10.0.0.2", &pwd, None, None).await {
+            LoginOutcome::Success { token, .. } => token,
+            other => panic!("unexpected login outcome: {other:?}"),
+        };
+        assert!(auth.change_password(&tok, &pwd, &overlong).await.is_err());
+
+        for idx in 0..4_200 {
+            auth.record_failed_attempt(&format!("198.51.100.{idx}"));
+        }
+        assert_eq!(auth.failed_attempts.len(), MAX_FAILED_ATTEMPTS_ENTRIES);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_totp_replay_rate_limit_and_disable_auth() {
+        let dir = temp_cfg_dir("totp");
+        let (auth, boot) = AuthService::load_or_init(&dir).unwrap();
+        let pwd = boot.unwrap();
+
+        let _ = auth.begin_totp();
+        let secret = auth.pending_totp_secret.lock().unwrap().clone().unwrap();
+        let step = current_totp_step();
+        let code = compute_totp_code_for_step(&secret, step);
+        let recovery_codes = auth.confirm_totp(&code).unwrap();
+        assert_eq!(recovery_codes.len(), 8);
+        assert!(auth.totp_status());
+
+        // First login with valid TOTP code succeeds
+        let first = auth.login("10.1.1.1", &pwd, Some(&code), None).await;
+        assert!(matches!(first, LoginOutcome::Success { .. }));
+
+        // Replaying the exact same step code or an older step code is rejected
+        let replay = auth.login("10.1.1.2", &pwd, Some(&code), None).await;
+        assert!(matches!(replay, LoginOutcome::InvalidCredentials(_)));
+        let older_code = compute_totp_code_for_step(&secret, step - 1);
+        let older = auth.login("10.1.1.3", &pwd, Some(&older_code), None).await;
+        assert!(matches!(older, LoginOutcome::InvalidCredentials(_)));
+
+        // Invalid TOTP codes and invalid recovery codes count toward rate limit (5 attempts)
+        let ip = "10.9.9.9";
+        for _ in 0..3 {
+            let r = auth.login(ip, &pwd, Some("000000"), None).await;
+            assert!(matches!(r, LoginOutcome::InvalidCredentials(_)));
+        }
+        for _ in 0..2 {
+            let r = auth.login(ip, &pwd, None, Some("BADRECOVER")).await;
+            assert!(matches!(r, LoginOutcome::InvalidCredentials(_)));
+        }
+        let limited = auth.login(ip, &pwd, None, Some(&recovery_codes[0])).await;
+        assert!(matches!(limited, LoginOutcome::RateLimited));
+
+        // Valid recovery code works on a non-rate-limited IP and is single-use
+        let rec_ok = auth
+            .login("10.2.2.2", &pwd, None, Some(&recovery_codes[0]))
+            .await;
+        assert!(matches!(rec_ok, LoginOutcome::Success { .. }));
+        let rec_reuse = auth
+            .login("10.2.2.3", &pwd, None, Some(&recovery_codes[0]))
+            .await;
+        assert!(matches!(rec_reuse, LoginOutcome::InvalidCredentials(_)));
+
+        // disable_totp requires valid password OR non-replayed TOTP code
+        assert!(auth.disable_totp(None, None).await.is_err());
+        assert!(auth.disable_totp(Some("wrong_pwd"), None).await.is_err());
+        assert!(auth.disable_totp(None, Some(&code)).await.is_err());
+
+        // Valid next-step TOTP code within +1 drift window (non-replayed) can disable TOTP
+        let next_step_code = compute_totp_code_for_step(&secret, current_totp_step() + 1);
+        auth.disable_totp(None, Some(&next_step_code))
+            .await
+            .unwrap();
+        assert!(!auth.totp_status());
+
+        // Re-enable and disable using current admin password
+        let _ = auth.begin_totp();
+        let secret2 = auth.pending_totp_secret.lock().unwrap().clone().unwrap();
+        let code2 = compute_totp_code_for_step(&secret2, current_totp_step());
+        auth.confirm_totp(&code2).unwrap();
+        assert!(auth.totp_status());
+        auth.disable_totp(Some(&pwd), None).await.unwrap();
+        assert!(!auth.totp_status());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

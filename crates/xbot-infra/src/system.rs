@@ -242,3 +242,32 @@ pub fn dir_size_bytes(path: &Path) -> u64 {
     }
     sum
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_vm_rss_and_cpu_delta() {
+        let status = "Name:\txbot\nVmSize:\t  120000 kB\nVmRSS:\t   24576 kB\nThreads:\t8\n";
+        assert_eq!(parse_vm_rss_bytes_from_status(status), Some(24576 * 1024));
+
+        let stat1 = "cpu  1000 100 300 8500 100 0 0 0 0 0\ncpu0 1000 100 300 8500 100 0 0 0 0 0\n";
+        let stat2 = "cpu  1250 100 400 9100 150 0 0 0 0 0\ncpu0 1250 100 400 9100 150 0 0 0 0 0\n";
+        let s1 = parse_proc_stat_cpu(stat1);
+        let s2 = parse_proc_stat_cpu(stat2);
+        assert_eq!(s1, Some((10_000, 8_600)));
+        assert_eq!(s2, Some((11_000, 9_250)));
+
+        let slot = Mutex::new(None);
+        let first = compute_cpu_usage_from_sample(&slot, s1, 12.5);
+        assert!((first - 12.5).abs() < f64::EPSILON);
+
+        // delta_total = 1000, delta_idle = 650 => busy = 350 => 35.0%
+        let second = compute_cpu_usage_from_sample(&slot, s2, 12.5);
+        assert!((second - 35.0).abs() < 0.01);
+
+        let snap = collect_system_snapshot();
+        assert_eq!(snap.runtime.rust_version, "1.85+ (Edition 2024)");
+    }
+}

@@ -1222,4 +1222,196 @@ mod tests {
         orchestrator.shutdown_all().await;
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn test_web_security_rate_limit_totp_disable_limits_logout_and_avatar_csp() {
+        let tmp = std::env::temp_dir().join(format!("xbot_sec_test_{}", rand::random::<u32>()));
+        let cfg_dir = tmp.join("config");
+        let data_dir = tmp.join("data");
+        let dist_dir = tmp.join("web_dist");
+        fs::create_dir_all(&dist_dir).unwrap();
+
+        let (auth, bootstrap_pwd) = AuthService::load_or_init(&cfg_dir).unwrap();
+        let pwd = bootstrap_pwd.unwrap();
+
+        let registry = ProtocolRegistry::new();
+        registry.register(SandboxProtocolFactory);
+        let repo = Arc::new(FileAccountRepository::new(data_dir, cfg_dir));
+        let orchestrator = BotOrchestrator::new(repo, registry);
+        let logs = LogHub::new_standalone();
+
+        let state = Arc::new(WebAppState {
+            auth,
+            orchestrator: Arc::clone(&orchestrator),
+            logs,
+            work_dir: tmp.clone(),
+            web_dist: dist_dir,
+            avatar_cache: DashMap::new(),
+            http_client: reqwest::Client::new(),
+        });
+        let router = build_web_router(state);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let web_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::new();
+        let base = format!("http://127.0.0.1:{web_port}");
+
+        // 1. Default restrictive CORS emits no wildcard Access-Control-Allow-Origin
+        let status_resp = client
+            .get(format!("{base}/api/status"))
+            .header("Origin", "https://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            status_resp
+                .headers()
+                .get("access-control-allow-origin")
+                .is_none()
+        );
+
+        // 2. Login and change initial password so protected POST endpoints are unlocked
+        let login_res: Value = client
+            .post(format!("{base}/api/login"))
+            .json(&json!({ "password": pwd }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let token = login_res["token"].as_str().unwrap().to_string();
+
+        let new_pwd = "SecTestPassword#2026";
+        let chg = client
+            .post(format!("{base}/api/auth/change-password"))
+            .header("X-XBot-Token", &token)
+            .json(&json!({ "oldPassword": pwd, "newPassword": new_pwd }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(chg.status(), StatusCode::OK);
+
+        // 3. Body size limits: >64 KiB rejected on standard JSON endpoint (413), >64 KiB allowed on /api/debug/upload
+        let big_str = "A".repeat(80 * 1024);
+        let too_large_resp = client
+            .post(format!("{base}/api/auth/check-strength"))
+            .header("X-XBot-Token", &token)
+            .json(&json!({ "password": big_str }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(too_large_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let upload_bytes = vec![0x42u8; 100 * 1024];
+        let upload_resp = client
+            .post(format!("{base}/api/debug/upload?filename=test.bin"))
+            .header("X-XBot-Token", &token)
+            .body(upload_bytes)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(upload_resp.status(), StatusCode::OK);
+
+        // 4. Avatar SVG escapes XML characters and sets strict CSP header
+        let avatar_resp = client
+            .get(format!("{base}/avatar/id%3C%22"))
+            .header("X-XBot-Token", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(avatar_resp.status(), StatusCode::OK);
+        assert_eq!(
+            avatar_resp
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("default-src 'none'; style-src 'unsafe-inline'")
+        );
+        let svg_body = avatar_resp.text().await.unwrap();
+        assert!(svg_body.contains("&lt;&quot;"));
+        assert!(!svg_body.contains("<\""));
+
+        // 5. POST /api/auth/totp/disable requires valid password or non-replayed TOTP code (400 otherwise)
+        let dis_empty = client
+            .post(format!("{base}/api/auth/totp/disable"))
+            .header("X-XBot-Token", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dis_empty.status(), StatusCode::BAD_REQUEST);
+
+        let dis_bad = client
+            .post(format!("{base}/api/auth/totp/disable"))
+            .header("X-XBot-Token", &token)
+            .json(&json!({ "password": "wrong" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dis_bad.status(), StatusCode::BAD_REQUEST);
+
+        let dis_ok = client
+            .post(format!("{base}/api/auth/totp/disable"))
+            .header("X-XBot-Token", &token)
+            .json(&json!({ "password": new_pwd }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dis_ok.status(), StatusCode::OK);
+
+        // 6. Logout clears xbot_avatar_session cookie with Max-Age=0 and invalidates session
+        let logout_resp = client
+            .post(format!("{base}/api/logout"))
+            .header("X-XBot-Token", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logout_resp.status(), StatusCode::OK);
+        let set_cookie = logout_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert!(set_cookie.contains("xbot_avatar_session="));
+        assert!(set_cookie.contains("Max-Age=0"));
+
+        let after_logout = client
+            .get(format!("{base}/api/auth/state"))
+            .header("X-XBot-Token", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(after_logout.status(), StatusCode::UNAUTHORIZED);
+
+        // 7. Spoofed X-Forwarded-For headers do NOT bypass peer-IP rate limiting when XBOT_TRUST_PROXY is unset
+        for idx in 0..5 {
+            let r = client
+                .post(format!("{base}/api/login"))
+                .header("X-Forwarded-For", format!("203.0.113.{idx}"))
+                .json(&json!({ "password": "wrong_password" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        }
+        let blocked_login = client
+            .post(format!("{base}/api/login"))
+            .header("X-Forwarded-For", "198.51.100.99")
+            .json(&json!({ "password": new_pwd }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked_login.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        orchestrator.shutdown_all().await;
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
