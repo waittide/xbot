@@ -21,16 +21,23 @@ use serde_json::{Value, json};
 use tokio_stream::wrappers::BroadcastStream;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
-use xbot_app::{BotOrchestrator, CreateAccountCommand};
+use xbot_adapter_qq::{
+    PasswordStartRequest, PasswordStepResult, QqLoginManager, QrStartRequest, ReadyQqAccount,
+};
+use xbot_app::{AccountSummary, BotOrchestrator, CreateAccountCommand};
+use xbot_domain::DomainError;
 use xbot_infra::{
     AuthService, LogHub, LoginOutcome, UiAppearance, check_password_strength,
     collect_system_snapshot, dir_size_bytes,
 };
 use xbot_onebot::{OneBotConfig, action_catalog};
 
+const MAX_AVATAR_CACHE_ENTRIES: usize = 512;
+
 pub struct WebAppState {
     pub auth: AuthService,
     pub orchestrator: Arc<BotOrchestrator>,
+    pub qq_login: Arc<QqLoginManager>,
     pub logs: Arc<LogHub>,
     pub work_dir: PathBuf,
     pub web_dist: PathBuf,
@@ -156,6 +163,23 @@ pub fn build_web_router(state: Arc<WebAppState>) -> Router {
         .route("/api/protocols", get(get_protocols))
         .route("/api/accounts", get(get_accounts).post(post_create_account))
         .route("/api/accounts/sandbox", post(post_create_sandbox))
+        .route("/api/accounts/qq/qrcode/start", post(post_qq_qrcode_start))
+        .route(
+            "/api/accounts/qq/qrcode/{session_id}",
+            get(get_qq_qrcode_poll),
+        )
+        .route(
+            "/api/accounts/qq/password/start",
+            post(post_qq_password_start),
+        )
+        .route(
+            "/api/accounts/qq/password/{session_id}/captcha",
+            post(post_qq_password_captcha),
+        )
+        .route(
+            "/api/accounts/qq/password/{session_id}/poll",
+            get(get_qq_password_poll),
+        )
         .route("/api/accounts/{id}/connect", post(post_connect_account))
         .route(
             "/api/accounts/{id}/disconnect",
@@ -467,6 +491,275 @@ async fn post_create_account(
         Err(msg) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "success": false, "message": msg })),
+        )
+            .into_response(),
+    }
+}
+
+fn qq_domain_err_status(err: &DomainError) -> StatusCode {
+    match err {
+        DomainError::InvalidInput { .. } => StatusCode::BAD_REQUEST,
+        DomainError::NotFound(_) => StatusCode::NOT_FOUND,
+        DomainError::Protocol(_) | DomainError::Offline(_) => StatusCode::BAD_GATEWAY,
+        DomainError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        DomainError::NotImplemented(_) | DomainError::UnsupportedOperation(_) => {
+            StatusCode::NOT_IMPLEMENTED
+        }
+    }
+}
+
+async fn mount_ready_qq_account(
+    orchestrator: &Arc<BotOrchestrator>,
+    ready: ReadyQqAccount,
+) -> Result<AccountSummary, String> {
+    let session = ready.as_protocol_session();
+    orchestrator
+        .mount_authenticated_session(
+            ready.bot_id,
+            ready.nickname,
+            "qq".to_string(),
+            ready.auto_connect,
+            ready.settings,
+            session,
+        )
+        .await
+}
+
+async fn post_qq_qrcode_start(
+    State(st): State<Arc<WebAppState>>,
+    Json(req): Json<QrStartRequest>,
+) -> Response {
+    if req.bot_id.is_some_and(|id| id <= 0) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "success": false,
+                "message": "指定实例 ID 必须为正整数",
+            })),
+        )
+            .into_response();
+    }
+
+    match st.qq_login.start_qr_login(req).await {
+        Ok(res) => Json(json!({
+            "success": true,
+            "sessionId": res.session_id,
+            "qrSvg": res.qr_svg,
+            "qrUrl": res.qr_url,
+            "expiresIn": res.expires_in,
+        }))
+        .into_response(),
+        Err(err) => (
+            qq_domain_err_status(&err),
+            Json(json!({
+                "success": false,
+                "message": err.to_string(),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_qq_qrcode_poll(
+    State(st): State<Arc<WebAppState>>,
+    Path(session_id): Path<String>,
+) -> Response {
+    match st.qq_login.poll_qr_login(&session_id).await {
+        Ok(mut poll) => {
+            if let Some(ready) = poll.ready_account.take() {
+                match mount_ready_qq_account(&st.orchestrator, ready).await {
+                    Ok(summary) => {
+                        let mut body = json!({
+                            "success": true,
+                            "sessionId": poll.session_id,
+                            "state": "confirmed",
+                            "account": summary,
+                        });
+                        if let Some(uin) = poll.uin {
+                            body["uin"] = json!(uin);
+                        }
+                        if let Some(nick) = poll.nickname {
+                            body["nickname"] = json!(nick);
+                        }
+                        if let Some(msg) = poll.message {
+                            body["message"] = json!(msg);
+                        }
+                        Json(body).into_response()
+                    }
+                    Err(msg) => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({
+                            "success": false,
+                            "sessionId": poll.session_id,
+                            "state": "error",
+                            "message": msg,
+                        })),
+                    )
+                        .into_response(),
+                }
+            } else {
+                let mut body = json!({
+                    "success": poll.state != "error",
+                    "sessionId": poll.session_id,
+                    "state": poll.state,
+                });
+                if let Some(uin) = poll.uin {
+                    body["uin"] = json!(uin);
+                }
+                if let Some(nick) = poll.nickname {
+                    body["nickname"] = json!(nick);
+                }
+                if let Some(msg) = poll.message {
+                    body["message"] = json!(msg);
+                }
+                Json(body).into_response()
+            }
+        }
+        Err(err) => (
+            qq_domain_err_status(&err),
+            Json(json!({
+                "success": false,
+                "sessionId": session_id,
+                "state": "error",
+                "message": err.to_string(),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn finalize_password_step_response(
+    st: &Arc<WebAppState>,
+    mut step: PasswordStepResult,
+) -> Response {
+    if let Some(ready) = step.ready_account.take() {
+        return match mount_ready_qq_account(&st.orchestrator, ready).await {
+            Ok(summary) => {
+                let mut body = json!({
+                    "success": true,
+                    "state": "online",
+                    "account": summary,
+                });
+                if let Some(sid) = step.session_id {
+                    body["sessionId"] = json!(sid);
+                }
+                if let Some(uin) = step.uin {
+                    body["uin"] = json!(uin);
+                }
+                if let Some(nick) = step.nickname {
+                    body["nickname"] = json!(nick);
+                }
+                if let Some(msg) = step.message {
+                    body["message"] = json!(msg);
+                }
+                Json(body).into_response()
+            }
+            Err(msg) => {
+                let mut body = json!({
+                    "success": false,
+                    "state": "failed",
+                    "message": msg,
+                });
+                if let Some(sid) = step.session_id {
+                    body["sessionId"] = json!(sid);
+                }
+                (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response()
+            }
+        };
+    }
+
+    let mut body = json!({
+        "success": true,
+        "state": step.state,
+    });
+    if let Some(sid) = step.session_id {
+        body["sessionId"] = json!(sid);
+    }
+    if let Some(uin) = step.uin {
+        body["uin"] = json!(uin);
+    }
+    if let Some(nick) = step.nickname {
+        body["nickname"] = json!(nick);
+    }
+    if let Some(captcha_url) = step.captcha_url {
+        body["captchaUrl"] = json!(captcha_url);
+    }
+    if let Some(verify_url) = step.verify_url {
+        body["verifyUrl"] = json!(verify_url);
+    }
+    if let Some(qr_svg) = step.qr_svg {
+        body["qrSvg"] = json!(qr_svg);
+    }
+    if let Some(msg) = step.message {
+        body["message"] = json!(msg);
+    }
+    Json(body).into_response()
+}
+
+async fn post_qq_password_start(
+    State(st): State<Arc<WebAppState>>,
+    Json(req): Json<PasswordStartRequest>,
+) -> Response {
+    match st.qq_login.start_password_login(req).await {
+        Ok(step) => finalize_password_step_response(&st, step).await,
+        Err(err) => (
+            qq_domain_err_status(&err),
+            Json(json!({
+                "success": false,
+                "state": "failed",
+                "message": err.to_string(),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PasswordCaptchaRequest {
+    ticket: String,
+    #[serde(default, alias = "randstr")]
+    rand_str: String,
+}
+
+async fn post_qq_password_captcha(
+    State(st): State<Arc<WebAppState>>,
+    Path(session_id): Path<String>,
+    Json(req): Json<PasswordCaptchaRequest>,
+) -> Response {
+    match st
+        .qq_login
+        .submit_captcha(&session_id, &req.ticket, &req.rand_str)
+        .await
+    {
+        Ok(step) => finalize_password_step_response(&st, step).await,
+        Err(err) => (
+            qq_domain_err_status(&err),
+            Json(json!({
+                "success": false,
+                "sessionId": session_id,
+                "state": "failed",
+                "message": err.to_string(),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_qq_password_poll(
+    State(st): State<Arc<WebAppState>>,
+    Path(session_id): Path<String>,
+) -> Response {
+    match st.qq_login.poll_new_device(&session_id).await {
+        Ok(step) => finalize_password_step_response(&st, step).await,
+        Err(err) => (
+            qq_domain_err_status(&err),
+            Json(json!({
+                "success": false,
+                "sessionId": session_id,
+                "state": "failed",
+                "message": err.to_string(),
+            })),
         )
             .into_response(),
     }
@@ -968,6 +1261,45 @@ async fn get_avatar(State(st): State<Arc<WebAppState>>, Path(id): Path<String>) 
         return (StatusCode::OK, [(header::CONTENT_TYPE, ct)], bytes).into_response();
     }
 
+    if let Ok(id_i64) = id.parse::<i64>()
+        && id_i64 > 0
+        && st
+            .orchestrator
+            .get_bot(id_i64)
+            .is_some_and(|bot| bot.protocol == "qq")
+        && st.avatar_cache.len() < MAX_AVATAR_CACHE_ENTRIES
+    {
+        let qlogo_url = format!("https://q1.qlogo.cn/g?b=qq&nk={id_i64}&s=640");
+        if let Ok(resp) = st
+            .http_client
+            .get(&qlogo_url)
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            && resp.status().is_success()
+        {
+            let ct = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| s.starts_with("image/") && !s.contains("svg"))
+                .unwrap_or("image/jpeg")
+                .to_string();
+            if let Ok(bytes) = resp.bytes().await
+                && !bytes.is_empty()
+                && bytes.len() <= 2 * 1024 * 1024
+            {
+                let vec_bytes = bytes.to_vec();
+                if st.avatar_cache.len() < MAX_AVATAR_CACHE_ENTRIES {
+                    st.avatar_cache
+                        .insert(id.clone(), (ct.clone(), vec_bytes.clone()));
+                }
+                return (StatusCode::OK, [(header::CONTENT_TYPE, ct)], vec_bytes).into_response();
+            }
+        }
+    }
+
     let raw_label: String = id
         .chars()
         .rev()
@@ -1029,8 +1361,9 @@ mod tests {
 
         let registry = ProtocolRegistry::new();
         registry.register(SandboxProtocolFactory);
-        registry.register(QqProtocolFactory);
+        registry.register(QqProtocolFactory::new(data_dir.clone()));
 
+        let qq_login = QqLoginManager::new(data_dir.clone());
         let repo = Arc::new(FileAccountRepository::new(data_dir, cfg_dir));
         let orchestrator = BotOrchestrator::new(repo, registry);
         let logs = LogHub::new_standalone();
@@ -1038,6 +1371,7 @@ mod tests {
         let state = Arc::new(WebAppState {
             auth,
             orchestrator: Arc::clone(&orchestrator),
+            qq_login,
             logs,
             work_dir: tmp.clone(),
             web_dist: dist_dir,
@@ -1097,7 +1431,11 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(protos_res["list"].as_array().unwrap().len(), 2);
+        let protos_list = protos_res["list"].as_array().unwrap();
+        assert_eq!(protos_list.len(), 2);
+        let qq_proto = protos_list.iter().find(|p| p["id"] == "qq").unwrap();
+        assert_eq!(qq_proto["implemented"], true);
+        assert_eq!(qq_proto["displayName"], "QQ (NTQQ Linux/PC)");
 
         // 3b. Verify mutating endpoints return 403 Forbidden while mustChangePassword=true
         let blocked_resp = client
@@ -1132,16 +1470,37 @@ mod tests {
         let chg_json: Value = chg_resp.json().await.unwrap();
         assert_eq!(chg_json["success"], true);
 
-        // 4. Create QQ ACL skeleton account (autoConnect=true records NotImplemented cleanly)
+        // 4. Create offline QQ account (`autoConnect: false` -> `"offline"`) and missing-keystore QQ account (`autoConnect: true` -> `"error"`)
+        let qq_offline_res: Value = client
+            .post(format!("{base}/api/accounts"))
+            .header("X-XBot-Token", &token)
+            .json(&json!({
+                "protocol": "qq",
+                "botId": 10000,
+                "nickname": "QQ-Offline",
+                "autoConnect": false,
+                "settings": { "subProtocol": "Linux", "deviceName": "XBot-Linux" }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(qq_offline_res["success"], true);
+        assert_eq!(qq_offline_res["account"]["protocol"], "qq");
+        assert_eq!(qq_offline_res["account"]["protocolImplemented"], true);
+        assert_eq!(qq_offline_res["account"]["status"], "offline");
+
         let qq_res: Value = client
             .post(format!("{base}/api/accounts"))
             .header("X-XBot-Token", &token)
             .json(&json!({
                 "protocol": "qq",
                 "botId": 10001,
-                "nickname": "QQ-Skeleton",
+                "nickname": "QQ-NoKeystore",
                 "autoConnect": true,
-                "settings": { "appId": "102030" }
+                "settings": { "subProtocol": "Linux" }
             }))
             .send()
             .await
@@ -1151,6 +1510,7 @@ mod tests {
             .unwrap();
         assert_eq!(qq_res["success"], true);
         assert_eq!(qq_res["account"]["protocol"], "qq");
+        assert_eq!(qq_res["account"]["protocolImplemented"], true);
         assert_eq!(qq_res["account"]["status"], "error");
 
         // 5. Create Sandbox account and hot-reload OneBot v11 HTTP server
@@ -1236,6 +1596,7 @@ mod tests {
 
         let registry = ProtocolRegistry::new();
         registry.register(SandboxProtocolFactory);
+        let qq_login = QqLoginManager::new(data_dir.clone());
         let repo = Arc::new(FileAccountRepository::new(data_dir, cfg_dir));
         let orchestrator = BotOrchestrator::new(repo, registry);
         let logs = LogHub::new_standalone();
@@ -1243,6 +1604,7 @@ mod tests {
         let state = Arc::new(WebAppState {
             auth,
             orchestrator: Arc::clone(&orchestrator),
+            qq_login,
             logs,
             work_dir: tmp.clone(),
             web_dist: dist_dir,

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use dashmap::DashMap;
 use tokio::net::TcpListener;
-use xbot_adapter_qq::QqProtocolFactory;
+use xbot_adapter_qq::{QqLoginManager, QqProtocolFactory};
 use xbot_adapter_sandbox::SandboxProtocolFactory;
 use xbot_app::{BotOrchestrator, ProtocolRegistry};
 use xbot_infra::{AuthService, FileAccountRepository, LogHub};
@@ -30,8 +30,9 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
     // Register pluggable Southbound protocol adapters into DDD Application Registry
     let registry = ProtocolRegistry::new();
     registry.register(SandboxProtocolFactory);
-    registry.register(QqProtocolFactory);
+    registry.register(QqProtocolFactory::new(data_dir.clone()));
 
+    let qq_login = QqLoginManager::new(data_dir.clone());
     let repo = Arc::new(FileAccountRepository::new(data_dir, config_dir));
     let orchestrator = BotOrchestrator::new(repo, registry);
     orchestrator.restore_saved_accounts().await;
@@ -62,6 +63,7 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
     let state = Arc::new(WebAppState {
         auth,
         orchestrator: Arc::clone(&orchestrator),
+        qq_login,
         logs: log_hub,
         work_dir: opts.work_dir,
         web_dist: opts.web_dist,
