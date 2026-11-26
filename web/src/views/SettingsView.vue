@@ -223,7 +223,7 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="max-w-3xl space-y-6">
+  <div class="space-y-6">
     <!-- 1. Appearance (MD3 Tonal List) -->
     <section class="space-y-2.5">
       <h2 class="md-title px-1">外观</h2>
