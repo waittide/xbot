@@ -1,5 +1,13 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import {
+  computed,
+  nextTick,
+  onMounted,
+  onUnmounted,
+  reactive,
+  ref,
+  watch,
+} from 'vue'
 import {
   AlertCircle,
   CheckCircle2,
@@ -57,6 +65,8 @@ const emit = defineEmits<{
 
 type QqLoginMode = 'qrcode' | 'password' | 'offline'
 
+const DEFAULT_LOCAL_SIGN_URL = 'http://127.0.0.1:13006/api/sign'
+
 const SUB_PROTOCOLS: Array<{ id: QqSubProtocol; label: string }> = [
   { id: 'Linux', label: 'Linux (默认)' },
   { id: 'MacOs', label: 'MacOs' },
@@ -65,10 +75,13 @@ const SUB_PROTOCOLS: Array<{ id: QqSubProtocol; label: string }> = [
 
 const activeMode = ref<QqLoginMode>('qrcode')
 const showAdvanced = ref(false)
+const showSignToken = ref(false)
+const signServerUrlInput = ref<HTMLInputElement | null>(null)
 
 const clientOpts = reactive({
   subProtocol: 'Linux' as QqSubProtocol,
   signServerUrl: '',
+  signServerToken: '',
   deviceName: 'XBot-Linux',
   useIpv6: false,
   autoConnect: true,
@@ -162,6 +175,42 @@ const qrTerminal = computed(
     qrState.value === 'error',
 )
 
+function isSignServerError(msg: string): boolean {
+  if (!msg) return false
+  return /sign|签名|sec-sign|sec_sign|wtlogin|SsoKeyExchange|SsoNTLogin|13006|Bearer/i.test(
+    msg,
+  )
+}
+
+const activeWizardError = computed<{ message: string; isSign: boolean } | null>(
+  () => {
+    if (activeMode.value === 'qrcode' && qrState.value === 'error' && qrMessage.value) {
+      return {
+        message: qrMessage.value,
+        isSign: isSignServerError(qrMessage.value),
+      }
+    }
+    if (
+      activeMode.value === 'password' &&
+      (pwdStep.value === 'failed' || pwdStep.value === 'expired') &&
+      pwdMessage.value
+    ) {
+      return {
+        message: pwdMessage.value,
+        isSign: isSignServerError(pwdMessage.value),
+      }
+    }
+    return null
+  },
+)
+
+function openSignSettings(): void {
+  showAdvanced.value = true
+  void nextTick(() => {
+    signServerUrlInput.value?.focus()
+  })
+}
+
 const qrStatusBadge = computed(() => {
   switch (qrState.value) {
     case 'waitingForScan':
@@ -191,7 +240,9 @@ const qrStatusBadge = computed(() => {
       }
     case 'error':
       return {
-        text: qrMessage.value || '扫码会话异常，点击重试',
+        text: isSignServerError(qrMessage.value)
+          ? '签名服务异常，请检查上方配置后重试'
+          : '获取或刷新二维码失败，点击重试',
         tone: 'bg-md-error-container text-md-on-error-container',
       }
     default:
@@ -207,6 +258,9 @@ function syncProtocolDefaults(): void {
   if (qqProto) {
     const subField = qqProto.fields.find((f) => f.key === 'subProtocol')
     const signField = qqProto.fields.find((f) => f.key === 'signServerUrl')
+    const signTokenField = qqProto.fields.find(
+      (f) => f.key === 'signServerToken',
+    )
     const devField = qqProto.fields.find((f) => f.key === 'deviceName')
     if (
       subField?.defaultValue === 'Linux' ||
@@ -215,13 +269,13 @@ function syncProtocolDefaults(): void {
     ) {
       clientOpts.subProtocol = subField.defaultValue
     }
-    if (signField?.defaultValue) {
-      clientOpts.signServerUrl = signField.defaultValue
-    }
+    clientOpts.signServerUrl = signField?.defaultValue || ''
+    clientOpts.signServerToken = signTokenField?.defaultValue || ''
     if (devField?.defaultValue) {
       clientOpts.deviceName = devField.defaultValue
     }
   }
+  showSignToken.value = false
 
   if (
     props.presetBotId &&
@@ -256,6 +310,8 @@ function switchMode(next: QqLoginMode): void {
 function handleClose(): void {
   stopAllPolling()
   pwdForm.password = ''
+  clientOpts.signServerToken = ''
+  showSignToken.value = false
   emit('close')
 }
 
@@ -339,6 +395,7 @@ async function startQrLogin(): Promise<void> {
       nickname: clientOpts.nickname.trim() || undefined,
       subProtocol: clientOpts.subProtocol,
       signServerUrl: clientOpts.signServerUrl.trim() || undefined,
+      signServerToken: clientOpts.signServerToken.trim() || undefined,
       deviceName: clientOpts.deviceName.trim() || 'XBot-Linux',
       useIpv6: clientOpts.useIpv6,
       autoConnect: clientOpts.autoConnect,
@@ -351,6 +408,9 @@ async function startQrLogin(): Promise<void> {
     if (!res.success || !res.sessionId || !res.qrSvg) {
       qrState.value = 'error'
       qrMessage.value = res.message || '获取二维码失败'
+      if (isSignServerError(qrMessage.value)) {
+        showAdvanced.value = true
+      }
       pushToast(qrMessage.value, 'error')
       return
     }
@@ -370,6 +430,9 @@ async function startQrLogin(): Promise<void> {
   } catch (e) {
     qrState.value = 'error'
     qrMessage.value = e instanceof Error ? e.message : '请求登录二维码失败'
+    if (isSignServerError(qrMessage.value)) {
+      showAdvanced.value = true
+    }
     pushToast(qrMessage.value, 'error')
   } finally {
     qrLoading.value = false
@@ -486,6 +549,9 @@ async function applyPasswordStepResponse(
   stopAllPolling()
   pwdStep.value = res.state === 'expired' ? 'expired' : 'failed'
   pwdMessage.value = res.message || '账号密码登录未通过，请检查凭据或改用手机扫码登录'
+  if (isSignServerError(pwdMessage.value)) {
+    showAdvanced.value = true
+  }
   pushToast(pwdMessage.value, 'error')
 }
 
@@ -511,6 +577,7 @@ async function submitPasswordStart(): Promise<void> {
       nickname: clientOpts.nickname.trim() || undefined,
       subProtocol: clientOpts.subProtocol,
       signServerUrl: clientOpts.signServerUrl.trim() || undefined,
+      signServerToken: clientOpts.signServerToken.trim() || undefined,
       deviceName: clientOpts.deviceName.trim() || 'XBot-Linux',
       useIpv6: clientOpts.useIpv6,
       autoConnect: clientOpts.autoConnect,
@@ -526,6 +593,9 @@ async function submitPasswordStart(): Promise<void> {
   } catch (e) {
     pwdStep.value = 'failed'
     pwdMessage.value = e instanceof Error ? e.message : '发起密码登录请求失败'
+    if (isSignServerError(pwdMessage.value)) {
+      showAdvanced.value = true
+    }
     pushToast(pwdMessage.value, 'error')
   } finally {
     pwdSubmitting.value = false
@@ -596,6 +666,7 @@ async function submitCreateOffline(): Promise<void> {
         settings: {
           subProtocol: clientOpts.subProtocol,
           signServerUrl: clientOpts.signServerUrl.trim(),
+          signServerToken: clientOpts.signServerToken.trim() || undefined,
           deviceName: clientOpts.deviceName.trim() || 'XBot-Linux',
           useIpv6: clientOpts.useIpv6,
         },
@@ -765,11 +836,27 @@ onUnmounted(() => {
           @click="showAdvanced = !showAdvanced"
         >
           <div class="flex flex-wrap items-center gap-2 min-w-0">
-            <span class="md-label-large">协议端与客户端连接参数</span>
+            <span class="md-label-large">客户端高级参数</span>
             <span
               class="px-2 py-0.5 rounded-md bg-md-surface-container font-mono md-label-small text-md-on-surface-variant"
             >
               {{ clientOpts.subProtocol }} · {{ clientOpts.deviceName || 'XBot-Linux' }}
+            </span>
+            <span
+              class="px-2 py-0.5 rounded-md md-label-small"
+              :class="
+                clientOpts.signServerUrl.trim()
+                  ? 'bg-md-primary-container text-md-on-primary-container'
+                  : 'bg-md-surface-container text-md-on-surface-variant'
+              "
+            >
+              {{ clientOpts.signServerUrl.trim() ? '自定义签名端' : '本地 ntqq-sign' }}
+            </span>
+            <span
+              v-if="clientOpts.signServerToken.trim()"
+              class="px-2 py-0.5 rounded-md bg-md-secondary-container text-md-on-secondary-container md-label-small"
+            >
+              Bearer 鉴权
             </span>
             <span
               v-if="clientOpts.useIpv6"
@@ -842,22 +929,8 @@ onUnmounted(() => {
                 class="md-input !text-xs"
               />
             </div>
-          </div>
 
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div class="space-y-1" :class="activeMode === 'qrcode' ? '' : 'sm:col-span-2'">
-              <label class="md-label-medium text-md-on-surface-variant">
-                签名服务 URL（signServerUrl，可选）
-              </label>
-              <input
-                v-model="clientOpts.signServerUrl"
-                type="text"
-                placeholder="例如 https://sign.lagrangecore.org/api/sign"
-                class="md-input font-mono !text-xs"
-              />
-            </div>
-
-            <div v-if="activeMode === 'qrcode'" class="space-y-1">
+            <div v-if="activeMode === 'qrcode'" class="space-y-1 sm:col-span-2">
               <label class="md-label-medium text-md-on-surface-variant">
                 绑定实例 ID（可选，默认采用扫码 QQ 号）
               </label>
@@ -869,6 +942,51 @@ onUnmounted(() => {
                 class="md-input font-mono !text-xs"
               />
             </div>
+          </div>
+
+          <div class="space-y-1.5">
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div class="space-y-1">
+                <label class="md-label-medium text-md-on-surface-variant">
+                  签名服务 URL（signServerUrl，可选）
+                </label>
+                <input
+                  ref="signServerUrlInput"
+                  v-model="clientOpts.signServerUrl"
+                  type="text"
+                  :placeholder="`留空默认使用本地容器 ${DEFAULT_LOCAL_SIGN_URL}`"
+                  class="md-input font-mono !text-xs"
+                />
+              </div>
+
+              <div class="space-y-1">
+                <label class="md-label-medium text-md-on-surface-variant">
+                  签名鉴权令牌（signServerToken，可选）
+                </label>
+                <div class="relative">
+                  <input
+                    v-model="clientOpts.signServerToken"
+                    :type="showSignToken ? 'text' : 'password'"
+                    autocomplete="off"
+                    placeholder="留空无鉴权；支持 /sec-sign Bearer Token"
+                    class="md-input font-mono !text-xs !pr-9"
+                  />
+                  <button
+                    type="button"
+                    class="md-icon-btn !w-7 !h-7 absolute right-1 top-1/2 -translate-y-1/2"
+                    :title="showSignToken ? '隐藏签名令牌' : '显示签名令牌'"
+                    @click="showSignToken = !showSignToken"
+                  >
+                    <EyeOff v-if="showSignToken" class="w-3.5 h-3.5" />
+                    <Eye v-else class="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <p class="md-body-small text-md-on-surface-variant leading-relaxed">
+              留空默认使用本地 <code class="font-mono">ntqq-sign</code> 容器（<code class="font-mono">{{ DEFAULT_LOCAL_SIGN_URL }}</code>）并自动通过 <code class="font-mono">/appinfo</code> 同步协议版本（避免手机 QQ 扫码提示「升级版本」）；对接外部 <code class="font-mono">HttpSigner</code>（<code class="font-mono">/sec-sign</code>）端点时可填写 <code class="font-mono">signServerToken</code> 启用 Bearer 鉴权。
+            </p>
           </div>
 
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -897,6 +1015,39 @@ onUnmounted(() => {
             </label>
           </div>
         </div>
+      </div>
+
+      <!-- Wizard Error Banner (SignServer / Login Start Diagnostics) -->
+      <div
+        v-if="activeWizardError"
+        role="alert"
+        class="rounded-2xl bg-md-error-container text-md-on-error-container p-3.5 flex flex-col sm:flex-row sm:items-start justify-between gap-3 md-body-small"
+      >
+        <div class="flex items-start gap-2.5 min-w-0">
+          <AlertCircle class="w-4 h-4 shrink-0 mt-0.5" />
+          <div class="space-y-1 min-w-0">
+            <div v-if="activeWizardError.isSign" class="font-semibold">
+              签名服务（SignServer）调用失败
+            </div>
+            <p class="break-words leading-relaxed">
+              {{ activeWizardError.message }}
+            </p>
+            <p
+              v-if="activeWizardError.isSign"
+              class="text-xs opacity-90 leading-relaxed"
+            >
+              请检查本地 <code class="font-mono">ntqq-sign</code> 容器（<code class="font-mono">{{ DEFAULT_LOCAL_SIGN_URL }}</code>）是否运行，或在上方「客户端高级参数」中调整 <code class="font-mono">signServerUrl</code> / <code class="font-mono">signServerToken</code> 后重试。
+            </p>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          class="shrink-0 self-end sm:self-start px-3 py-1.5 rounded-xl bg-md-surface/85 text-md-on-surface hover:bg-md-surface md-label-small font-medium cursor-pointer transition"
+          @click="openSignSettings"
+        >
+          {{ showAdvanced ? '定位签名参数' : '展开客户端高级参数' }}
+        </button>
       </div>
 
       <!-- ==================== MODE 1: QR CODE LOGIN ==================== -->
@@ -995,14 +1146,6 @@ onUnmounted(() => {
           class="space-y-4"
           @submit.prevent="submitPasswordStart"
         >
-          <div
-            v-if="pwdMessage && (pwdStep === 'failed' || pwdStep === 'expired')"
-            class="rounded-2xl bg-md-error-container text-md-on-error-container p-3.5 flex items-start gap-2.5 md-body-small"
-          >
-            <AlertCircle class="w-4 h-4 shrink-0 mt-0.5" />
-            <span class="break-words">{{ pwdMessage }}</span>
-          </div>
-
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
             <div class="space-y-1">
               <label class="md-label-medium text-md-on-surface-variant">
@@ -1261,30 +1404,60 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div class="space-y-1">
-              <label class="md-label-medium text-md-on-surface-variant">
-                设备名称 (deviceName)
-              </label>
-              <input
-                v-model="clientOpts.deviceName"
-                type="text"
-                placeholder="XBot-Linux"
-                class="md-input font-mono !text-xs"
-              />
+          <div class="space-y-1">
+            <label class="md-label-medium text-md-on-surface-variant">
+              设备名称 (deviceName)
+            </label>
+            <input
+              v-model="clientOpts.deviceName"
+              type="text"
+              placeholder="XBot-Linux"
+              class="md-input font-mono !text-xs"
+            />
+          </div>
+
+          <div class="space-y-1.5">
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div class="space-y-1">
+                <label class="md-label-medium text-md-on-surface-variant">
+                  签名服务 URL（signServerUrl，可选）
+                </label>
+                <input
+                  v-model="clientOpts.signServerUrl"
+                  type="text"
+                  :placeholder="`留空默认使用本地容器 ${DEFAULT_LOCAL_SIGN_URL}`"
+                  class="md-input font-mono !text-xs"
+                />
+              </div>
+
+              <div class="space-y-1">
+                <label class="md-label-medium text-md-on-surface-variant">
+                  签名鉴权令牌（signServerToken，可选）
+                </label>
+                <div class="relative">
+                  <input
+                    v-model="clientOpts.signServerToken"
+                    :type="showSignToken ? 'text' : 'password'"
+                    autocomplete="off"
+                    placeholder="留空无鉴权；支持 /sec-sign Bearer Token"
+                    class="md-input font-mono !text-xs !pr-9"
+                  />
+                  <button
+                    type="button"
+                    class="md-icon-btn !w-7 !h-7 absolute right-1 top-1/2 -translate-y-1/2"
+                    :title="showSignToken ? '隐藏签名令牌' : '显示签名令牌'"
+                    @click="showSignToken = !showSignToken"
+                  >
+                    <EyeOff v-if="showSignToken" class="w-3.5 h-3.5" />
+                    <Eye v-else class="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
             </div>
 
-            <div class="space-y-1">
-              <label class="md-label-medium text-md-on-surface-variant">
-                签名服务 URL（signServerUrl，可选）
-              </label>
-              <input
-                v-model="clientOpts.signServerUrl"
-                type="text"
-                placeholder="留空使用内置默认配置"
-                class="md-input font-mono !text-xs"
-              />
-            </div>
+            <p class="md-body-small text-md-on-surface-variant leading-relaxed">
+              留空默认使用本地 <code class="font-mono">ntqq-sign</code> 容器（<code class="font-mono">{{ DEFAULT_LOCAL_SIGN_URL }}</code>）并自动同步 <code class="font-mono">AppInfo</code> 协议版本；外部 <code class="font-mono">/sec-sign</code> 端点可通过 <code class="font-mono">signServerToken</code> 配置 Bearer 鉴权。
+            </p>
           </div>
 
           <label
