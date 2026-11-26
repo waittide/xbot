@@ -539,3 +539,268 @@ impl ProtocolSession for SandboxSession {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::sync::atomic::Ordering;
+
+    use xbot_domain::{
+        DomainError, DomainEvent, ForwardNode, GroupRole, MessageElement, ProtocolSession,
+    };
+
+    use super::{MAX_FORWARD_ENTRIES, SandboxSession, now_secs};
+
+    #[tokio::test]
+    async fn test_sandbox_uptime_tracks_online_and_resets_on_disconnect() {
+        let sess = SandboxSession::new(10001, "SandboxBot".to_string(), 888_001);
+        assert!(!sess.is_online());
+        assert_eq!(sess.uptime_secs(), 0);
+
+        sess.connect().await.unwrap();
+        assert!(sess.is_online());
+        sess.connected_at.store(now_secs() - 7, Ordering::SeqCst);
+        assert!(sess.uptime_secs() >= 7);
+
+        sess.disconnect().await.unwrap();
+        assert!(!sess.is_online());
+        assert_eq!(sess.connected_at.load(Ordering::SeqCst), 0);
+        assert_eq!(sess.uptime_secs(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_sandbox_mutating_operations_require_online() {
+        let sess = SandboxSession::new(10001, "SandboxBot".to_string(), 888_001);
+        let elems = vec![MessageElement::Text {
+            text: "hi".to_string(),
+        }];
+        let nodes = vec![ForwardNode {
+            sender_id: 20001,
+            sender_name: "Alice".to_string(),
+            time: 1_730_000_000,
+            elements: elems.clone(),
+        }];
+
+        assert!(matches!(
+            sess.send_message(Some(888_001), None, &elems).await,
+            Err(DomainError::Offline(_))
+        ));
+        assert!(matches!(
+            sess.recall_group_message(888_001, 1, 1).await,
+            Err(DomainError::Offline(_))
+        ));
+        assert!(matches!(
+            sess.recall_private_message(20001, 1, 1, 1, 1_730_000_000)
+                .await,
+            Err(DomainError::Offline(_))
+        ));
+        assert!(matches!(
+            sess.upload_forward_messages(Some(888_001), None, &nodes)
+                .await,
+            Err(DomainError::Offline(_))
+        ));
+        assert!(matches!(
+            sess.send_like(20001, 1).await,
+            Err(DomainError::Offline(_))
+        ));
+        assert!(matches!(
+            sess.send_poke(20001, Some(888_001)).await,
+            Err(DomainError::Offline(_))
+        ));
+        assert!(matches!(
+            sess.set_group_reaction(888_001, 1, "128077", true).await,
+            Err(DomainError::Offline(_))
+        ));
+        assert!(matches!(
+            sess.set_group_kick(888_001, 20002, false).await,
+            Err(DomainError::Offline(_))
+        ));
+        assert!(matches!(
+            sess.set_group_ban(888_001, 20002, 60).await,
+            Err(DomainError::Offline(_))
+        ));
+        assert!(matches!(
+            sess.set_group_whole_ban(888_001, true).await,
+            Err(DomainError::Offline(_))
+        ));
+        assert!(matches!(
+            sess.set_group_admin(888_001, 20002, false).await,
+            Err(DomainError::Offline(_))
+        ));
+        assert!(matches!(
+            sess.set_group_card(888_001, 20002, "card").await,
+            Err(DomainError::Offline(_))
+        ));
+        assert!(matches!(
+            sess.set_group_name(888_001, "new_name").await,
+            Err(DomainError::Offline(_))
+        ));
+        assert!(matches!(
+            sess.set_group_special_title(888_001, 20002, "title").await,
+            Err(DomainError::Offline(_))
+        ));
+        assert!(matches!(
+            sess.set_group_leave(888_001).await,
+            Err(DomainError::Offline(_))
+        ));
+        assert!(matches!(
+            sess.handle_friend_request("flag1", true).await,
+            Err(DomainError::Offline(_))
+        ));
+        assert!(matches!(
+            sess.handle_group_request("flag2", Some("add"), true, "")
+                .await,
+            Err(DomainError::Offline(_))
+        ));
+
+        sess.connect().await.unwrap();
+        assert!(sess.send_message(Some(888_001), None, &elems).await.is_ok());
+
+        sess.disconnect().await.unwrap();
+        assert!(matches!(
+            sess.send_like(20001, 1).await,
+            Err(DomainError::Offline(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_sandbox_group_kick_leave_admin_and_ban_events_and_state() {
+        let bot_id = 10001;
+        let group_id = 888_001;
+        let sess = SandboxSession::new(bot_id, "SandboxBot".to_string(), group_id);
+        let mut rx = sess.subscribe_events();
+
+        sess.connect().await.unwrap();
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            DomainEvent::Online { .. }
+        ));
+
+        // 1. Admin toggle emits GroupAdminChanged and updates member role
+        sess.set_group_admin(group_id, 20002, false).await.unwrap();
+        let members = sess.fetch_group_members(group_id, false).await.unwrap();
+        let bob = members.iter().find(|m| m.user_id == 20002).unwrap();
+        assert_eq!(bob.role, GroupRole::Member);
+        match rx.recv().await.unwrap() {
+            DomainEvent::GroupAdminChanged {
+                group_id: gid,
+                user_id,
+                is_admin,
+                ..
+            } => {
+                assert_eq!(gid, group_id);
+                assert_eq!(user_id, 20002);
+                assert!(!is_admin);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // 2. Group ban emits GroupBanChanged and updates shut_up_timestamp
+        sess.set_group_ban(group_id, 20002, 300).await.unwrap();
+        let members = sess.fetch_group_members(group_id, false).await.unwrap();
+        let bob = members.iter().find(|m| m.user_id == 20002).unwrap();
+        assert!(bob.shut_up_timestamp > 0);
+        match rx.recv().await.unwrap() {
+            DomainEvent::GroupBanChanged {
+                group_id: gid,
+                operator_id,
+                user_id,
+                duration,
+                ..
+            } => {
+                assert_eq!(gid, group_id);
+                assert_eq!(operator_id, bot_id);
+                assert_eq!(user_id, 20002);
+                assert_eq!(duration, 300);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // 3. Kick existing member decrements member_count and emits GroupMemberDecrease("kick")
+        sess.set_group_kick(group_id, 20002, false).await.unwrap();
+        let groups = sess.fetch_groups(false).await.unwrap();
+        assert_eq!(groups[0].member_count, 2);
+        let members = sess.fetch_group_members(group_id, false).await.unwrap();
+        assert!(members.iter().all(|m| m.user_id != 20002));
+        match rx.recv().await.unwrap() {
+            DomainEvent::GroupMemberDecrease {
+                group_id: gid,
+                user_id,
+                operator_id,
+                sub_type,
+                ..
+            } => {
+                assert_eq!(gid, group_id);
+                assert_eq!(user_id, 20002);
+                assert_eq!(operator_id, bot_id);
+                assert_eq!(sub_type, "kick");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Kicking non-existent member does not underflow/decrement again or emit duplicate event
+        sess.set_group_kick(group_id, 20002, false).await.unwrap();
+        let groups = sess.fetch_groups(false).await.unwrap();
+        assert_eq!(groups[0].member_count, 2);
+        assert!(rx.try_recv().is_err());
+
+        // 4. Leave group removes group AND all its members, emitting GroupMemberDecrease("leave")
+        sess.set_group_leave(group_id).await.unwrap();
+        assert!(sess.fetch_groups(false).await.unwrap().is_empty());
+        assert!(
+            sess.fetch_group_members(group_id, false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        match rx.recv().await.unwrap() {
+            DomainEvent::GroupMemberDecrease {
+                group_id: gid,
+                user_id,
+                operator_id,
+                sub_type,
+                ..
+            } => {
+                assert_eq!(gid, group_id);
+                assert_eq!(user_id, bot_id);
+                assert_eq!(operator_id, bot_id);
+                assert_eq!(sub_type, "leave");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sandbox_forward_messages_cap_and_monotonic_res_id() {
+        let sess = SandboxSession::new(10001, "SandboxBot".to_string(), 888_001);
+        sess.connect().await.unwrap();
+
+        let nodes = vec![ForwardNode {
+            sender_id: 20001,
+            sender_name: "Alice".to_string(),
+            time: 1_730_000_000,
+            elements: vec![MessageElement::Text {
+                text: "forward node".to_string(),
+            }],
+        }];
+
+        let mut ids = HashSet::new();
+        let mut last_id = String::new();
+        for i in 1..=1_050 {
+            let res_id = sess
+                .upload_forward_messages(Some(888_001), None, &nodes)
+                .await
+                .unwrap();
+            assert!(
+                res_id.starts_with(&format!("sandbox_fwd_{i}_")),
+                "unexpected res_id prefix: {res_id}"
+            );
+            assert!(ids.insert(res_id.clone()));
+            last_id = res_id;
+        }
+
+        assert_eq!(sess.forwards.len(), MAX_FORWARD_ENTRIES);
+        let downloaded = sess.download_forward_messages(&last_id).await.unwrap();
+        assert_eq!(downloaded.len(), 1);
+    }
+}

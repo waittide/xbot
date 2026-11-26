@@ -175,3 +175,41 @@ impl ProtocolSession for QqProtocolSession {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use xbot_domain::{DomainError, ProtocolSession};
+
+    use super::{QqAdapterSettings, QqProtocolSession, now_secs};
+
+    #[tokio::test]
+    async fn test_qq_session_uptime_zero_when_offline_and_resets_on_disconnect() {
+        let sess = QqProtocolSession::new(
+            10002,
+            "QQBot".to_string(),
+            QqAdapterSettings {
+                app_id: "app_123".to_string(),
+                ..Default::default()
+            },
+        );
+        assert!(!sess.is_online());
+        assert_eq!(sess.uptime_secs(), 0);
+
+        assert!(matches!(
+            sess.connect().await,
+            Err(DomainError::NotImplemented(_))
+        ));
+        assert!(!sess.is_online());
+        assert_eq!(sess.uptime_secs(), 0);
+
+        sess.connected_at.store(now_secs() - 5, Ordering::SeqCst);
+        sess.online.store(true, Ordering::SeqCst);
+        assert!(sess.uptime_secs() >= 5);
+
+        sess.disconnect().await.unwrap();
+        assert!(!sess.is_online());
+        assert_eq!(sess.uptime_secs(), 0);
+    }
+}

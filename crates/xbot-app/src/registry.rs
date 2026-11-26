@@ -66,3 +66,60 @@ impl ProtocolRegistry {
         factory.create_session(bot_id, nickname, settings)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use serde_json::{Value, json};
+    use xbot_domain::{
+        DomainError, DomainResult, ProtocolDescriptor, ProtocolFactory, ProtocolSession,
+    };
+
+    use super::ProtocolRegistry;
+
+    struct DummyFactory;
+
+    impl ProtocolFactory for DummyFactory {
+        fn descriptor(&self) -> ProtocolDescriptor {
+            ProtocolDescriptor {
+                id: "dummy",
+                display_name: "Dummy",
+                summary: "Test protocol",
+                implemented: false,
+                badge: "test",
+                fields: vec![],
+            }
+        }
+
+        fn create_session(
+            &self,
+            _bot_id: i64,
+            _nickname: String,
+            _settings: Value,
+        ) -> DomainResult<Arc<dyn ProtocolSession>> {
+            Err(DomainError::NotImplemented("dummy".to_string()))
+        }
+    }
+
+    #[test]
+    fn test_registry_recovers_from_poisoned_rwlock() {
+        let registry = ProtocolRegistry::new();
+        registry.register(DummyFactory);
+
+        let reg_clone = Arc::clone(&registry);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = reg_clone.factories.write().unwrap();
+            panic!("intentional poison");
+        }));
+
+        assert!(registry.factories.read().is_err());
+        assert_eq!(registry.descriptors().len(), 1);
+        assert!(registry.get_descriptor("dummy").is_some());
+        registry.register(DummyFactory);
+        assert!(matches!(
+            registry.create_session("dummy", 1, "Bot".to_string(), json!({})),
+            Err(DomainError::NotImplemented(_))
+        ));
+    }
+}

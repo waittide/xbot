@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
@@ -283,11 +283,7 @@ impl BotOrchestrator {
         let managed = self.mount_account(persisted.clone()).await?;
         if let Err(e) = self.repo.save_account(&persisted) {
             self.bots.remove(&bot_id);
-            managed.event_listener_abort.abort();
-            managed.onebot.shutdown().await;
-            let _ = managed.session.disconnect().await;
-            drop(managed);
-            tokio::task::yield_now().await;
+            Self::teardown_managed_bot(managed).await;
             return Err(e.to_string());
         }
 
@@ -334,17 +330,32 @@ impl BotOrchestrator {
         Ok(())
     }
 
+    async fn teardown_managed_bot(bot: Arc<ManagedBot>) {
+        let weak_onebot = Arc::downgrade(&bot.onebot);
+        bot.event_listener_abort.abort();
+        bot.onebot.shutdown().await;
+        let _ = bot.session.disconnect().await;
+        drop(bot);
+
+        for _ in 0..100 {
+            if weak_onebot.strong_count() == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+            if weak_onebot.strong_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
     pub async fn remove_account(&self, bot_id: i64) -> Result<(), String> {
         let _lifecycle_guard = self.lifecycle_lock.lock().await;
         let (_, bot) = self
             .bots
             .remove(&bot_id)
             .ok_or_else(|| format!("实例 {bot_id} 不存在"))?;
-        bot.onebot.shutdown().await;
-        let _ = bot.session.disconnect().await;
-        bot.event_listener_abort.abort();
-        drop(bot);
-        tokio::task::yield_now().await;
+        Self::teardown_managed_bot(bot).await;
         self.repo
             .delete_account(bot_id)
             .map_err(|e| e.to_string())?;
@@ -481,5 +492,501 @@ impl BotOrchestrator {
             b.onebot.shutdown().await;
             let _ = b.session.disconnect().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex as StdMutex};
+    use std::time::Duration;
+
+    use serde_json::{Value, json};
+    use tokio::net::TcpListener;
+    use tokio::sync::broadcast;
+    use xbot_domain::{
+        AccountRepository, AccountStorageStats, DomainError, DomainEvent, DomainResult,
+        MediaIndexEntry, MessageElement, MessageReceipt, MessageStorePort, PersistedAccount,
+        ProtocolDescriptor, ProtocolFactory, ProtocolSession, ReactionSummary, StoredMessage,
+    };
+
+    use super::{BotOrchestrator, CreateAccountCommand};
+    use crate::registry::ProtocolRegistry;
+
+    struct MockMessageStore;
+
+    impl MessageStorePort for MockMessageStore {
+        fn save_message(&self, _msg: &StoredMessage) -> DomainResult<()> {
+            Ok(())
+        }
+        fn get_message(&self, _message_id: i32) -> DomainResult<Option<StoredMessage>> {
+            Ok(None)
+        }
+        fn find_by_sequence(
+            &self,
+            _is_group: bool,
+            _session_id: i64,
+            _sequence: u64,
+        ) -> DomainResult<Option<StoredMessage>> {
+            Ok(None)
+        }
+        fn query_history(
+            &self,
+            _is_group: bool,
+            _session_id: i64,
+            _count: usize,
+            _reverse_order: bool,
+        ) -> DomainResult<Vec<Value>> {
+            Ok(Vec::new())
+        }
+        fn save_media(&self, _entry: &MediaIndexEntry) -> DomainResult<()> {
+            Ok(())
+        }
+        fn get_media(
+            &self,
+            _media_type: &str,
+            _file_key: &str,
+        ) -> DomainResult<Option<MediaIndexEntry>> {
+            Ok(None)
+        }
+        fn update_reaction(
+            &self,
+            _group_id: i64,
+            _sequence: u64,
+            _emoji_id: &str,
+            _user_id: i64,
+            _is_add: bool,
+            _timestamp: i64,
+        ) -> DomainResult<()> {
+            Ok(())
+        }
+        fn get_reactions(
+            &self,
+            _group_id: i64,
+            _sequence: u64,
+        ) -> DomainResult<Vec<ReactionSummary>> {
+            Ok(Vec::new())
+        }
+        fn storage_stats(&self) -> AccountStorageStats {
+            AccountStorageStats::default()
+        }
+        fn cleanup_category(&self, _category: &str) -> DomainResult<()> {
+            Ok(())
+        }
+    }
+
+    struct MockAccountRepo {
+        accounts: StdMutex<Vec<PersistedAccount>>,
+        gateway_configs: StdMutex<HashMap<i64, Value>>,
+        stores: StdMutex<HashMap<i64, Arc<dyn MessageStorePort>>>,
+        fail_save: AtomicBool,
+        fail_delete: AtomicBool,
+        delete_calls: AtomicUsize,
+        store_strong_count_on_delete: AtomicUsize,
+    }
+
+    impl MockAccountRepo {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                accounts: StdMutex::new(Vec::new()),
+                gateway_configs: StdMutex::new(HashMap::new()),
+                stores: StdMutex::new(HashMap::new()),
+                fail_save: AtomicBool::new(false),
+                fail_delete: AtomicBool::new(false),
+                delete_calls: AtomicUsize::new(0),
+                store_strong_count_on_delete: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl AccountRepository for MockAccountRepo {
+        fn load_accounts(&self) -> DomainResult<Vec<PersistedAccount>> {
+            Ok(self.accounts.lock().unwrap().clone())
+        }
+
+        fn save_account(&self, account: &PersistedAccount) -> DomainResult<()> {
+            if self.fail_save.load(Ordering::SeqCst) {
+                return Err(DomainError::Storage("simulated save failure".to_string()));
+            }
+            let mut list = self.accounts.lock().unwrap();
+            list.retain(|a| a.bot_id != account.bot_id);
+            list.push(account.clone());
+            Ok(())
+        }
+
+        fn delete_account(&self, bot_id: i64) -> DomainResult<()> {
+            self.delete_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(st) = self.stores.lock().unwrap().get(&bot_id) {
+                self.store_strong_count_on_delete
+                    .store(Arc::strong_count(st), Ordering::SeqCst);
+            }
+            if self.fail_delete.load(Ordering::SeqCst) {
+                return Err(DomainError::Storage("simulated delete failure".to_string()));
+            }
+            self.accounts.lock().unwrap().retain(|a| a.bot_id != bot_id);
+            self.stores.lock().unwrap().remove(&bot_id);
+            Ok(())
+        }
+
+        fn load_gateway_config(&self, bot_id: i64) -> DomainResult<Option<Value>> {
+            Ok(self.gateway_configs.lock().unwrap().get(&bot_id).cloned())
+        }
+
+        fn save_gateway_config(&self, bot_id: i64, config: &Value) -> DomainResult<()> {
+            self.gateway_configs
+                .lock()
+                .unwrap()
+                .insert(bot_id, config.clone());
+            Ok(())
+        }
+
+        fn open_message_store(&self, bot_id: i64) -> DomainResult<Arc<dyn MessageStorePort>> {
+            let store: Arc<dyn MessageStorePort> = Arc::new(MockMessageStore);
+            self.stores
+                .lock()
+                .unwrap()
+                .insert(bot_id, Arc::clone(&store));
+            Ok(store)
+        }
+    }
+
+    struct SmallBufferSession {
+        bot_id: i64,
+        nickname: String,
+        online: AtomicBool,
+        event_tx: broadcast::Sender<DomainEvent>,
+    }
+
+    impl ProtocolSession for SmallBufferSession {
+        fn protocol_id(&self) -> &str {
+            "mock"
+        }
+
+        fn bot_id(&self) -> i64 {
+            self.bot_id
+        }
+
+        fn nickname<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = String> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { self.nickname.clone() })
+        }
+
+        fn is_online(&self) -> bool {
+            self.online.load(Ordering::SeqCst)
+        }
+
+        fn uptime_secs(&self) -> i64 {
+            0
+        }
+
+        fn connect<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = DomainResult<()>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                self.online.store(true, Ordering::SeqCst);
+                let _ = self.event_tx.send(DomainEvent::Online {
+                    bot_id: self.bot_id,
+                    nickname: self.nickname.clone(),
+                });
+                Ok(())
+            })
+        }
+
+        fn disconnect<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = DomainResult<()>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                self.online.store(false, Ordering::SeqCst);
+                let _ = self.event_tx.send(DomainEvent::Offline {
+                    bot_id: self.bot_id,
+                    reason: "test disconnect".to_string(),
+                });
+                Ok(())
+            })
+        }
+
+        fn subscribe_events(&self) -> broadcast::Receiver<DomainEvent> {
+            self.event_tx.subscribe()
+        }
+
+        fn inject_event(&self, event: DomainEvent) {
+            let _ = self.event_tx.send(event);
+        }
+
+        fn send_message<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _group_id: Option<i64>,
+            _user_id: Option<i64>,
+            _elements: &'life1 [MessageElement],
+        ) -> Pin<Box<dyn Future<Output = DomainResult<MessageReceipt>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                Ok(MessageReceipt {
+                    sequence: 1,
+                    client_sequence: 1,
+                    random: 1,
+                    timestamp: 1_730_000_000,
+                })
+            })
+        }
+    }
+
+    struct SmallBufferFactory;
+
+    impl ProtocolFactory for SmallBufferFactory {
+        fn descriptor(&self) -> ProtocolDescriptor {
+            ProtocolDescriptor {
+                id: "mock",
+                display_name: "Mock Protocol",
+                summary: "Small broadcast channel test protocol",
+                implemented: true,
+                badge: "test",
+                fields: vec![],
+            }
+        }
+
+        fn create_session(
+            &self,
+            bot_id: i64,
+            nickname: String,
+            _settings: Value,
+        ) -> DomainResult<Arc<dyn ProtocolSession>> {
+            let (event_tx, _) = broadcast::channel(4);
+            Ok(Arc::new(SmallBufferSession {
+                bot_id,
+                nickname,
+                online: AtomicBool::new(false),
+                event_tx,
+            }))
+        }
+    }
+
+    fn setup_orchestrator() -> (Arc<MockAccountRepo>, Arc<BotOrchestrator>) {
+        let repo = MockAccountRepo::new();
+        let registry = ProtocolRegistry::new();
+        registry.register(SmallBufferFactory);
+        let orch = BotOrchestrator::new(repo.clone(), registry);
+        (repo, orch)
+    }
+
+    async fn wait_for_account_status(
+        rx: &mut broadcast::Receiver<Value>,
+        bot_id: &str,
+        expected_status: &str,
+    ) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(msg) = rx.recv().await
+                    && msg["resource"] == "accounts"
+                    && let Some(arr) = msg["data"].as_array()
+                    && arr
+                        .iter()
+                        .any(|a| a["botId"] == bot_id && a["status"] == expected_status)
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for account status update after Lagged");
+    }
+
+    #[tokio::test]
+    async fn test_orchestrator_event_listener_survives_broadcast_lagged() {
+        let (_repo, orch) = setup_orchestrator();
+        let created = orch
+            .create_account(CreateAccountCommand {
+                protocol: "mock".to_string(),
+                bot_id: Some(80001),
+                nickname: Some("BurstBot".to_string()),
+                auto_connect: true,
+                settings: json!({}),
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.status, "online");
+
+        let mut state_rx = orch.subscribe_state();
+        let bot = orch.get_bot(80001).unwrap();
+
+        // Overflow the 4-slot broadcast channel synchronously to trigger RecvError::Lagged
+        for i in 0..32 {
+            bot.session.inject_event(DomainEvent::PokeNotice {
+                group_id: Some(888_001),
+                sender_id: 20001,
+                target_id: 80001,
+                action: format!("poke-{i}"),
+                suffix: String::new(),
+                time: 1_730_000_000,
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        while state_rx.try_recv().is_ok() {}
+
+        // Trigger Offline and Online directly through session events (without orch.disconnect_account)
+        bot.session.disconnect().await.unwrap();
+        wait_for_account_status(&mut state_rx, "80001", "offline").await;
+
+        bot.session.connect().await.unwrap();
+        wait_for_account_status(&mut state_rx, "80001", "online").await;
+
+        orch.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn test_create_account_manual_bot_id_bumps_auto_id_seq_and_blocks_duplicate() {
+        let (_repo, orch) = setup_orchestrator();
+
+        let manual = orch
+            .create_account(CreateAccountCommand {
+                protocol: "mock".to_string(),
+                bot_id: Some(200_000_100),
+                nickname: None,
+                auto_connect: false,
+                settings: json!({}),
+            })
+            .await
+            .unwrap();
+        assert_eq!(manual.bot_id, "200000100");
+
+        let auto_assigned = orch
+            .create_account(CreateAccountCommand {
+                protocol: "mock".to_string(),
+                bot_id: None,
+                nickname: None,
+                auto_connect: false,
+                settings: json!({}),
+            })
+            .await
+            .unwrap();
+        assert_eq!(auto_assigned.bot_id, "200000101");
+
+        let dup = orch
+            .create_account(CreateAccountCommand {
+                protocol: "mock".to_string(),
+                bot_id: Some(200_000_100),
+                nickname: None,
+                auto_connect: false,
+                settings: json!({}),
+            })
+            .await;
+        assert!(dup.is_err());
+
+        orch.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn test_create_account_save_failure_rolls_back_bot_and_bound_port() {
+        let (repo, orch) = setup_orchestrator();
+
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let free_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        repo.save_gateway_config(
+            90001,
+            &json!({
+                "networks": {
+                    "httpServers": [{
+                        "name": "rollback-http",
+                        "enabled": true,
+                        "host": "127.0.0.1",
+                        "port": free_port,
+                        "path": "/",
+                        "enableWebSocket": false,
+                        "enableSse": false,
+                        "maxPayloadBytes": 1048576,
+                        "accessToken": "",
+                        "messageFormat": "array",
+                        "reportSelfMessage": false
+                    }],
+                    "httpClients": [],
+                    "wsServers": [],
+                    "wsClients": []
+                }
+            }),
+        )
+        .unwrap();
+        repo.fail_save.store(true, Ordering::SeqCst);
+
+        let res = orch
+            .create_account(CreateAccountCommand {
+                protocol: "mock".to_string(),
+                bot_id: Some(90001),
+                nickname: Some("RollbackBot".to_string()),
+                auto_connect: true,
+                settings: json!({}),
+            })
+            .await;
+        assert!(res.is_err());
+        assert!(orch.get_bot(90001).is_none());
+        assert!(orch.all_bots().is_empty());
+
+        // Give the runtime listener abort a moment to release the socket, then confirm port is free
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let rebind = TcpListener::bind(("127.0.0.1", free_port)).await;
+        assert!(
+            rebind.is_ok(),
+            "OneBot port {free_port} remained bound after rollback: {rebind:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_remove_account_unknown_id_error_and_drops_store_before_repo_delete() {
+        let (repo, orch) = setup_orchestrator();
+
+        let missing = orch.remove_account(404_999).await;
+        assert_eq!(missing, Err("实例 404999 不存在".to_string()));
+        assert_eq!(repo.delete_calls.load(Ordering::SeqCst), 0);
+
+        orch.create_account(CreateAccountCommand {
+            protocol: "mock".to_string(),
+            bot_id: Some(90002),
+            nickname: Some("CleanDropBot".to_string()),
+            auto_connect: true,
+            settings: json!({}),
+        })
+        .await
+        .unwrap();
+
+        orch.remove_account(90002).await.unwrap();
+        assert!(orch.get_bot(90002).is_none());
+        assert_eq!(repo.delete_calls.load(Ordering::SeqCst), 1);
+        // Only MockAccountRepo's own map held a reference when delete_account was called
+        assert_eq!(repo.store_strong_count_on_delete.load(Ordering::SeqCst), 1);
+
+        // Propagates repo delete_account error cleanly
+        orch.create_account(CreateAccountCommand {
+            protocol: "mock".to_string(),
+            bot_id: Some(90003),
+            nickname: Some("DeleteErrBot".to_string()),
+            auto_connect: false,
+            settings: json!({}),
+        })
+        .await
+        .unwrap();
+        repo.fail_delete.store(true, Ordering::SeqCst);
+        let del_err = orch.remove_account(90003).await;
+        assert!(del_err.is_err());
     }
 }
