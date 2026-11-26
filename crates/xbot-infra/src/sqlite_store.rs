@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -15,6 +15,25 @@ pub struct SqliteMessageStore {
     db_path: Option<PathBuf>,
 }
 
+fn sqlite_disk_bytes(db_path: &Path) -> u64 {
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let mut shm_os = db_path.as_os_str().to_os_string();
+    shm_os.push("-shm");
+
+    let mut sum = 0u64;
+    for candidate in [
+        db_path.to_path_buf(),
+        PathBuf::from(wal_os),
+        PathBuf::from(shm_os),
+    ] {
+        if let Ok(meta) = fs::metadata(&candidate) {
+            sum += meta.len();
+        }
+    }
+    sum
+}
+
 impl SqliteMessageStore {
     pub fn open_in_dir(dir: &Path) -> DomainResult<Self> {
         fs::create_dir_all(dir)
@@ -22,6 +41,8 @@ impl SqliteMessageStore {
         let db_path = dir.join("messages.db");
         let conn = Connection::open(&db_path)
             .map_err(|e| DomainError::Storage(format!("open sqlite {}: {e}", db_path.display())))?;
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(|e| DomainError::Storage(format!("set busy_timeout: {e}")))?;
         let store = Self {
             conn: Mutex::new(conn),
             db_path: Some(db_path),
@@ -33,6 +54,8 @@ impl SqliteMessageStore {
     pub fn open_in_memory() -> DomainResult<Self> {
         let conn = Connection::open_in_memory()
             .map_err(|e| DomainError::Storage(format!("open memory sqlite: {e}")))?;
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(|e| DomainError::Storage(format!("set busy_timeout: {e}")))?;
         let store = Self {
             conn: Mutex::new(conn),
             db_path: None,
@@ -47,9 +70,70 @@ impl SqliteMessageStore {
             "
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
+            ",
+        )
+        .map_err(|e| DomainError::Storage(format!("init pragmas: {e}")))?;
 
+        let existing_cols: Vec<String> = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(messages)")
+                .map_err(|e| DomainError::Storage(format!("pragma table_info(messages): {e}")))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| DomainError::Storage(format!("read table_info(messages): {e}")))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| DomainError::Storage(format!("collect table_info(messages): {e}")))?
+        };
+
+        if !existing_cols.is_empty() && !existing_cols.iter().any(|c| c == "id") {
+            conn.execute_batch(
+                "
+                BEGIN IMMEDIATE;
+                CREATE TABLE messages_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    message_hash INTEGER NOT NULL,
+                    is_group INTEGER NOT NULL,
+                    session_id INTEGER NOT NULL,
+                    sequence INTEGER NOT NULL,
+                    client_sequence INTEGER NOT NULL DEFAULT 0,
+                    random INTEGER NOT NULL DEFAULT 0,
+                    timestamp INTEGER NOT NULL DEFAULT 0,
+                    sender_id INTEGER NOT NULL DEFAULT 0,
+                    sender_json TEXT NOT NULL DEFAULT '{}',
+                    elements_json TEXT NOT NULL DEFAULT '[]',
+                    data TEXT NOT NULL,
+                    UNIQUE(is_group, session_id, sequence, random, timestamp)
+                );
+                INSERT INTO messages_new (
+                    message_hash, is_group, session_id, sequence, client_sequence,
+                    random, timestamp, sender_id, sender_json, elements_json, data
+                )
+                SELECT
+                    message_hash, is_group, session_id, sequence, client_sequence,
+                    random, timestamp, sender_id, sender_json, elements_json, data
+                FROM messages
+                WHERE 1 = 1
+                ORDER BY timestamp ASC, sequence ASC
+                ON CONFLICT(is_group, session_id, sequence, random, timestamp) DO UPDATE SET
+                    message_hash = excluded.message_hash,
+                    client_sequence = excluded.client_sequence,
+                    sender_id = excluded.sender_id,
+                    sender_json = excluded.sender_json,
+                    elements_json = excluded.elements_json,
+                    data = excluded.data;
+                DROP TABLE messages;
+                ALTER TABLE messages_new RENAME TO messages;
+                COMMIT;
+                ",
+            )
+            .map_err(|e| DomainError::Storage(format!("migrate legacy messages schema: {e}")))?;
+        }
+
+        conn.execute_batch(
+            "
             CREATE TABLE IF NOT EXISTS messages (
-                message_hash INTEGER PRIMARY KEY,
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                message_hash INTEGER NOT NULL,
                 is_group INTEGER NOT NULL,
                 session_id INTEGER NOT NULL,
                 sequence INTEGER NOT NULL,
@@ -59,10 +143,13 @@ impl SqliteMessageStore {
                 sender_id INTEGER NOT NULL DEFAULT 0,
                 sender_json TEXT NOT NULL DEFAULT '{}',
                 elements_json TEXT NOT NULL DEFAULT '[]',
-                data TEXT NOT NULL
+                data TEXT NOT NULL,
+                UNIQUE(is_group, session_id, sequence, random, timestamp)
             );
             CREATE INDEX IF NOT EXISTS idx_messages_lookup
                 ON messages(is_group, session_id, sequence);
+            CREATE INDEX IF NOT EXISTS idx_messages_hash
+                ON messages(message_hash);
 
             CREATE TABLE IF NOT EXISTS media_entries (
                 type TEXT NOT NULL,
@@ -125,10 +212,17 @@ impl MessageStorePort for SqliteMessageStore {
 
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT OR REPLACE INTO messages (
+            "INSERT INTO messages (
                 message_hash, is_group, session_id, sequence, client_sequence,
                 random, timestamp, sender_id, sender_json, elements_json, data
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            ON CONFLICT(is_group, session_id, sequence, random, timestamp) DO UPDATE SET
+                message_hash = excluded.message_hash,
+                client_sequence = excluded.client_sequence,
+                sender_id = excluded.sender_id,
+                sender_json = excluded.sender_json,
+                elements_json = excluded.elements_json,
+                data = excluded.data",
             params![
                 row.message_id,
                 if row.is_group { 1 } else { 0 },
@@ -152,7 +246,10 @@ impl MessageStorePort for SqliteMessageStore {
         conn.query_row(
             "SELECT message_hash, is_group, session_id, sequence, client_sequence,
                     random, timestamp, sender_id, sender_json, elements_json, data
-             FROM messages WHERE message_hash = ?1",
+             FROM messages
+             WHERE message_hash = ?1
+             ORDER BY id DESC
+             LIMIT 1",
             params![message_id],
             Self::map_message_row,
         )
@@ -172,6 +269,7 @@ impl MessageStorePort for SqliteMessageStore {
                     random, timestamp, sender_id, sender_json, elements_json, data
              FROM messages
              WHERE is_group = ?1 AND session_id = ?2 AND sequence = ?3
+             ORDER BY id DESC
              LIMIT 1",
             params![if is_group { 1 } else { 0 }, session_id, sequence as i64],
             Self::map_message_row,
@@ -193,7 +291,7 @@ impl MessageStorePort for SqliteMessageStore {
             .prepare(
                 "SELECT data FROM messages
                  WHERE is_group = ?1 AND session_id = ?2
-                 ORDER BY timestamp DESC, sequence DESC
+                 ORDER BY timestamp DESC, sequence DESC, id DESC
                  LIMIT ?3",
             )
             .map_err(|e| DomainError::Storage(format!("prepare history: {e}")))?;
@@ -320,13 +418,6 @@ impl MessageStorePort for SqliteMessageStore {
     }
 
     fn storage_stats(&self) -> AccountStorageStats {
-        let total_bytes = self
-            .db_path
-            .as_ref()
-            .and_then(|p| fs::metadata(p).ok())
-            .map(|m| m.len())
-            .unwrap_or(0);
-
         let conn = self.conn.lock().unwrap();
         let msg_count: u64 = conn
             .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get::<_, i64>(0))
@@ -355,8 +446,13 @@ impl MessageStorePort for SqliteMessageStore {
             .map(|n| n.max(0) as u64)
             .unwrap_or(0);
 
+        let total_bytes = match &self.db_path {
+            Some(p) => sqlite_disk_bytes(p),
+            None => msg_bytes + media_bytes + reactions_bytes,
+        };
+
         AccountStorageStats {
-            total_bytes: total_bytes.max(msg_bytes + media_bytes + reactions_bytes),
+            total_bytes,
             messages_bytes: msg_bytes,
             media_bytes,
             reactions_bytes,
@@ -379,6 +475,14 @@ impl MessageStorePort for SqliteMessageStore {
                 conn.execute("DELETE FROM reactions", [])
                     .map_err(|e| DomainError::Storage(e.to_string()))?;
             }
+            "all" => {
+                conn.execute_batch(
+                    "DELETE FROM messages;
+                     DELETE FROM media_entries;
+                     DELETE FROM reactions;",
+                )
+                .map_err(|e| DomainError::Storage(e.to_string()))?;
+            }
             other => {
                 return Err(DomainError::InvalidInput {
                     field: "category".to_string(),
@@ -386,6 +490,12 @@ impl MessageStorePort for SqliteMessageStore {
                 });
             }
         }
+        conn.execute_batch(
+            "PRAGMA wal_checkpoint(TRUNCATE);
+             VACUUM;
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .map_err(|e| DomainError::Storage(format!("vacuum after cleanup: {e}")))?;
         Ok(())
     }
 }

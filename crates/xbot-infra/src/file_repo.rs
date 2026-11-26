@@ -7,6 +7,7 @@ use xbot_domain::{
     AccountRepository, DomainError, DomainResult, MessageStorePort, PersistedAccount,
 };
 
+use crate::auth::write_file_atomic;
 use crate::sqlite_store::SqliteMessageStore;
 
 pub struct FileAccountRepository {
@@ -53,7 +54,7 @@ impl AccountRepository for FileAccountRepository {
 
     fn save_account(&self, account: &PersistedAccount) -> DomainResult<()> {
         let _guard = self.write_lock.lock().unwrap();
-        let mut all = self.load_accounts().unwrap_or_default();
+        let mut all = self.load_accounts()?;
         if let Some(existing) = all.iter_mut().find(|a| a.bot_id == account.bot_id) {
             *existing = account.clone();
         } else {
@@ -63,20 +64,30 @@ impl AccountRepository for FileAccountRepository {
         let raw = serde_json::to_string_pretty(&all)
             .map_err(|e| DomainError::Storage(format!("serialize accounts: {e}")))?;
         let path = self.accounts_file();
-        fs::write(&path, raw)
+        write_file_atomic(&path, &raw)
             .map_err(|e| DomainError::Storage(format!("write {}: {e}", path.display())))
     }
 
     fn delete_account(&self, bot_id: i64) -> DomainResult<()> {
         let _guard = self.write_lock.lock().unwrap();
-        let mut all = self.load_accounts().unwrap_or_default();
+        let mut all = self.load_accounts()?;
         all.retain(|a| a.bot_id != bot_id);
         let raw = serde_json::to_string_pretty(&all)
             .map_err(|e| DomainError::Storage(format!("serialize accounts: {e}")))?;
-        let _ = fs::write(self.accounts_file(), raw);
+        let accounts_path = self.accounts_file();
+        write_file_atomic(&accounts_path, &raw)
+            .map_err(|e| DomainError::Storage(format!("write {}: {e}", accounts_path.display())))?;
+
         let gw = self.gateway_config_file(bot_id);
         if gw.exists() {
-            let _ = fs::remove_file(gw);
+            fs::remove_file(&gw)
+                .map_err(|e| DomainError::Storage(format!("remove {}: {e}", gw.display())))?;
+        }
+
+        let bot_dir = self.bot_data_dir(bot_id);
+        if bot_dir.exists() {
+            fs::remove_dir_all(&bot_dir)
+                .map_err(|e| DomainError::Storage(format!("remove {}: {e}", bot_dir.display())))?;
         }
         Ok(())
     }
@@ -94,10 +105,11 @@ impl AccountRepository for FileAccountRepository {
     }
 
     fn save_gateway_config(&self, bot_id: i64, config: &Value) -> DomainResult<()> {
+        let _guard = self.write_lock.lock().unwrap();
         let path = self.gateway_config_file(bot_id);
         let raw = serde_json::to_string_pretty(config)
             .map_err(|e| DomainError::Storage(format!("serialize gateway config: {e}")))?;
-        fs::write(&path, raw)
+        write_file_atomic(&path, &raw)
             .map_err(|e| DomainError::Storage(format!("write {}: {e}", path.display())))
     }
 
