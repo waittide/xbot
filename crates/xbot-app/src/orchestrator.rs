@@ -5,7 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{RwLock, broadcast};
+use tokio::sync::{Mutex, RwLock, broadcast};
+use tokio::task::AbortHandle;
 use xbot_domain::{
     AccountRepository, DomainEvent, GroupRole, InboundMessage, MessageElement, MessageStorePort,
     PersistedAccount, ProtocolDescriptor, ProtocolSession,
@@ -62,6 +63,7 @@ pub struct ManagedBot {
     pub onebot: Arc<OneBotRuntime>,
     pub store: Arc<dyn MessageStorePort>,
     pub last_error: RwLock<Option<String>>,
+    event_listener_abort: AbortHandle,
 }
 
 pub struct BotOrchestrator {
@@ -71,6 +73,7 @@ pub struct BotOrchestrator {
     state_tx: broadcast::Sender<Value>,
     debug_tx: broadcast::Sender<DebugWireFrame>,
     auto_id_seq: AtomicI64,
+    lifecycle_lock: Mutex<()>,
 }
 
 impl BotOrchestrator {
@@ -84,6 +87,7 @@ impl BotOrchestrator {
             state_tx,
             debug_tx,
             auto_id_seq: AtomicI64::new(100_861_001),
+            lifecycle_lock: Mutex::new(()),
         })
     }
 
@@ -111,12 +115,15 @@ impl BotOrchestrator {
     }
 
     pub async fn restore_saved_accounts(self: &Arc<Self>) {
+        let _lifecycle_guard = self.lifecycle_lock.lock().await;
         let Ok(records) = self.repo.load_accounts() else {
             return;
         };
         for rec in records {
-            if rec.bot_id >= self.auto_id_seq.load(Ordering::Relaxed) {
-                self.auto_id_seq.store(rec.bot_id + 1, Ordering::Relaxed);
+            self.auto_id_seq
+                .fetch_max(rec.bot_id.saturating_add(1), Ordering::SeqCst);
+            if self.bots.contains_key(&rec.bot_id) {
+                continue;
             }
             match self.mount_account(rec.clone()).await {
                 Ok(managed) => {
@@ -143,11 +150,12 @@ impl BotOrchestrator {
         self: &Arc<Self>,
         rec: PersistedAccount,
     ) -> Result<Arc<ManagedBot>, String> {
+        let bot_id = rec.bot_id;
         let session = self
             .registry
             .create_session(
                 &rec.protocol,
-                rec.bot_id,
+                bot_id,
                 rec.nickname.clone(),
                 rec.settings.clone(),
             )
@@ -155,12 +163,12 @@ impl BotOrchestrator {
 
         let store = self
             .repo
-            .open_message_store(rec.bot_id)
+            .open_message_store(bot_id)
             .map_err(|e| e.to_string())?;
 
         let ob_cfg: OneBotConfig = self
             .repo
-            .load_gateway_config(rec.bot_id)
+            .load_gateway_config(bot_id)
             .ok()
             .flatten()
             .and_then(|v| serde_json::from_value(v).ok())
@@ -172,10 +180,48 @@ impl BotOrchestrator {
             ob_cfg.clone(),
             self.debug_tx.clone(),
         );
-        let _ = onebot.apply_config(ob_cfg).await;
+        let apply_errors = onebot.apply_config(ob_cfg).await;
+        if !apply_errors.is_empty() {
+            tracing::warn!(
+                bot_id = %bot_id,
+                errors = ?apply_errors,
+                "OneBot gateway adapter errors while mounting account"
+            );
+        }
+
+        let orch_weak = Arc::downgrade(self);
+        let mut rx = session.subscribe_events();
+        let event_listener_abort = tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => {
+                        let Some(orch) = orch_weak.upgrade() else {
+                            break;
+                        };
+                        if matches!(ev, DomainEvent::Online { .. } | DomainEvent::Offline { .. }) {
+                            orch.broadcast_full_state().await;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        tracing::warn!(
+                            bot_id = %bot_id,
+                            skipped = n,
+                            "BotOrchestrator event listener lagged; resyncing state"
+                        );
+                        let Some(orch) = orch_weak.upgrade() else {
+                            break;
+                        };
+                        orch.broadcast_full_state().await;
+                        continue;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        })
+        .abort_handle();
 
         let managed = Arc::new(ManagedBot {
-            bot_id: rec.bot_id,
+            bot_id,
             protocol: rec.protocol,
             auto_connect: rec.auto_connect,
             settings: rec.settings,
@@ -183,21 +229,9 @@ impl BotOrchestrator {
             onebot,
             store,
             last_error: RwLock::new(None),
+            event_listener_abort,
         });
-        self.bots.insert(rec.bot_id, Arc::clone(&managed));
-
-        let orch_weak = Arc::downgrade(self);
-        let mut rx = session.subscribe_events();
-        tokio::spawn(async move {
-            while let Ok(ev) = rx.recv().await {
-                let Some(orch) = orch_weak.upgrade() else {
-                    break;
-                };
-                if matches!(ev, DomainEvent::Online { .. } | DomainEvent::Offline { .. }) {
-                    orch.broadcast_full_state().await;
-                }
-            }
-        });
+        self.bots.insert(bot_id, Arc::clone(&managed));
 
         Ok(managed)
     }
@@ -206,19 +240,28 @@ impl BotOrchestrator {
         self: &Arc<Self>,
         cmd: CreateAccountCommand,
     ) -> Result<AccountSummary, String> {
-        let bot_id = cmd
-            .bot_id
-            .filter(|&id| id > 0)
-            .unwrap_or_else(|| self.auto_id_seq.fetch_add(1, Ordering::Relaxed));
-        if self.bots.contains_key(&bot_id) {
-            return Err(format!("机器人实例 ID {bot_id} 已存在"));
-        }
+        let _lifecycle_guard = self.lifecycle_lock.lock().await;
 
         let protocol_id = cmd.protocol.trim().to_ascii_lowercase();
         let desc = self
             .registry
             .get_descriptor(&protocol_id)
             .ok_or_else(|| format!("不支持的南向协议 `{protocol_id}`"))?;
+
+        let bot_id = if let Some(explicit_id) = cmd.bot_id.filter(|&id| id > 0) {
+            self.auto_id_seq
+                .fetch_max(explicit_id.saturating_add(1), Ordering::SeqCst);
+            if self.bots.contains_key(&explicit_id) {
+                return Err(format!("机器人实例 ID {explicit_id} 已存在"));
+            }
+            explicit_id
+        } else {
+            let mut candidate = self.auto_id_seq.fetch_add(1, Ordering::SeqCst);
+            while self.bots.contains_key(&candidate) {
+                candidate = self.auto_id_seq.fetch_add(1, Ordering::SeqCst);
+            }
+            candidate
+        };
 
         let nickname = cmd
             .nickname
@@ -238,9 +281,15 @@ impl BotOrchestrator {
         };
 
         let managed = self.mount_account(persisted.clone()).await?;
-        self.repo
-            .save_account(&persisted)
-            .map_err(|e| e.to_string())?;
+        if let Err(e) = self.repo.save_account(&persisted) {
+            self.bots.remove(&bot_id);
+            managed.event_listener_abort.abort();
+            managed.onebot.shutdown().await;
+            let _ = managed.session.disconnect().await;
+            drop(managed);
+            tokio::task::yield_now().await;
+            return Err(e.to_string());
+        }
 
         if cmd.auto_connect
             && let Err(e) = managed.session.connect().await
@@ -286,11 +335,19 @@ impl BotOrchestrator {
     }
 
     pub async fn remove_account(&self, bot_id: i64) -> Result<(), String> {
-        if let Some((_, bot)) = self.bots.remove(&bot_id) {
-            bot.onebot.shutdown().await;
-            let _ = bot.session.disconnect().await;
-        }
-        let _ = self.repo.delete_account(bot_id);
+        let _lifecycle_guard = self.lifecycle_lock.lock().await;
+        let (_, bot) = self
+            .bots
+            .remove(&bot_id)
+            .ok_or_else(|| format!("实例 {bot_id} 不存在"))?;
+        bot.onebot.shutdown().await;
+        let _ = bot.session.disconnect().await;
+        bot.event_listener_abort.abort();
+        drop(bot);
+        tokio::task::yield_now().await;
+        self.repo
+            .delete_account(bot_id)
+            .map_err(|e| e.to_string())?;
         self.broadcast_full_state().await;
         Ok(())
     }
@@ -420,6 +477,7 @@ impl BotOrchestrator {
 
     pub async fn shutdown_all(&self) {
         for b in self.all_bots() {
+            b.event_listener_abort.abort();
             b.onebot.shutdown().await;
             let _ = b.session.disconnect().await;
         }

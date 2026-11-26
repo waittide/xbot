@@ -23,7 +23,7 @@ impl ProtocolRegistry {
         F: ProtocolFactory + 'static,
     {
         let desc = factory.descriptor();
-        let mut guard = self.factories.write().unwrap();
+        let mut guard = self.factories.write().unwrap_or_else(|e| e.into_inner());
         guard.retain(|existing| existing.descriptor().id != desc.id);
         guard.push(Arc::new(factory));
     }
@@ -31,7 +31,7 @@ impl ProtocolRegistry {
     pub fn descriptors(&self) -> Vec<ProtocolDescriptor> {
         self.factories
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .map(|f| f.descriptor())
             .collect()
@@ -40,7 +40,7 @@ impl ProtocolRegistry {
     pub fn get_descriptor(&self, protocol_id: &str) -> Option<ProtocolDescriptor> {
         self.factories
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .find(|f| f.descriptor().id == protocol_id)
             .map(|f| f.descriptor())
@@ -56,7 +56,7 @@ impl ProtocolRegistry {
         let factory = self
             .factories
             .read()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .find(|f| f.descriptor().id == protocol_id)
             .cloned()
