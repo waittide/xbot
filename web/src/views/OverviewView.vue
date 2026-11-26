@@ -8,8 +8,6 @@ import {
   Cpu,
   HardDrive,
   Network,
-  Plus,
-  QrCode,
   RefreshCw,
 } from 'lucide-vue-next'
 import { apiFetch } from '../api/client'
@@ -17,7 +15,6 @@ import type { AdapterRuntimeStatus, SystemSnapshot } from '../api/types'
 import {
   appStore,
   ensureAccountsLoaded,
-  pushToast,
   refreshAccountsAndConnections,
 } from '../stores/app'
 import {
@@ -30,7 +27,6 @@ import {
 const router = useRouter()
 
 const system = ref<SystemSnapshot | null>(null)
-const creatingSandbox = ref(false)
 const refreshing = ref(false)
 let pollTimer: number | null = null
 
@@ -71,27 +67,6 @@ async function handleRefreshAll() {
   }
 }
 
-async function quickCreateSandbox() {
-  creatingSandbox.value = true
-  try {
-    await apiFetch('/api/accounts', {
-      method: 'POST',
-      body: JSON.stringify({
-        protocol: 'sandbox',
-        nickname: `Sandbox-${appStore.accounts.length + 1}`,
-        autoConnect: true,
-        settings: {},
-      }),
-    })
-    await refreshAccountsAndConnections()
-    pushToast('已创建并上线沙盒实例', 'success')
-  } catch (e) {
-    pushToast(e instanceof Error ? e.message : '创建沙盒实例失败', 'error')
-  } finally {
-    creatingSandbox.value = false
-  }
-}
-
 onMounted(async () => {
   await Promise.all([ensureAccountsLoaded(), fetchTelemetry()])
   pollTimer = window.setInterval(fetchTelemetry, 5000)
@@ -106,39 +81,6 @@ onUnmounted(() => {
 
 <template>
   <div class="space-y-5">
-    <!-- Quick Action Bar -->
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <div class="flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          class="md-btn-filled md-btn-sm"
-          @click="router.push({ path: '/accounts', query: { create: 'qq' } })"
-        >
-          <QrCode class="w-4 h-4" />
-          <span>接入 QQ</span>
-        </button>
-        <button
-          type="button"
-          class="md-btn-tonal md-btn-sm"
-          :disabled="creatingSandbox"
-          @click="quickCreateSandbox"
-        >
-          <Plus class="w-4 h-4" />
-          <span>{{ creatingSandbox ? '创建中...' : '新建沙盒' }}</span>
-        </button>
-      </div>
-
-      <button
-        type="button"
-        class="md-icon-btn"
-        title="刷新状态"
-        :disabled="refreshing"
-        @click="handleRefreshAll"
-      >
-        <RefreshCw class="w-4 h-4" :class="refreshing ? 'animate-spin' : ''" />
-      </button>
-    </div>
-
     <!-- 3 Core Runtime Metrics -->
     <section class="grid grid-cols-1 sm:grid-cols-3 gap-3">
       <div class="md-pane p-4 space-y-1.5">
@@ -182,13 +124,24 @@ onUnmounted(() => {
       <div class="lg:col-span-7 space-y-2.5">
         <div class="flex items-center justify-between px-1">
           <h2 class="md-title">实例与网关</h2>
-          <button
-            type="button"
-            class="md-btn-text md-btn-sm"
-            @click="router.push('/accounts')"
-          >
-            全部实例
-          </button>
+          <div class="flex items-center gap-1">
+            <button
+              type="button"
+              class="md-icon-btn md-icon-btn-sm"
+              title="刷新状态"
+              :disabled="refreshing"
+              @click="handleRefreshAll"
+            >
+              <RefreshCw class="w-4 h-4" :class="refreshing ? 'animate-spin' : ''" />
+            </button>
+            <button
+              type="button"
+              class="md-btn-text md-btn-sm"
+              @click="router.push('/accounts')"
+            >
+              全部实例
+            </button>
+          </div>
         </div>
 
         <div
@@ -196,7 +149,7 @@ onUnmounted(() => {
           class="md-pane p-8 text-center space-y-2"
         >
           <div class="md-body text-md-on-surface-variant">暂无机器人实例</div>
-          <p class="md-caption">点击上方「接入 QQ」扫码登录，或「新建沙盒」快速验证网关管线</p>
+          <p class="md-caption">前往「实例」页面点击右上角「新建实例」，选择平台协议完成接入</p>
         </div>
 
         <div v-else class="md-list">

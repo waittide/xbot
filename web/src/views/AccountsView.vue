@@ -228,17 +228,21 @@ onMounted(async () => {
     </div>
 
     <!-- Empty State -->
-    <section v-if="filteredAccounts.length === 0" class="md-pane p-10 text-center space-y-3">
+    <section v-if="filteredAccounts.length === 0" class="md-pane p-10 text-center space-y-2.5">
       <Bot class="w-9 h-9 text-md-primary mx-auto opacity-80" />
-      <div class="md-title">暂无机器人实例</div>
-      <div class="flex flex-wrap items-center justify-center gap-2 pt-1">
-        <button type="button" class="md-btn-filled md-btn-sm" @click="openCreateDialog('qq')">
-          <QrCode class="w-4 h-4" />
-          <span>接入 QQ</span>
-        </button>
-        <button type="button" class="md-btn-tonal md-btn-sm" @click="openCreateDialog('sandbox')">
-          <Plus class="w-4 h-4" />
-          <span>新建沙盒</span>
+      <div class="md-title">
+        {{ filterProtocol === 'all' ? '暂无机器人实例' : '当前协议下暂无实例' }}
+      </div>
+      <p class="md-caption">
+        {{
+          filterProtocol === 'all'
+            ? '点击右上角「新建实例」，选择目标平台协议完成接入'
+            : '可切换筛选条件，或点击右上角「新建实例」添加'
+        }}
+      </p>
+      <div v-if="filterProtocol !== 'all'" class="pt-1">
+        <button type="button" class="md-btn-tonal md-btn-sm" @click="filterProtocol = 'all'">
+          查看全部实例
         </button>
       </div>
     </section>
