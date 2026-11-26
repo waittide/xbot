@@ -18,6 +18,13 @@ export function setUnauthorizedHook(fn: () => void): void {
   onUnauthorizedHook = fn
 }
 
+export function handleUnauthorized(): void {
+  setStoredToken('')
+  if (onUnauthorizedHook) {
+    onUnauthorizedHook()
+  }
+}
+
 export async function apiFetch<T>(
   path: string,
   init: RequestInit = {},
@@ -33,10 +40,7 @@ export async function apiFetch<T>(
 
   const resp = await fetch(path, { ...init, headers })
   if (resp.status === 401 && path !== '/api/login') {
-    setStoredToken('')
-    if (onUnauthorizedHook) {
-      onUnauthorizedHook()
-    }
+    handleUnauthorized()
     throw new Error('会话已失效，请重新登录')
   }
 

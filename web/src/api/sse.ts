@@ -1,4 +1,4 @@
-import { getStoredToken } from './client'
+import { getStoredToken, handleUnauthorized } from './client'
 
 export type SseStatus = 'connected' | 'reconnecting' | 'disconnected'
 
@@ -35,6 +35,13 @@ export function connectSse(
         signal: controller.signal,
       })
 
+      if (resp.status === 401) {
+        closed = true
+        handleUnauthorized()
+        onStatus?.('disconnected')
+        return
+      }
+
       if (!resp.ok || !resp.body) {
         throw new Error(`SSE HTTP ${resp.status}`)
       }
@@ -47,7 +54,7 @@ export function connectSse(
       while (!closed) {
         const { value, done } = await reader.read()
         if (done) break
-        buffer += decoder.decode(value, { stream: true })
+        buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n')
 
         let sepIdx = buffer.indexOf('\n\n')
         while (sepIdx !== -1) {
