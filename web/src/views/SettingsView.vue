@@ -4,6 +4,8 @@ import { Check, RefreshCw, Trash2 } from 'lucide-vue-next'
 import { apiFetch } from '../api/client'
 import type { PasswordRuleCheck, StorageSnapshot } from '../api/types'
 import MdColorPicker from '../components/MdColorPicker.vue'
+import MdDialog from '../components/MdDialog.vue'
+import MdPasswordField from '../components/MdPasswordField.vue'
 import MdSelect, { type SelectOption } from '../components/MdSelect.vue'
 import {
   appStore,
@@ -348,19 +350,17 @@ onMounted(async () => {
           <div class="md-body font-medium">修改管理员密码</div>
 
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <input
+            <MdPasswordField
               v-model="oldPassword"
-              type="password"
+              size="sm"
               autocomplete="current-password"
               placeholder="当前密码"
-              class="md-field md-field-sm"
             />
-            <input
+            <MdPasswordField
               v-model="newPassword"
-              type="password"
+              size="sm"
               autocomplete="new-password"
               placeholder="新密码（至少 10 位）"
-              class="md-field md-field-sm"
               @input="checkStrength"
             />
           </div>
@@ -481,12 +481,11 @@ onMounted(async () => {
           >
             <div class="md-caption">输入管理员密码或 6 位动态验证码确认停用：</div>
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <input
+              <MdPasswordField
                 v-model="disableTotpPassword"
-                type="password"
+                size="sm"
                 autocomplete="current-password"
                 placeholder="管理员密码"
-                class="md-field md-field-sm"
               />
               <input
                 v-model="disableTotpCode"
@@ -605,8 +604,13 @@ onMounted(async () => {
     </section>
 
     <!-- Confirm Storage Cleanup Dialog -->
-    <div v-if="cleanupConfirm" class="md-scrim" @click="cleanupConfirm = null">
-      <div class="md-dialog space-y-4" @click.stop>
+    <MdDialog
+      :open="Boolean(cleanupConfirm)"
+      :persistent="cleaningUp"
+      class="space-y-4"
+      @close="cleanupConfirm = null"
+    >
+      <template v-if="cleanupConfirm">
         <h3 class="md-title-lg">确认清理存储？</h3>
         <p class="md-body text-md-on-surface-variant">
           <template v-if="cleanupConfirm.scope === 'temporary'">
@@ -636,7 +640,7 @@ onMounted(async () => {
             {{ cleaningUp ? '清理中...' : '确认清理' }}
           </button>
         </div>
-      </div>
-    </div>
+      </template>
+    </MdDialog>
   </div>
 </template>

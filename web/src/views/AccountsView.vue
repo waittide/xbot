@@ -4,8 +4,6 @@ import { useRoute, useRouter } from 'vue-router'
 import {
   AlertCircle,
   Bot,
-  Eye,
-  EyeOff,
   Network,
   Play,
   Plus,
@@ -23,9 +21,11 @@ import type {
   ProtocolFieldOption,
   ProtocolFieldSpec,
 } from '../api/types'
-import QqLoginDialog from '../components/QqLoginDialog.vue'
+import MdDialog from '../components/MdDialog.vue'
 import MdNumberField from '../components/MdNumberField.vue'
+import MdPasswordField from '../components/MdPasswordField.vue'
 import MdSelect, { type SelectOption } from '../components/MdSelect.vue'
+import QqLoginDialog from '../components/QqLoginDialog.vue'
 import {
   appStore,
   ensureAccountsLoaded,
@@ -49,7 +49,6 @@ const createForm = reactive({
   autoConnect: true,
 })
 const formSettings = reactive<Record<string, string | boolean>>({})
-const revealedFields = reactive<Record<string, boolean>>({})
 
 const qqReloginTarget = ref<AccountSummary | null>(null)
 const deleteTarget = ref<AccountSummary | null>(null)
@@ -126,9 +125,6 @@ function isFieldSelect(field: ProtocolFieldSpec): boolean {
 function syncProtocolDefaults(protoId: string) {
   for (const k of Object.keys(formSettings)) {
     delete formSettings[k]
-  }
-  for (const k of Object.keys(revealedFields)) {
-    delete revealedFields[k]
   }
   const proto = appStore.protocols.find((p) => p.id === protoId)
   if (!proto) return
@@ -451,19 +447,24 @@ onMounted(async () => {
     </section>
 
     <!-- Create Instance Dialog -->
-    <div v-if="createOpen" class="md-scrim" @click="createOpen = false">
-      <div class="md-dialog md-dialog-lg space-y-4" @click.stop>
-        <div class="flex items-center justify-between gap-3">
-          <h3 class="md-title-lg">新建实例</h3>
-          <button
-            type="button"
-            class="md-icon-btn md-icon-btn-sm"
-            title="关闭"
-            @click="createOpen = false"
-          >
-            <X class="w-4 h-4" />
-          </button>
-        </div>
+    <MdDialog
+      :open="createOpen"
+      size="lg"
+      :persistent="creating"
+      class="space-y-4"
+      @close="createOpen = false"
+    >
+      <div class="flex items-center justify-between gap-3">
+        <h3 class="md-title-lg">新建实例</h3>
+        <button
+          type="button"
+          class="md-icon-btn md-icon-btn-sm"
+          title="关闭"
+          @click="createOpen = false"
+        >
+          <X class="w-4 h-4" />
+        </button>
+      </div>
 
         <!-- Protocol Dropdown Selector -->
         <div class="space-y-2">
@@ -560,24 +561,14 @@ onMounted(async () => {
                   @update:model-value="formSettings[field.key] = $event"
                 />
 
-                <div v-else-if="field.fieldType === 'password'" class="relative">
-                  <input
-                    v-model="formSettings[field.key]"
-                    :type="revealedFields[field.key] ? 'text' : 'password'"
-                    autocomplete="off"
-                    :placeholder="field.placeholder"
-                    class="md-field md-field-sm font-mono pr-9"
-                  />
-                  <button
-                    type="button"
-                    class="md-icon-btn md-icon-btn-sm absolute right-1 top-1/2 -translate-y-1/2"
-                    :title="revealedFields[field.key] ? '隐藏内容' : '显示内容'"
-                    @click="revealedFields[field.key] = !revealedFields[field.key]"
-                  >
-                    <EyeOff v-if="revealedFields[field.key]" class="w-3.5 h-3.5" />
-                    <Eye v-else class="w-3.5 h-3.5" />
-                  </button>
-                </div>
+                <MdPasswordField
+                  v-else-if="field.fieldType === 'password'"
+                  :model-value="String(formSettings[field.key] ?? '')"
+                  size="sm"
+                  mono
+                  :placeholder="field.placeholder"
+                  @update:model-value="formSettings[field.key] = $event"
+                />
 
                 <MdNumberField
                   v-else-if="field.fieldType === 'number'"
@@ -626,8 +617,7 @@ onMounted(async () => {
             </button>
           </div>
         </form>
-      </div>
-    </div>
+    </MdDialog>
 
     <!-- Standalone QQ Re-Login Dialog -->
     <QqLoginDialog
@@ -642,8 +632,13 @@ onMounted(async () => {
     />
 
     <!-- Confirm Delete Dialog -->
-    <div v-if="deleteTarget" class="md-scrim" @click="deleteTarget = null">
-      <div class="md-dialog space-y-4" @click.stop>
+    <MdDialog
+      :open="Boolean(deleteTarget)"
+      :persistent="deleting"
+      class="space-y-4"
+      @close="deleteTarget = null"
+    >
+      <template v-if="deleteTarget">
         <h3 class="md-title-lg">移除实例？</h3>
         <p class="md-body text-md-on-surface-variant">
           即将停止并移除
@@ -651,7 +646,12 @@ onMounted(async () => {
           及其网关监听器。
         </p>
         <div class="flex items-center justify-end gap-2">
-          <button type="button" class="md-btn-text" @click="deleteTarget = null">
+          <button
+            type="button"
+            class="md-btn-text"
+            :disabled="deleting"
+            @click="deleteTarget = null"
+          >
             取消
           </button>
           <button
@@ -663,7 +663,7 @@ onMounted(async () => {
             {{ deleting ? '移除中...' : '确认移除' }}
           </button>
         </div>
-      </div>
-    </div>
+      </template>
+    </MdDialog>
   </div>
 </template>

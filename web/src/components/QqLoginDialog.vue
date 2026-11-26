@@ -14,8 +14,6 @@ import {
   ChevronDown,
   ChevronUp,
   ExternalLink,
-  Eye,
-  EyeOff,
   Loader2,
   QrCode,
   RefreshCw,
@@ -23,6 +21,8 @@ import {
   X,
 } from 'lucide-vue-next'
 import { apiFetch } from '../api/client'
+import MdDialog from './MdDialog.vue'
+import MdPasswordField from './MdPasswordField.vue'
 import type {
   QqPasswordCaptchaRequest,
   QqPasswordStartRequest,
@@ -76,7 +76,6 @@ const SUB_PROTOCOLS: Array<{ id: QqSubProtocol; label: string }> = [
 
 const activeMode = ref<QqLoginMode>('qrcode')
 const showAdvanced = ref(false)
-const showSignToken = ref(false)
 const signServerUrlInput = ref<HTMLInputElement | null>(null)
 
 const clientOpts = reactive({
@@ -102,7 +101,6 @@ const qrMessage = ref('')
 
 // Mode 2: Password + Captcha + New-Device QR state
 const pwdSubmitting = ref(false)
-const showPassword = ref(false)
 const pwdForm = reactive({
   uinInput: '',
   password: '',
@@ -274,7 +272,6 @@ function syncProtocolDefaults(): void {
       clientOpts.deviceName = devField.defaultValue
     }
   }
-  showSignToken.value = false
 
   if (typeof props.presetAutoConnect === 'boolean') {
     clientOpts.autoConnect = props.presetAutoConnect
@@ -334,7 +331,6 @@ function handleClose(): void {
   stopAllPolling()
   pwdForm.password = ''
   clientOpts.signServerToken = ''
-  showSignToken.value = false
   emit('close')
 }
 
@@ -736,15 +732,13 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div
-    :class="embedded ? '' : 'md-scrim'"
-    @click="!embedded && handleClose()"
+  <component
+    :is="embedded ? 'div' : MdDialog"
+    v-if="open"
+    v-bind="embedded ? {} : { open: true, size: 'lg' }"
+    class="space-y-4"
+    @close="handleClose"
   >
-    <div
-      v-if="open"
-      :class="embedded ? 'space-y-4' : 'md-dialog md-dialog-lg space-y-4'"
-      @click.stop
-    >
       <!-- Standalone Dialog Header -->
       <div v-if="!embedded" class="flex items-start justify-between gap-3">
         <div>
@@ -905,23 +899,11 @@ onUnmounted(() => {
 
             <div class="space-y-1">
               <label class="md-label text-md-on-surface-variant block">密码</label>
-              <div class="relative">
-                <input
-                  v-model="pwdForm.password"
-                  :type="showPassword ? 'text' : 'password'"
-                  autocomplete="current-password"
-                  placeholder="仅换取令牌，不明文存储"
-                  class="md-field pr-10"
-                />
-                <button
-                  type="button"
-                  class="md-icon-btn md-icon-btn-sm absolute right-1.5 top-1/2 -translate-y-1/2"
-                  @click="showPassword = !showPassword"
-                >
-                  <EyeOff v-if="showPassword" class="w-4 h-4" />
-                  <Eye v-else class="w-4 h-4" />
-                </button>
-              </div>
+              <MdPasswordField
+                v-model="pwdForm.password"
+                autocomplete="current-password"
+                placeholder="仅换取令牌，不明文存储"
+              />
             </div>
           </div>
 
@@ -1164,23 +1146,12 @@ onUnmounted(() => {
 
             <div class="space-y-1">
               <label class="md-caption block">签名 Token（可选）</label>
-              <div class="relative">
-                <input
-                  v-model="clientOpts.signServerToken"
-                  :type="showSignToken ? 'text' : 'password'"
-                  autocomplete="off"
-                  :placeholder="hasSavedSignToken ? '已保存，留空不变' : 'Bearer Token'"
-                  class="md-field md-field-sm font-mono pr-8"
-                />
-                <button
-                  type="button"
-                  class="md-icon-btn md-icon-btn-sm absolute right-1 top-1/2 -translate-y-1/2"
-                  @click="showSignToken = !showSignToken"
-                >
-                  <EyeOff v-if="showSignToken" class="w-3.5 h-3.5" />
-                  <Eye v-else class="w-3.5 h-3.5" />
-                </button>
-              </div>
+              <MdPasswordField
+                v-model="clientOpts.signServerToken"
+                size="sm"
+                mono
+                :placeholder="hasSavedSignToken ? '已保存，留空不变' : 'Bearer Token'"
+              />
             </div>
           </div>
 
@@ -1197,6 +1168,5 @@ onUnmounted(() => {
           </div>
         </div>
       </div>
-    </div>
-  </div>
+  </component>
 </template>

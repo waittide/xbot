@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { Bot, Eye, EyeOff } from 'lucide-vue-next'
+import { Bot } from 'lucide-vue-next'
 import { apiFetch } from '../api/client'
+import MdPasswordField from '../components/MdPasswordField.vue'
 import {
   ensureAccountsLoaded,
   pushToast,
@@ -16,7 +17,6 @@ const totp = ref('')
 const recoveryCode = ref('')
 const needsTotp = ref(false)
 const useRecovery = ref(false)
-const showPassword = ref(false)
 const submitting = ref(false)
 
 interface LoginResp {
@@ -89,24 +89,11 @@ async function handleLogin() {
       <div class="space-y-4">
         <div class="space-y-1.5">
           <label class="md-label text-md-on-surface-variant block">密码</label>
-          <div class="relative">
-            <input
-              v-model="password"
-              :type="showPassword ? 'text' : 'password'"
-              autocomplete="current-password"
-              placeholder="管理员登录密码"
-              class="md-field pr-10"
-            />
-            <button
-              type="button"
-              class="md-icon-btn md-icon-btn-sm absolute right-1.5 top-1/2 -translate-y-1/2"
-              :title="showPassword ? '隐藏密码' : '显示密码'"
-              @click="showPassword = !showPassword"
-            >
-              <EyeOff v-if="showPassword" class="w-4 h-4" />
-              <Eye v-else class="w-4 h-4" />
-            </button>
-          </div>
+          <MdPasswordField
+            v-model="password"
+            autocomplete="current-password"
+            placeholder="管理员登录密码"
+          />
         </div>
 
         <div v-if="needsTotp" class="md-pane-high p-3.5 space-y-2.5">
