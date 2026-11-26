@@ -24,13 +24,14 @@ use crate::types::{AdapterRuntimeStatus, ApiResponse, RETCODE_BAD_REQUEST};
 struct WsServerState {
     runtime: Arc<OneBotRuntime>,
     cfg: WsServerConfig,
+    shutdown_tx: broadcast::Sender<()>,
 }
 
 pub async fn spawn_ws_server(
     runtime: Arc<OneBotRuntime>,
     cfg: WsServerConfig,
     statuses: Arc<DashMap<String, AdapterRuntimeStatus>>,
-    mut shutdown: broadcast::Receiver<()>,
+    shutdown_tx: broadcast::Sender<()>,
 ) -> Result<(), String> {
     let bind_addr = format!("{}:{}", cfg.host, cfg.port);
     let listener = TcpListener::bind(&bind_addr)
@@ -54,9 +55,11 @@ pub async fn spawn_ws_server(
         },
     );
 
+    let mut shutdown_rx = shutdown_tx.subscribe();
     let state = WsServerState {
         runtime,
         cfg: cfg.clone(),
+        shutdown_tx,
     };
     let app = Router::new()
         .fallback(get(ws_upgrade_entry))
@@ -65,7 +68,7 @@ pub async fn spawn_ws_server(
     tokio::spawn(async move {
         let _ = axum::serve(listener, app)
             .with_graceful_shutdown(async move {
-                let _ = shutdown.recv().await;
+                let _ = shutdown_rx.recv().await;
             })
             .await;
     });
@@ -110,8 +113,9 @@ async fn ws_upgrade_entry(
     let rt = Arc::clone(&st.runtime);
     let fmt = st.cfg.message_format;
     let report_self = st.cfg.report_self_message;
+    let shut_tx = st.shutdown_tx.clone();
     ws.max_message_size(st.cfg.max_payload_bytes)
-        .on_upgrade(move |socket| handle_ws_socket(socket, rt, role, fmt, report_self))
+        .on_upgrade(move |socket| handle_ws_socket(socket, rt, role, fmt, report_self, shut_tx))
 }
 
 pub async fn handle_ws_socket(
@@ -120,7 +124,11 @@ pub async fn handle_ws_socket(
     role: WsRole,
     format: MessageFormat,
     report_self: bool,
+    shutdown_tx: broadcast::Sender<()>,
 ) {
+    let mut shutdown_rx = shutdown_tx.subscribe();
+    drop(shutdown_tx);
+
     let (mut sink, mut stream) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(256);
 
@@ -168,36 +176,60 @@ pub async fn handle_ws_socket(
         }
     });
 
-    let sink_task = tokio::spawn(async move {
+    let mut sink_task = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
-            if sink.send(msg).await.is_err() {
+            let is_close = matches!(msg, Message::Close(_));
+            if sink.send(msg).await.is_err() || is_close {
                 break;
             }
         }
+        let _ = sink.close().await;
     });
 
-    while let Some(Ok(frame)) = stream.next().await {
-        match frame {
-            Message::Text(text) => {
-                if !role.accepts_api() {
-                    continue;
-                }
-                let rt = Arc::clone(&runtime);
-                let reply_tx = out_tx.clone();
-                tokio::spawn(async move {
-                    let resp = process_ws_api_text(&rt, &text).await;
-                    if let Ok(json_str) = serde_json::to_string(&resp) {
-                        let _ = reply_tx.send(Message::Text(json_str.into())).await;
-                    }
-                });
+    let mut api_tasks = tokio::task::JoinSet::new();
+    let mut shutting_down = false;
+
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.recv() => {
+                shutting_down = true;
+                break;
             }
-            Message::Close(_) => break,
-            _ => {}
+            Some(_) = api_tasks.join_next(), if !api_tasks.is_empty() => {}
+            maybe_frame = stream.next() => {
+                match maybe_frame {
+                    Some(Ok(Message::Text(text))) => {
+                        if !role.accepts_api() {
+                            continue;
+                        }
+                        let rt = Arc::clone(&runtime);
+                        let reply_tx = out_tx.clone();
+                        api_tasks.spawn(async move {
+                            let resp = process_ws_api_text(&rt, &text).await;
+                            if let Ok(json_str) = serde_json::to_string(&resp) {
+                                let _ = reply_tx.send(Message::Text(json_str.into())).await;
+                            }
+                        });
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
         }
     }
 
     event_task.abort();
+    let _ = event_task.await;
+    api_tasks.abort_all();
+    while api_tasks.join_next().await.is_some() {}
+
+    let sent_close = shutting_down && out_tx.try_send(Message::Close(None)).is_ok();
+    drop(out_tx);
+    if sent_close {
+        let _ = tokio::time::timeout(Duration::from_millis(200), &mut sink_task).await;
+    }
     sink_task.abort();
+    let _ = sink_task.await;
 }
 
 pub async fn process_ws_api_text(runtime: &OneBotRuntime, raw: &str) -> ApiResponse {

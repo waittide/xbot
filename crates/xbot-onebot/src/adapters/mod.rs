@@ -107,7 +107,7 @@ impl AdapterManager {
                 Arc::clone(runtime),
                 hs.clone(),
                 Arc::clone(&self.statuses),
-                shut_tx.subscribe(),
+                shut_tx.clone(),
             )
             .await
             {
@@ -180,7 +180,7 @@ impl AdapterManager {
                 Arc::clone(runtime),
                 ws.clone(),
                 Arc::clone(&self.statuses),
-                shut_tx.subscribe(),
+                shut_tx.clone(),
             )
             .await
             {

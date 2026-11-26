@@ -28,6 +28,7 @@ use crate::types::{AdapterRuntimeStatus, ApiResponse, RETCODE_BAD_REQUEST, RETCO
 struct HttpAdapterState {
     runtime: Arc<OneBotRuntime>,
     cfg: HttpServerConfig,
+    shutdown_tx: broadcast::Sender<()>,
 }
 
 fn unauthorized_response(
@@ -49,7 +50,7 @@ pub async fn spawn_http_server(
     runtime: Arc<OneBotRuntime>,
     cfg: HttpServerConfig,
     statuses: Arc<DashMap<String, AdapterRuntimeStatus>>,
-    mut shutdown: broadcast::Receiver<()>,
+    shutdown_tx: broadcast::Sender<()>,
 ) -> Result<(), String> {
     let bind_addr = format!("{}:{}", cfg.host, cfg.port);
     let listener = TcpListener::bind(&bind_addr)
@@ -73,9 +74,11 @@ pub async fn spawn_http_server(
         },
     );
 
+    let mut shutdown_rx = shutdown_tx.subscribe();
     let state = HttpAdapterState {
         runtime,
         cfg: cfg.clone(),
+        shutdown_tx,
     };
 
     let inner = Router::new()
@@ -95,7 +98,7 @@ pub async fn spawn_http_server(
     tokio::spawn(async move {
         let _ = axum::serve(listener, app)
             .with_graceful_shutdown(async move {
-                let _ = shutdown.recv().await;
+                let _ = shutdown_rx.recv().await;
             })
             .await;
     });
@@ -118,10 +121,11 @@ async fn handle_root_get(
         let rt = Arc::clone(&st.runtime);
         let fmt = st.cfg.message_format;
         let report_self = st.cfg.report_self_message;
+        let shut_tx = st.shutdown_tx.clone();
         return upgrade
             .max_message_size(st.cfg.max_payload_bytes)
             .on_upgrade(move |socket| {
-                handle_ws_socket(socket, rt, WsRole::Universal, fmt, report_self)
+                handle_ws_socket(socket, rt, WsRole::Universal, fmt, report_self, shut_tx)
             });
     }
     let online = st.runtime.session.is_online();
@@ -173,9 +177,12 @@ async fn handle_action_get(
         let rt = Arc::clone(&st.runtime);
         let fmt = st.cfg.message_format;
         let report_self = st.cfg.report_self_message;
+        let shut_tx = st.shutdown_tx.clone();
         return upgrade
             .max_message_size(st.cfg.max_payload_bytes)
-            .on_upgrade(move |socket| handle_ws_socket(socket, rt, role, fmt, report_self));
+            .on_upgrade(move |socket| {
+                handle_ws_socket(socket, rt, role, fmt, report_self, shut_tx)
+            });
     }
 
     let mut params = Map::new();
@@ -276,6 +283,7 @@ async fn handle_sse_events(
     ];
 
     let rx = st.runtime.subscribe_events();
+    let mut shutdown_rx = st.shutdown_tx.subscribe();
     let live = BroadcastStream::new(rx).filter_map(move |res| async move {
         let ev = res.ok()?;
         let shaped = shape_event_for_adapter(&ev, fmt, report_self)?;
@@ -284,7 +292,11 @@ async fn handle_sse_events(
         ))
     });
 
-    let combined = futures_util::stream::iter(boot).chain(live);
+    let combined = futures_util::stream::iter(boot)
+        .chain(live)
+        .take_until(async move {
+            let _ = shutdown_rx.recv().await;
+        });
     Sse::new(combined)
         .keep_alive(
             KeepAlive::new()
