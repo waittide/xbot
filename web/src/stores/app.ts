@@ -15,6 +15,47 @@ export interface ToastItem {
   kind: 'success' | 'error' | 'info'
 }
 
+const APPEARANCE_CACHE_KEY = 'xbot_appearance_cache'
+
+const DEFAULT_APPEARANCE: UiAppearance = {
+  mode: 'system',
+  accent: '#0b57d0',
+  pureBlack: false,
+  sidebarPinned: false,
+}
+
+function readCachedAppearance(): UiAppearance {
+  if (typeof window === 'undefined') return { ...DEFAULT_APPEARANCE }
+  try {
+    const raw = localStorage.getItem(APPEARANCE_CACHE_KEY)
+    if (!raw) return { ...DEFAULT_APPEARANCE }
+    const parsed = JSON.parse(raw) as Partial<UiAppearance>
+    return {
+      mode:
+        parsed.mode === 'light' || parsed.mode === 'dark' || parsed.mode === 'system'
+          ? parsed.mode
+          : DEFAULT_APPEARANCE.mode,
+      accent:
+        typeof parsed.accent === 'string' && parsed.accent.trim()
+          ? parsed.accent
+          : DEFAULT_APPEARANCE.accent,
+      pureBlack: Boolean(parsed.pureBlack),
+      sidebarPinned: Boolean(parsed.sidebarPinned),
+    }
+  } catch {
+    return { ...DEFAULT_APPEARANCE }
+  }
+}
+
+function writeCachedAppearance(appearance: UiAppearance): void {
+  if (typeof window === 'undefined') return
+  try {
+    localStorage.setItem(APPEARANCE_CACHE_KEY, JSON.stringify(appearance))
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export const appStore = reactive({
   token: getStoredToken(),
   mustChangePassword: false,
@@ -26,12 +67,7 @@ export const appStore = reactive({
   protocols: [] as ProtocolDescriptor[],
   accounts: [] as AccountSummary[],
   connections: [] as ConnectionSummary[],
-  appearance: {
-    mode: 'system',
-    accent: '#0b57d0',
-    pureBlack: false,
-    sidebarPinned: false,
-  } as UiAppearance,
+  appearance: readCachedAppearance(),
   toasts: [] as ToastItem[],
 })
 
@@ -209,11 +245,17 @@ export function applyAppearanceToDom(app: UiAppearance): void {
   }
 }
 
+export function hydrateCachedAppearance(): void {
+  if (typeof document === 'undefined') return
+  applyAppearanceToDom(appStore.appearance)
+}
+
 export async function loadPublicAppearance(): Promise<void> {
   try {
     const res = await apiFetch<{ appearance: UiAppearance }>('/api/ui/public')
     if (res.appearance) {
       Object.assign(appStore.appearance, res.appearance)
+      writeCachedAppearance(appStore.appearance)
     }
   } catch {
     // fallback
@@ -223,6 +265,7 @@ export async function loadPublicAppearance(): Promise<void> {
 
 export async function saveAppearance(next: Partial<UiAppearance>): Promise<void> {
   Object.assign(appStore.appearance, next)
+  writeCachedAppearance(appStore.appearance)
   applyAppearanceToDom(appStore.appearance)
   if (!appStore.token) return
   try {

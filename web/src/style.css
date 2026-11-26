@@ -65,12 +65,65 @@
 html.dark {
   color-scheme: dark;
 
+  --md-sys-color-primary: #a8c7fa;
+  --md-sys-color-on-primary: #062e6f;
+  --md-sys-color-primary-container: #0842a0;
+  --md-sys-color-on-primary-container: #d3e3fd;
+
+  --md-sys-color-secondary: #bec6dc;
+  --md-sys-color-on-secondary: #283141;
+  --md-sys-color-secondary-container: #3e4759;
+  --md-sys-color-on-secondary-container: #dae2f9;
+
+  --md-sys-color-tertiary: #ddbce0;
+  --md-sys-color-on-tertiary: #3f2844;
+  --md-sys-color-tertiary-container: #573e5c;
+  --md-sys-color-on-tertiary-container: #fad8fd;
+
+  --md-sys-color-error: #f2b8b5;
+  --md-sys-color-on-error: #601410;
+  --md-sys-color-error-container: #8c1d18;
+  --md-sys-color-on-error-container: #f9dedc;
+
+  --md-sys-color-ok: #81c995;
+  --md-sys-color-ok-container: #0f5223;
+  --md-sys-color-on-ok-container: #c4eed0;
+
+  --md-sys-color-warn: #fdd663;
+  --md-sys-color-warn-container: #5f3d00;
+  --md-sys-color-on-warn-container: #ffdf99;
+
+  --md-sys-color-surface: #0e1116;
+  --md-sys-color-surface-dim: #0b0e13;
+  --md-sys-color-surface-bright: #282c33;
+  --md-sys-color-surface-container-lowest: #090b0f;
+  --md-sys-color-surface-container-low: #15181e;
+  --md-sys-color-surface-container: #191d24;
+  --md-sys-color-surface-container-high: #232730;
+  --md-sys-color-surface-container-highest: #2e333d;
+
+  --md-sys-color-on-surface: #e2e5ec;
+  --md-sys-color-surface-variant: #323741;
+  --md-sys-color-on-surface-variant: #c3c6cf;
+  --md-sys-color-outline: #8d9199;
+  --md-sys-color-outline-variant: #3c4049;
+
+  --md-sys-color-inverse-surface: #e2e5ec;
+  --md-sys-color-inverse-on-surface: #2e3035;
+  --md-sys-color-inverse-primary: #0b57d0;
+
   --md-elevation-1:
     0 1px 3px 1px rgb(0 0 0 / 0.35),
     0 1px 2px 0 rgb(0 0 0 / 0.45);
   --md-elevation-3:
     0 4px 10px 3px rgb(0 0 0 / 0.42),
     0 1px 3px 0 rgb(0 0 0 / 0.55);
+}
+
+html.dark.oled {
+  --md-sys-color-surface: #000000;
+  --md-sys-color-surface-dim: #000000;
+  --md-sys-color-surface-container-lowest: #000000;
 }
 
 @theme inline {
@@ -156,6 +209,15 @@ html.dark {
   input[type="search"]::-webkit-search-decoration,
   input[type="search"]::-webkit-search-cancel-button {
     -webkit-appearance: none;
+  }
+  input:-webkit-autofill,
+  input:-webkit-autofill:hover,
+  input:-webkit-autofill:focus {
+    -webkit-text-fill-color: var(--md-sys-color-on-surface);
+    caret-color: var(--md-sys-color-on-surface);
+    -webkit-box-shadow: 0 0 0 1000px var(--md-sys-color-surface) inset;
+    box-shadow: 0 0 0 1000px var(--md-sys-color-surface) inset;
+    transition: background-color 9999s ease-out 0s;
   }
 
   /* Unified cross-platform thin scrollbars */
