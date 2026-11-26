@@ -12,8 +12,9 @@ use xbot_domain::{
     DomainError, DomainEvent, GroupRole, MessageElement, ProtocolFactory, ProtocolSession,
 };
 
-use crate::app_info::{BotAppInfo, Protocols};
+use crate::app_info::{BotAppInfo, BotConfig, Protocols};
 use crate::binary::{BinaryReader, BinaryWriter, Prefix};
+use crate::client::NtqqClient;
 use crate::crypto::aes_gcm::{aes_gcm_decrypt, aes_gcm_encrypt};
 use crate::crypto::ecdh::{EcdhProvider, EllipticCurve};
 use crate::crypto::hash::{gtk_csrf, md5_bytes, sha256_bytes, solve_pow_tlv546, tri_sha1};
@@ -50,6 +51,10 @@ use crate::services::{
     build_key_exchange_request, build_new_device_login_request, build_password_login_request,
     derive_new_device_poll_token, generate_client_a1, parse_easy_login_response,
     parse_key_exchange_response, parse_new_device_login_response, parse_password_login_response,
+};
+use crate::sign::{
+    BotSignProvider, DEFAULT_LOCAL_SIGN_URL, DefaultSignProvider, SignRequestContext,
+    candidate_app_info_urls, parse_app_info_json,
 };
 use crate::wtlogin::{
     QrCodeState, build_trans_emp_12, build_trans_emp_31, build_wtlogin_0810_qrcode,
@@ -2146,6 +2151,556 @@ async fn test_login_manager_password_captcha_new_device_ttl_and_max_sessions_cle
         0,
         "all evicted MSF TCP connections must be closed cleanly"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------- 8. SignServer Multi-Dialect, Fail-Fast Critical Auth, AppInfo Sync & Secret Redaction Tests ----------
+
+async fn read_full_http_request(stream: &mut TcpStream) -> String {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 2048];
+    let mut expected_total: Option<usize> = None;
+
+    loop {
+        let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut chunk)).await
+        else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+
+        if expected_total.is_none()
+            && let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            let body_start = hdr_end + 4;
+            let headers_str = String::from_utf8_lossy(&buf[..hdr_end]);
+            let content_len = headers_str
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        v.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            expected_total = Some(body_start + content_len);
+        }
+
+        if let Some(total) = expected_total
+            && buf.len() >= total
+        {
+            break;
+        }
+    }
+
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+#[tokio::test]
+async fn test_sign_provider_classic_and_milky_sec_sign_dialects_with_bearer_token() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let seen_requests = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let seen_clone = Arc::clone(&seen_requests);
+
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let log = Arc::clone(&seen_clone);
+            tokio::spawn(async move {
+                let req = read_full_http_request(&mut stream).await;
+                if req.is_empty() {
+                    return;
+                }
+                let first_line = req.lines().next().unwrap_or("").to_string();
+                let has_expected_bearer = req.lines().any(|l| {
+                    let lower = l.to_ascii_lowercase();
+                    lower.starts_with("authorization:")
+                        && l.contains("Bearer milky_bearer_secret_2026")
+                });
+                log.lock().await.push(req.clone());
+
+                let (status, body) = if first_line.contains("/classic-value") {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"value":{"sign":"AABBCCDD","token":"0102","extra":"0304"}}"#
+                            .to_string(),
+                    )
+                } else if first_line.contains("/classic-data") {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"data":{"sign":"aabbccdd","token":"","extra":"0x0506"}}"#.to_string(),
+                    )
+                } else if first_line.contains("/classic-flat") {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"sign":"deadbeef","token":"cafe","extra":""}"#.to_string(),
+                    )
+                } else if first_line.contains("/sign/sec-sign") {
+                    if !has_expected_bearer {
+                        (
+                            "HTTP/1.1 401 Unauthorized",
+                            r#"{"code":401,"message":"missing or invalid bearer token"}"#
+                                .to_string(),
+                        )
+                    } else if req.contains("\"uin\":999") {
+                        (
+                            "HTTP/1.1 200 OK",
+                            r#"{"code":-2,"message":"wrapper offset mismatch","value":{"sec_sign":"","sec_token":"","sec_extra":""}}"#
+                                .to_string(),
+                        )
+                    } else {
+                        (
+                            "HTTP/1.1 200 OK",
+                            r#"{"code":0,"message":"ok","value":{"sec_sign":"0a0b0c0d","sec_token":"0e0f","sec_extra":""}}"#
+                                .to_string(),
+                        )
+                    }
+                } else {
+                    (
+                        "HTTP/1.1 404 Not Found",
+                        r#"{"error":"not_found"}"#.to_string(),
+                    )
+                };
+
+                let rsp = format!(
+                    "{status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(rsp.as_bytes()).await;
+            });
+        }
+    });
+
+    // Non-whitelisted command skips HTTP entirely
+    let p_val = DefaultSignProvider::new(format!("http://{addr}/classic-value"));
+    assert!(!p_val.is_milky_sec_sign());
+    assert!(
+        p_val
+            .get_sec_sign(10001, "Heartbeat.Alive", 1, &[0x11, 0x22])
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(seen_requests.lock().await.is_empty());
+
+    // 1. Classic `{ value: { sign, token, extra } }`
+    let s1 = p_val
+        .get_sec_sign(10001, "wtlogin.trans_emp", 7, &[0x12, 0xAB])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(s1.sec_sign.as_deref(), Some(&[0xAA, 0xBB, 0xCC, 0xDD][..]));
+    assert_eq!(s1.sec_token.as_deref(), Some(&[0x01, 0x02][..]));
+    assert_eq!(s1.sec_extra.as_deref(), Some(&[0x03, 0x04][..]));
+
+    let last_classic = seen_requests.lock().await.last().cloned().unwrap();
+    assert!(last_classic.contains(r#""cmd":"wtlogin.trans_emp""#));
+    assert!(last_classic.contains(r#""src":"12AB""#));
+    assert!(last_classic.contains(r#""uin":10001"#));
+
+    // 2. Classic `{ data: { sign, token, extra } }` (lowercase + 0x prefix)
+    let p_data = DefaultSignProvider::new(format!("http://{addr}/classic-data"));
+    let s2 = p_data
+        .get_sec_sign(10001, "wtlogin.login", 8, &[0x01])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(s2.sec_sign.as_deref(), Some(&[0xAA, 0xBB, 0xCC, 0xDD][..]));
+    assert!(s2.sec_token.is_none());
+    assert_eq!(s2.sec_extra.as_deref(), Some(&[0x05, 0x06][..]));
+
+    // 3. Classic flat `{ sign, token, extra }`
+    let p_flat = DefaultSignProvider::new(format!("http://{addr}/classic-flat"));
+    let s3 = p_flat
+        .get_sec_sign(10001, "MessageSvc.PbSendMsg", 9, &[0xFF])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(s3.sec_sign.as_deref(), Some(&[0xDE, 0xAD, 0xBE, 0xEF][..]));
+    assert_eq!(s3.sec_token.as_deref(), Some(&[0xCA, 0xFE][..]));
+    assert!(s3.sec_extra.is_none());
+
+    // 4. Lagrange.Milky `/sec-sign` dialect with Authorization: Bearer header
+    let p_milky = DefaultSignProvider::with_token(
+        format!("http://{addr}/sign/sec-sign"),
+        Some("milky_bearer_secret_2026".to_string()),
+    );
+    assert!(p_milky.is_milky_sec_sign());
+    assert!(p_milky.has_token());
+
+    let guid = [0xABu8; 16];
+    let s_milky = p_milky
+        .get_sec_sign_with_context(SignRequestContext {
+            uin: 123456,
+            cmd: "wtlogin.trans_emp",
+            seq: 42,
+            body: &[0xCA, 0xFE],
+            guid: &guid,
+            qua: "V1_LNX_NQ_3.2.35_54395_GW_B",
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        s_milky.sec_sign.as_deref(),
+        Some(&[0x0A, 0x0B, 0x0C, 0x0D][..])
+    );
+    assert_eq!(s_milky.sec_token.as_deref(), Some(&[0x0E, 0x0F][..]));
+    assert!(s_milky.sec_extra.is_none());
+
+    let milky_req = seen_requests.lock().await.last().cloned().unwrap();
+    assert!(milky_req.contains(r#""command":"wtlogin.trans_emp""#));
+    assert!(milky_req.contains(r#""body":"cafe""#));
+    assert!(milky_req.contains(&format!(r#""guid":"{}""#, "ab".repeat(16))));
+    assert!(milky_req.contains(r#""qua":"V1_LNX_NQ_3.2.35_54395_GW_B""#));
+
+    // Milky non-zero code on critical command fails fast with NtqqError::Auth
+    let err_code = p_milky
+        .get_sec_sign(999, "wtlogin.trans_emp", 43, &[0x01])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_code, NtqqError::Auth(ref msg) if msg.contains("code=-2") && msg.contains("wtlogin.trans_emp"))
+    );
+
+    // Milky without valid token gets HTTP 401 -> fails fast with NtqqError::Auth
+    let p_milky_no_tok = DefaultSignProvider::new(format!("http://{addr}/sign/sec-sign"));
+    let err_401 = p_milky_no_tok
+        .get_sec_sign(123456, "wtlogin.trans_emp", 44, &[0x01])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_401, NtqqError::Auth(ref msg) if msg.contains("401") && msg.contains("wtlogin.trans_emp"))
+    );
+}
+
+#[tokio::test]
+async fn test_fail_fast_critical_commands_vs_non_critical_degradation() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let req = read_full_http_request(&mut stream).await;
+                let first = req.lines().next().unwrap_or("");
+                let (status, body) = if first.contains("/err404") {
+                    ("HTTP/1.1 404 Not Found", r#"{"error":"unknown route"}"#)
+                } else if first.contains("/err401") {
+                    ("HTTP/1.1 401 Unauthorized", r#"{"error":"bad token"}"#)
+                } else if first.contains("/empty-sign") {
+                    (
+                        "HTTP/1.1 200 OK",
+                        r#"{"value":{"sign":"","token":"","extra":""}}"#,
+                    )
+                } else {
+                    ("HTTP/1.1 200 OK", "not-valid-json{{{")
+                };
+                let rsp = format!(
+                    "{status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(rsp.as_bytes()).await;
+            });
+        }
+    });
+
+    // 1. Empty URL fails fast for critical command, returns Ok(None) for non-critical
+    let p_empty = DefaultSignProvider::new("");
+    let e_empty = p_empty
+        .get_sec_sign(0, "wtlogin.trans_emp", 1, &[1, 2])
+        .await
+        .unwrap_err();
+    assert!(matches!(e_empty, NtqqError::Auth(ref m) if m.contains("wtlogin.trans_emp")));
+    assert!(
+        p_empty
+            .get_sec_sign(0, "MessageSvc.PbSendMsg", 1, &[1, 2])
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. HTTP 404, 401, empty sign, and malformed JSON all fail fast with NtqqError::Auth on wtlogin.trans_emp
+    for (route, expected_substr) in [
+        ("/err404", "404"),
+        ("/err401", "401"),
+        ("/empty-sign", "sec_sign"),
+        ("/bad-json", "JSON"),
+    ] {
+        let url = format!("http://{addr}{route}");
+        let provider = DefaultSignProvider::new(&url);
+        let err = provider
+            .get_sec_sign(0, "wtlogin.trans_emp", 2, &[0xAA])
+            .await
+            .unwrap_err();
+        match err {
+            NtqqError::Auth(msg) => {
+                assert!(msg.contains("wtlogin.trans_emp"), "missing cmd in: {msg}");
+                assert!(msg.contains(&url), "missing url in: {msg}");
+                assert!(
+                    msg.contains(expected_substr),
+                    "expected `{expected_substr}` in `{msg}`"
+                );
+            }
+            other => panic!("expected NtqqError::Auth for {route}, got {other:?}"),
+        }
+
+        // Non-critical command still degrades gracefully to Ok(None)
+        assert!(
+            provider
+                .get_sec_sign(0, "MessageSvc.PbSendMsg", 3, &[0xAA])
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // 3. QqLoginManager::start_qr_login surfaces SignServer failure instead of returning unsigned QR code
+    let dir = temp_test_dir("fail_fast_qr");
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let msf_addr = spawn_mock_msf_server(
+        MockMsfMode::FullInteractiveLogin,
+        [0u8; 16],
+        Arc::clone(&active_conns),
+    )
+    .await;
+    let mgr = QqLoginManager::with_options(
+        dir.clone(),
+        Duration::from_secs(60),
+        8,
+        Some(msf_addr),
+        None,
+    );
+    let qr_err = mgr
+        .start_qr_login(QrStartRequest {
+            sign_server_url: Some(format!("http://{addr}/empty-sign")),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(qr_err, DomainError::Protocol(ref m) if m.contains("wtlogin.trans_emp") && m.contains("sec_sign"))
+    );
+    assert_eq!(mgr.pending_session_count().await, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_linux_app_info_alignment_and_dynamic_appinfo_auto_sync() {
+    let linux = BotAppInfo::linux();
+    assert_eq!(linux.current_version, "3.2.35-54395");
+    assert_eq!(linux.app_client_version, 54_395);
+    assert_eq!(linux.sub_app_id, 537_391_511);
+    assert_eq!(linux.app_id, 1_600_001_615);
+    assert_eq!(linux.qua, "V1_LNX_NQ_3.2.35_54395_GW_B");
+    assert_eq!(linux.sso_version, 19);
+
+    let cands = candidate_app_info_urls("http://127.0.0.1:13006/api/sign");
+    assert_eq!(cands[0], "http://127.0.0.1:13006/api/sign/appinfo");
+    assert!(cands.contains(&"http://127.0.0.1:13006/appinfo".to_string()));
+
+    // Verify camelCase/snake_case nested `data` parsing too
+    let nested_camel: Value = serde_json::json!({
+        "code": 0,
+        "data": {
+            "currentVersion": "3.2.99-60001",
+            "appClientVersion": 60001,
+            "sub_app_id": 537999001,
+            "qua": "V1_LNX_NQ_3.2.99_60001_GW_B",
+            "pt_version": "2.1.0",
+            "ssoVersion": 20
+        }
+    });
+    let parsed_ovr = parse_app_info_json(&nested_camel).expect("should parse nested camel/snake");
+    assert_eq!(parsed_ovr.current_version.as_deref(), Some("3.2.99-60001"));
+    assert_eq!(parsed_ovr.app_client_version, Some(60001));
+    assert_eq!(parsed_ovr.sub_app_id, Some(537_999_001));
+
+    // Spin up mock SignServer serving PascalCase `/api/sign/appinfo` + `/api/sign` and verify NtqqClient syncs before fetch_qrcode
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sign_addr = listener.local_addr().unwrap().to_string();
+    let appinfo_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&appinfo_hits);
+
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let hits = Arc::clone(&hits_clone);
+            tokio::spawn(async move {
+                let req = read_full_http_request(&mut stream).await;
+                let first = req.lines().next().unwrap_or("");
+                let body = if first.contains("/api/sign/appinfo") {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    r#"{"Os":"Linux","Kernel":"Linux","VendorOs":"linux","CurrentVersion":"3.2.88-58888","PtVersion":"2.0.0","SsoVersion":19,"PackageName":"com.tencent.qq","WtLoginSdk":"nt.wtlogin.0.0.2","Qua":"V1_LNX_NQ_3.2.88_58888_GW_B","AppId":1600001615,"SubAppId":537888888,"AppClientVersion":58888,"MiscBitmap":32764,"MainSigMap":169742560}"#
+                } else {
+                    r#"{"value":{"sign":"0102030405060708","token":"","extra":""}}"#
+                };
+                let rsp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(rsp.as_bytes()).await;
+            });
+        }
+    });
+
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let msf_addr = spawn_mock_msf_server(
+        MockMsfMode::FullInteractiveLogin,
+        [0u8; 16],
+        Arc::clone(&active_conns),
+    )
+    .await;
+
+    let (ev_tx, _) = tokio::sync::broadcast::channel(16);
+    let client = NtqqClient::new(
+        BotConfig {
+            protocol: Protocols::Linux,
+            sign_url: Some(format!("http://{sign_addr}/api/sign")),
+            msf_endpoint_override: Some(msf_addr),
+            ..BotConfig::default()
+        },
+        BotKeystore::with_device_name(Some("XBot-SyncTest")),
+        ev_tx,
+    );
+
+    let qr = client
+        .fetch_qrcode()
+        .await
+        .expect("QR fetch with synced AppInfo should succeed");
+    assert!(qr.qr_url.contains("live_qr_1"));
+
+    let synced = client.app_info_snapshot().await;
+    assert_eq!(synced.current_version, "3.2.88-58888");
+    assert_eq!(synced.app_client_version, 58_888);
+    assert_eq!(synced.sub_app_id, 537_888_888);
+    assert_eq!(synced.qua, "V1_LNX_NQ_3.2.88_58888_GW_B");
+    assert_eq!(synced.sdk_info.sdk_version, "nt.wtlogin.0.0.2");
+
+    // Subsequent ensure_app_info_synced calls must be no-op (single sync per client)
+    client.ensure_app_info_synced().await;
+    assert_eq!(appinfo_hits.load(Ordering::SeqCst), 1);
+    client.shutdown().await;
+}
+
+#[test]
+fn test_sign_server_token_redaction_and_default_url_resolution() {
+    let secret = "TopSecretBearerToken!987654";
+
+    let settings = QqAdapterSettings {
+        sign_server_url: DEFAULT_LOCAL_SIGN_URL.to_string(),
+        sign_server_token: secret.to_string(),
+        ..Default::default()
+    };
+    let settings_dbg = format!("{settings:?}");
+    assert!(!settings_dbg.contains(secret));
+    assert!(settings_dbg.contains("[REDACTED]"));
+
+    let empty_json = serde_json::to_value(QqAdapterSettings::default()).unwrap();
+    assert!(empty_json.get("signServerToken").is_none());
+    let populated_json = serde_json::to_value(&settings).unwrap();
+    assert_eq!(populated_json["signServerToken"], secret);
+
+    let bot_cfg = BotConfig {
+        sign_url: Some(DEFAULT_LOCAL_SIGN_URL.to_string()),
+        sign_token: Some(secret.to_string()),
+        ..BotConfig::default()
+    };
+    let cfg_dbg = format!("{bot_cfg:?}");
+    assert!(!cfg_dbg.contains(secret));
+    assert!(cfg_dbg.contains("[REDACTED]"));
+
+    let qr_req = QrStartRequest {
+        sign_server_token: Some(secret.to_string()),
+        ..Default::default()
+    };
+    let qr_dbg = format!("{qr_req:?}");
+    assert!(!qr_dbg.contains(secret));
+    assert!(qr_dbg.contains("[REDACTED]"));
+
+    let pw_req = PasswordStartRequest {
+        uin: 10001,
+        password: "PlainPassword!123".to_string(),
+        sign_server_token: Some(secret.to_string()),
+        ..Default::default()
+    };
+    let pw_dbg = format!("{pw_req:?}");
+    assert!(!pw_dbg.contains(secret));
+    assert!(!pw_dbg.contains("PlainPassword!123"));
+    assert!(pw_dbg.contains("[REDACTED]"));
+
+    let provider =
+        DefaultSignProvider::with_token(DEFAULT_LOCAL_SIGN_URL, Some(secret.to_string()));
+    let prov_dbg = format!("{provider:?}");
+    assert!(!prov_dbg.contains(secret));
+    assert!(prov_dbg.contains("[REDACTED]"));
+}
+
+#[tokio::test]
+#[ignore = "requires running local ntqq-sign container on 127.0.0.1:13006 and outbound internet to Tencent MSF"]
+async fn test_live_local_ntqq_sign_and_tencent_msf_qr_login() {
+    let provider = DefaultSignProvider::from_config_or_env(None, None);
+    println!("Live SignServer URL: {}", provider.url());
+
+    let app_ovr = provider
+        .fetch_app_info()
+        .await
+        .expect("local ntqq-sign /appinfo should return valid BotAppInfoOverride");
+    println!("Live /appinfo override: {app_ovr:?}");
+    assert!(
+        app_ovr
+            .current_version
+            .as_deref()
+            .is_some_and(|v| !v.is_empty())
+    );
+    assert!(app_ovr.app_client_version.is_some_and(|v| v > 0));
+    assert!(app_ovr.sub_app_id.is_some_and(|v| v > 0));
+
+    let sec = provider
+        .get_sec_sign(0, "wtlogin.trans_emp", 1, &[0x01, 0x02, 0x03, 0x04])
+        .await
+        .expect("wtlogin.trans_emp live signing must succeed")
+        .expect("wtlogin.trans_emp must produce SsoSecureInfo");
+    let sign_bytes = sec
+        .sec_sign
+        .as_ref()
+        .expect("sec_sign bytes must be present");
+    assert!(!sign_bytes.is_empty(), "sec_sign must be non-empty");
+    println!(
+        "Live wtlogin.trans_emp sec_sign ({} bytes): {}",
+        sign_bytes.len(),
+        hex::encode_upper(sign_bytes)
+    );
+
+    let dir = temp_test_dir("live_qr_smoke");
+    let mgr = QqLoginManager::new(&dir);
+    let res = mgr
+        .start_qr_login(QrStartRequest::default())
+        .await
+        .expect("live start_qr_login against ntqq-sign + Tencent MSF must succeed");
+
+    println!(
+        "Live QR Login Session: session_id={}, qr_url={}, svg_len={}, expires_in={}",
+        res.session_id,
+        res.qr_url,
+        res.qr_svg.len(),
+        res.expires_in
+    );
+    assert!(!res.session_id.is_empty());
+    assert!(res.qr_url.starts_with("https://"));
+    assert!(res.qr_svg.contains("<svg"));
+    assert_eq!(res.expires_in, 120);
+
+    let poll = mgr
+        .poll_qr_login(&res.session_id)
+        .await
+        .expect("live poll_qr_login TransEmp12 must succeed");
+    println!("Live QR initial poll state: {}", poll.state);
+    assert_eq!(poll.state, "waitingForScan");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
