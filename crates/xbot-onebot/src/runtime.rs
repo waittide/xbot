@@ -48,6 +48,7 @@ impl OneBotRuntime {
         debug_tx: broadcast::Sender<DebugWireFrame>,
     ) -> Arc<Self> {
         let converter = Arc::new(EventConverter::new(Arc::clone(&store)));
+        converter.set_history_sync_enabled(initial_config.history_sync.enabled);
         let (event_tx, _) = broadcast::channel(512);
         let (shutdown_tx, _) = broadcast::channel(4);
 
@@ -232,6 +233,8 @@ impl OneBotRuntime {
     }
 
     pub async fn apply_config(self: &Arc<Self>, new_cfg: OneBotConfig) -> Vec<String> {
+        self.converter
+            .set_history_sync_enabled(new_cfg.history_sync.enabled);
         *self.config.write().await = new_cfg.clone();
         self.adapters.reload(self, &new_cfg).await
     }

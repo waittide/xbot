@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
@@ -15,6 +16,7 @@ use crate::types::OneBotSender;
 pub struct EventConverter {
     store: Arc<dyn MessageStorePort>,
     self_sent_dedup: DashMap<String, Instant>,
+    pub history_sync_enabled: AtomicBool,
 }
 
 impl EventConverter {
@@ -22,7 +24,12 @@ impl EventConverter {
         Self {
             store,
             self_sent_dedup: DashMap::new(),
+            history_sync_enabled: AtomicBool::new(true),
         }
+    }
+
+    pub fn set_history_sync_enabled(&self, enabled: bool) {
+        self.history_sync_enabled.store(enabled, Ordering::Relaxed);
     }
 
     fn prune_dedup(&self) {
@@ -115,25 +122,27 @@ impl EventConverter {
             })
         };
 
-        let _ = self.store.save_message(&StoredMessage {
-            message_id: msg_id,
-            is_group,
-            session_id,
-            sender_id: self_id,
-            sender: SenderSnapshot {
-                user_id: self_id,
-                nickname: self_nick.to_string(),
-                card: ob_sender.card,
-                role: ob_sender.role,
-                level: None,
-            },
-            sequence: seq,
-            client_sequence: client_seq,
-            random,
-            timestamp,
-            elements: elements.to_vec(),
-            event_json: event_json.clone(),
-        });
+        if self.history_sync_enabled.load(Ordering::Relaxed) {
+            let _ = self.store.save_message(&StoredMessage {
+                message_id: msg_id,
+                is_group,
+                session_id,
+                sender_id: self_id,
+                sender: SenderSnapshot {
+                    user_id: self_id,
+                    nickname: self_nick.to_string(),
+                    card: ob_sender.card,
+                    role: ob_sender.role,
+                    level: None,
+                },
+                sequence: seq,
+                client_sequence: client_seq,
+                random,
+                timestamp,
+                elements: elements.to_vec(),
+                event_json: event_json.clone(),
+            });
+        }
 
         (msg_id, event_json)
     }
@@ -393,31 +402,33 @@ impl EventConverter {
             return None;
         }
 
-        for el in &inc.elements {
-            match el {
-                MessageElement::Image { file, url, .. } => {
-                    let _ = self.store.save_media(&MediaIndexEntry {
-                        media_type: "image".to_string(),
-                        file_key: file.clone(),
-                        file_uuid: String::new(),
-                        file_name: file.clone(),
-                        file_size: 0,
-                        url: url.clone(),
-                        local_path: String::new(),
-                    });
+        if self.history_sync_enabled.load(Ordering::Relaxed) {
+            for el in &inc.elements {
+                match el {
+                    MessageElement::Image { file, url, .. } => {
+                        let _ = self.store.save_media(&MediaIndexEntry {
+                            media_type: "image".to_string(),
+                            file_key: file.clone(),
+                            file_uuid: String::new(),
+                            file_name: file.clone(),
+                            file_size: 0,
+                            url: url.clone(),
+                            local_path: String::new(),
+                        });
+                    }
+                    MessageElement::Record { file, url } => {
+                        let _ = self.store.save_media(&MediaIndexEntry {
+                            media_type: "record".to_string(),
+                            file_key: file.clone(),
+                            file_uuid: String::new(),
+                            file_name: file.clone(),
+                            file_size: 0,
+                            url: url.clone(),
+                            local_path: String::new(),
+                        });
+                    }
+                    _ => {}
                 }
-                MessageElement::Record { file, url } => {
-                    let _ = self.store.save_media(&MediaIndexEntry {
-                        media_type: "record".to_string(),
-                        file_key: file.clone(),
-                        file_uuid: String::new(),
-                        file_name: file.clone(),
-                        file_size: 0,
-                        url: url.clone(),
-                        local_path: String::new(),
-                    });
-                }
-                _ => {}
             }
         }
 
@@ -499,25 +510,27 @@ impl EventConverter {
             })
         };
 
-        let _ = self.store.save_message(&StoredMessage {
-            message_id: msg_id,
-            is_group: inc.is_group,
-            session_id,
-            sender_id: inc.sender_id,
-            sender: SenderSnapshot {
-                user_id: inc.sender_id,
-                nickname: inc.sender_name.clone(),
-                card: ob_sender.card,
-                role: ob_sender.role,
-                level: ob_sender.level,
-            },
-            sequence: seq,
-            client_sequence: inc.client_sequence,
-            random: inc.random,
-            timestamp: inc.time,
-            elements: inc.elements.clone(),
-            event_json: event_json.clone(),
-        });
+        if self.history_sync_enabled.load(Ordering::Relaxed) {
+            let _ = self.store.save_message(&StoredMessage {
+                message_id: msg_id,
+                is_group: inc.is_group,
+                session_id,
+                sender_id: inc.sender_id,
+                sender: SenderSnapshot {
+                    user_id: inc.sender_id,
+                    nickname: inc.sender_name.clone(),
+                    card: ob_sender.card,
+                    role: ob_sender.role,
+                    level: ob_sender.level,
+                },
+                sequence: seq,
+                client_sequence: inc.client_sequence,
+                random: inc.random,
+                timestamp: inc.time,
+                elements: inc.elements.clone(),
+                event_json: event_json.clone(),
+            });
+        }
 
         Some(event_json)
     }

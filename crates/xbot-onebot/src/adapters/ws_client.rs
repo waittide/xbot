@@ -4,10 +4,11 @@ use std::time::Duration;
 use dashmap::DashMap;
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{broadcast, mpsc};
-use tokio_tungstenite::connect_async;
+use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::adapters::now_unix_ms;
 use crate::adapters::ws_server::process_ws_api_text;
@@ -72,9 +73,13 @@ pub fn spawn_ws_client_worker(
                 headers.insert("Authorization", hv);
             }
 
+            let ws_cfg = WebSocketConfig::default()
+                .max_message_size(Some(cfg.max_payload_bytes))
+                .max_frame_size(Some(cfg.max_payload_bytes));
+
             let conn_res = tokio::select! {
                 _ = shutdown.recv() => break,
-                r = connect_async(req) => r,
+                r = connect_async_with_config(req, Some(ws_cfg), false) => r,
             };
 
             match conn_res {
