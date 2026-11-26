@@ -2,21 +2,17 @@
 import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
+  AlertTriangle,
+  Bot,
   LayoutDashboard,
-  Users,
-  Network,
-  ScrollText,
-  TerminalSquare,
-  Settings,
-  Sun,
-  Moon,
   LogOut,
   Menu,
+  Moon,
+  Network,
   PanelLeftClose,
-  Plus,
-  X,
-  Bot,
-  AlertTriangle,
+  Settings,
+  Sun,
+  TerminalSquare,
 } from 'lucide-vue-next'
 import { apiFetch } from '../api/client'
 import { appStore, pushToast, saveAppearance, setAuthSession } from '../stores/app'
@@ -24,23 +20,25 @@ import { appStore, pushToast, saveAppearance, setAuthSession } from '../stores/a
 const route = useRoute()
 const router = useRouter()
 
-const mobileDrawerOpen = ref(false)
 const scrolled = ref(false)
 
 const isDrawerExpanded = computed(() => appStore.appearance.sidebarPinned)
 
 const navItems = [
-  { to: '/', name: 'overview', label: '总览', shortLabel: '总览', icon: LayoutDashboard },
-  { to: '/accounts', name: 'accounts', label: '机器人实例', shortLabel: '实例', icon: Users },
-  { to: '/config', name: 'config', label: 'OneBot 网关', shortLabel: '网关', icon: Network },
-  { to: '/logs', name: 'logs', label: '实时日志', shortLabel: '日志', icon: ScrollText },
-  { to: '/debug', name: 'debug', label: '调试控制台', shortLabel: '调试', icon: TerminalSquare },
-  { to: '/settings', name: 'settings', label: '系统设置', shortLabel: '设置', icon: Settings },
+  { to: '/', name: 'overview', label: '总览', icon: LayoutDashboard },
+  { to: '/accounts', name: 'accounts', label: '实例', icon: Bot },
+  { to: '/config', name: 'config', label: '网关', icon: Network },
+  { to: '/debug', name: 'debug', label: '调试', icon: TerminalSquare },
+  { to: '/settings', name: 'settings', label: '设置', icon: Settings },
 ]
 
 const onlineCount = computed(
   () => appStore.accounts.filter((a) => a.status === 'online').length,
 )
+
+function isActive(path: string): boolean {
+  return route.path === path
+}
 
 function onMainScroll(ev: Event) {
   const el = ev.target as HTMLElement
@@ -63,38 +61,35 @@ async function handleLogout() {
     // ignore
   }
   setAuthSession('')
-  pushToast('已安全退出登录', 'info')
+  pushToast('已退出登录', 'info')
   await router.push('/login')
 }
 </script>
 
 <template>
   <div class="h-dvh flex flex-col md:flex-row bg-md-surface-container text-md-on-surface overflow-hidden">
-    <!-- Desktop MD3 Navigation Rail (80px) or Standard Navigation Drawer (264px) -->
+    <!-- Desktop MD3 Navigation Rail (76px) / Standard Navigation Drawer (216px) -->
     <aside
-      class="hidden md:flex flex-col shrink-0 select-none transition-[width] duration-250 ease-[cubic-bezier(0.2,0,0,1)] py-3"
-      :class="isDrawerExpanded ? 'w-66 px-3' : 'w-20 items-center px-2'"
+      class="hidden md:flex flex-col shrink-0 select-none transition-[width] duration-200 ease-[cubic-bezier(0.2,0,0,1)] py-3"
+      :class="isDrawerExpanded ? 'w-54 px-3' : 'w-19 items-center px-2'"
     >
       <div
-        class="flex items-center h-14 mb-2"
+        class="flex items-center h-12 mb-3"
         :class="isDrawerExpanded ? 'justify-between px-2 w-full' : 'justify-center'"
       >
-        <div v-if="isDrawerExpanded" class="flex items-center gap-3 min-w-0">
+        <div v-if="isDrawerExpanded" class="flex items-center gap-2.5 min-w-0">
           <div
-            class="w-9 h-9 rounded-xl bg-md-primary text-md-on-primary flex items-center justify-center shrink-0"
+            class="w-8 h-8 rounded-xl bg-md-primary text-md-on-primary flex items-center justify-center shrink-0"
           >
-            <Bot class="w-5 h-5" />
+            <Bot class="w-4.5 h-4.5" />
           </div>
-          <div class="truncate">
-            <div class="md-title-medium truncate">XBot</div>
-            <div class="md-label-small text-md-on-surface-variant">OneBot v11 · DDD</div>
-          </div>
+          <span class="md-title truncate">XBot</span>
         </div>
 
         <button
           type="button"
           class="md-icon-btn"
-          :title="isDrawerExpanded ? '收起为导航栏 (Navigation Rail)' : '展开导航抽屉 (Navigation Drawer)'"
+          :title="isDrawerExpanded ? '收起导航栏' : '展开导航栏'"
           @click="toggleDrawer"
         >
           <PanelLeftClose v-if="isDrawerExpanded" class="w-5 h-5" />
@@ -102,22 +97,7 @@ async function handleLogout() {
         </button>
       </div>
 
-      <!-- MD3 Primary FAB / Extended FAB -->
-      <div class="mb-4" :class="isDrawerExpanded ? 'px-1 w-full' : ''">
-        <button
-          type="button"
-          class="md-fab"
-          :class="isDrawerExpanded ? 'w-full px-5 justify-start' : 'w-14'"
-          title="添加多协议机器人实例"
-          @click="router.push('/accounts')"
-        >
-          <Plus class="w-5 h-5 shrink-0" />
-          <span v-if="isDrawerExpanded" class="truncate">新建机器人</span>
-        </button>
-      </div>
-
-      <!-- MD3 Navigation Destinations -->
-      <nav class="flex-1 flex flex-col gap-1.5 w-full overflow-y-auto">
+      <nav class="flex-1 flex flex-col gap-1 w-full overflow-y-auto">
         <RouterLink
           v-for="item in navItems"
           :key="item.to"
@@ -125,20 +105,20 @@ async function handleLogout() {
           :class="
             isDrawerExpanded
               ? [
-                  'h-13 px-4 rounded-full flex items-center gap-3 md-label-large transition-colors',
-                  route.path === item.to
+                  'h-11 px-3.5 rounded-full flex items-center gap-3 md-label transition-colors',
+                  isActive(item.to)
                     ? 'bg-md-secondary-container text-md-on-secondary-container'
                     : 'text-md-on-surface-variant hover:bg-md-on-surface/8 hover:text-md-on-surface',
                 ]
-              : 'group flex flex-col items-center gap-1 py-1 text-center'
+              : 'group flex flex-col items-center gap-1 py-1.5 text-center'
           "
         >
           <template v-if="isDrawerExpanded">
             <component :is="item.icon" class="w-5 h-5 shrink-0" />
-            <span class="truncate flex-1">{{ item.label }}</span>
+            <span class="truncate flex-1 text-left">{{ item.label }}</span>
             <span
               v-if="item.name === 'accounts' && onlineCount > 0"
-              class="px-2 py-0.5 rounded-full md-label-small tabular-nums bg-md-primary text-md-on-primary"
+              class="md-badge md-badge-tonal tabular-nums"
             >
               {{ onlineCount }}
             </span>
@@ -148,7 +128,7 @@ async function handleLogout() {
             <div
               class="relative w-14 h-8 rounded-full flex items-center justify-center transition-colors"
               :class="
-                route.path === item.to
+                isActive(item.to)
                   ? 'bg-md-secondary-container text-md-on-secondary-container'
                   : 'text-md-on-surface-variant group-hover:bg-md-on-surface/8 group-hover:text-md-on-surface'
               "
@@ -156,141 +136,63 @@ async function handleLogout() {
               <component :is="item.icon" class="w-5 h-5" />
               <span
                 v-if="item.name === 'accounts' && onlineCount > 0"
-                class="absolute -top-1 right-1.5 min-w-4 h-4 px-1 rounded-full bg-md-primary text-md-on-primary text-[10px] font-bold flex items-center justify-center tabular-nums"
+                class="absolute -top-1 right-1 min-w-4 h-4 px-1 rounded-full bg-md-primary text-md-on-primary text-[10px] font-semibold flex items-center justify-center tabular-nums"
               >
                 {{ onlineCount }}
               </span>
             </div>
             <span
-              class="md-label-medium transition-colors"
+              class="text-xs transition-colors"
               :class="
-                route.path === item.to
-                  ? 'text-md-on-surface font-semibold'
+                isActive(item.to)
+                  ? 'text-md-on-surface font-medium'
                   : 'text-md-on-surface-variant'
               "
             >
-              {{ item.shortLabel }}
+              {{ item.label }}
             </span>
           </template>
         </RouterLink>
       </nav>
-
-      <div
-        v-if="isDrawerExpanded"
-        class="mt-2 pt-3 px-4 border-t border-md-outline-variant/60 flex items-center justify-between md-body-small text-md-on-surface-variant"
-      >
-        <span>XBot Hexagonal Core</span>
-        <span class="font-mono tabular-nums">v0.1.0</span>
-      </div>
     </aside>
 
-    <!-- Mobile Modal Navigation Drawer -->
+    <!-- Main MD3 Tonal Surface Sheet (Borderless) -->
     <div
-      v-if="mobileDrawerOpen"
-      class="fixed inset-0 z-40 bg-black/42 flex md:hidden"
-      @click="mobileDrawerOpen = false"
-    >
-      <aside
-        class="w-72 h-full bg-md-surface-container-low rounded-r-[28px] p-4 flex flex-col gap-2 shadow-[var(--md-elevation-3)]"
-        @click.stop
-      >
-        <div class="flex items-center justify-between px-2 h-12 mb-1">
-          <div class="flex items-center gap-2.5">
-            <div class="w-8 h-8 rounded-xl bg-md-primary text-md-on-primary flex items-center justify-center">
-              <Bot class="w-4.5 h-4.5" />
-            </div>
-            <span class="md-title-medium">XBot</span>
-          </div>
-          <button type="button" class="md-icon-btn" @click="mobileDrawerOpen = false">
-            <X class="w-5 h-5" />
-          </button>
-        </div>
-
-        <RouterLink
-          v-for="item in navItems"
-          :key="item.to"
-          :to="item.to"
-          class="h-13 px-4 rounded-full flex items-center gap-3 md-label-large"
-          :class="
-            route.path === item.to
-              ? 'bg-md-secondary-container text-md-on-secondary-container'
-              : 'text-md-on-surface-variant hover:bg-md-on-surface/8'
-          "
-          @click="mobileDrawerOpen = false"
-        >
-          <component :is="item.icon" class="w-5 h-5" />
-          <span>{{ item.label }}</span>
-        </RouterLink>
-      </aside>
-    </div>
-
-    <!-- Main MD3 Surface Sheet -->
-    <div
-      class="flex-1 flex flex-col min-w-0 bg-md-surface md:my-2 md:mr-2 md:rounded-[28px] overflow-hidden border border-md-outline-variant/40"
+      class="flex-1 flex flex-col min-w-0 bg-md-surface md:my-2 md:mr-2 md:rounded-[24px] overflow-hidden"
     >
       <header
-        class="h-16 shrink-0 px-4 md:px-6 flex items-center justify-between transition-colors duration-200"
-        :class="
-          scrolled
-            ? 'bg-md-surface-container border-b border-md-outline-variant/50'
-            : 'bg-md-surface'
-        "
+        class="h-14 shrink-0 px-4 md:px-6 flex items-center justify-between transition-colors duration-150"
+        :class="scrolled ? 'bg-md-surface-container-low' : 'bg-md-surface'"
       >
-        <div class="flex items-center gap-3 min-w-0">
-          <button
-            type="button"
-            class="md:hidden md-icon-btn"
-            title="打开菜单"
-            @click="mobileDrawerOpen = true"
-          >
-            <Menu class="w-5 h-5" />
-          </button>
-          <div class="truncate">
-            <h1 class="md-title-large truncate">
-              {{ (route.meta.title as string) || 'XBot 控制台' }}
-            </h1>
-            <p class="md-body-small text-md-on-surface-variant truncate hidden sm:block">
-              {{ (route.meta.subtitle as string) || '' }}
-            </p>
-          </div>
-        </div>
+        <h1 class="md-title-lg truncate">
+          {{ (route.meta.title as string) || 'XBot' }}
+        </h1>
 
-        <div class="flex items-center gap-2">
+        <div class="flex items-center gap-1.5">
           <RouterLink
             v-if="appStore.mustChangePassword"
             to="/settings"
-            class="hidden sm:inline-flex items-center gap-1.5 h-8 px-3 rounded-lg md-label-medium bg-md-tertiary-container text-md-on-tertiary-container"
+            class="md-badge md-badge-warn"
           >
             <AlertTriangle class="w-3.5 h-3.5" />
-            <span>请修改初始密码</span>
+            <span>修改初始密码</span>
           </RouterLink>
 
-          <div
-            class="inline-flex items-center gap-2 h-8 px-3 rounded-lg border border-md-outline-variant bg-md-surface-container-low md-label-medium"
+          <!-- Calm UI: only surface status indicator when degraded/disconnected -->
+          <span
+            v-if="appStore.sseStatus !== 'connected'"
+            class="md-badge"
+            :class="
+              appStore.sseStatus === 'reconnecting' ? 'md-badge-warn' : 'md-badge-error'
+            "
           >
-            <span
-              class="w-2 h-2 rounded-full"
-              :class="{
-                'bg-emerald-500 animate-pulse': appStore.sseStatus === 'connected',
-                'bg-amber-500 animate-pulse': appStore.sseStatus === 'reconnecting',
-                'bg-rose-500': appStore.sseStatus === 'disconnected',
-              }"
-            />
-            <span class="text-md-on-surface-variant">
-              {{
-                appStore.sseStatus === 'connected'
-                  ? '实时同步'
-                  : appStore.sseStatus === 'reconnecting'
-                    ? '重连中'
-                    : '离线'
-              }}
-            </span>
-          </div>
+            {{ appStore.sseStatus === 'reconnecting' ? '同步重连中' : '同步已断开' }}
+          </span>
 
           <button
             type="button"
             class="md-icon-btn"
-            title="切换浅色 / 深色模式"
+            title="切换深浅色"
             @click="toggleDark"
           >
             <Sun v-if="appStore.isDark" class="w-5 h-5" />
@@ -299,7 +201,7 @@ async function handleLogout() {
 
           <button
             type="button"
-            class="md-icon-btn hover:!text-md-error"
+            class="md-icon-btn hover:text-md-error"
             title="退出登录"
             @click="handleLogout"
           >
@@ -309,42 +211,44 @@ async function handleLogout() {
       </header>
 
       <main
-        class="flex-1 overflow-y-auto px-4 md:px-6 pb-6 pt-2"
+        class="flex-1 overflow-y-auto px-4 md:px-6 pb-6 pt-1"
         @scroll.passive="onMainScroll"
       >
-        <slot />
+        <div class="max-w-6xl mx-auto">
+          <slot />
+        </div>
       </main>
     </div>
 
-    <!-- Mobile MD3 Bottom Navigation Bar -->
+    <!-- Mobile MD3 Bottom Navigation Bar (5 Destinations) -->
     <nav
-      class="md:hidden h-20 shrink-0 bg-md-surface-container border-t border-md-outline-variant/50 grid grid-cols-6 items-center px-1 select-none"
+      class="md:hidden h-16 shrink-0 bg-md-surface-container grid grid-cols-5 items-center px-1 select-none"
     >
       <RouterLink
         v-for="item in navItems"
         :key="item.to"
         :to="item.to"
-        class="flex flex-col items-center justify-center gap-1 py-1"
+        class="flex flex-col items-center justify-center gap-0.5 py-1"
       >
         <div
-          class="w-12 h-8 rounded-full flex items-center justify-center transition-colors"
+          class="w-14 h-7 rounded-full flex items-center justify-center transition-colors"
           :class="
-            route.path === item.to
+            isActive(item.to)
               ? 'bg-md-secondary-container text-md-on-secondary-container'
               : 'text-md-on-surface-variant'
           "
         >
-          <component :is="item.icon" class="w-5 h-5" />
+          <component :is="item.icon" class="w-4.5 h-4.5" />
         </div>
         <span
-          class="text-[11px] font-medium truncate max-w-full"
+          class="text-[11px] truncate max-w-full"
           :class="
-            route.path === item.to
-              ? 'text-md-on-surface font-semibold'
+            isActive(item.to)
+              ? 'text-md-on-surface font-medium'
               : 'text-md-on-surface-variant'
           "
         >
-          {{ item.shortLabel }}
+          {{ item.label }}
         </span>
       </RouterLink>
     </nav>

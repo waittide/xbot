@@ -26,7 +26,6 @@ export const appStore = reactive({
   protocols: [] as ProtocolDescriptor[],
   accounts: [] as AccountSummary[],
   connections: [] as ConnectionSummary[],
-  selectedDebugAction: '',
   appearance: {
     mode: 'system',
     accent: '#0b57d0',
@@ -39,6 +38,7 @@ export const appStore = reactive({
 let toastIdSeq = 1
 let stateSub: SseSubscription | null = null
 let mediaQueryBound = false
+let initialLoadPromise: Promise<void> | null = null
 
 export function pushToast(
   text: string,
@@ -47,9 +47,8 @@ export function pushToast(
   const id = toastIdSeq++
   appStore.toasts.push({ id, text, kind })
   window.setTimeout(() => {
-    const idx = appStore.toasts.findIndex((t) => t.id === id)
-    if (idx !== -1) appStore.toasts.splice(idx, 1)
-  }, 3600)
+    dismissToast(id)
+  }, 3200)
 }
 
 export function dismissToast(id: number): void {
@@ -141,26 +140,22 @@ export function applyAppearanceToDom(app: UiAppearance): void {
         '--md-sys-color-on-error': '#601410',
         '--md-sys-color-error-container': '#8c1d18',
         '--md-sys-color-on-error-container': '#f9dedc',
-        '--md-sys-color-surface': isOled ? '#000000' : tone(0.155, 0.007, h),
-        '--md-sys-color-surface-dim': isOled ? '#000000' : tone(0.14, 0.007, h),
-        '--md-sys-color-surface-bright': tone(0.28, 0.01, h),
-        '--md-sys-color-surface-container-lowest': isOled
-          ? '#000000'
-          : tone(0.12, 0.006, h),
-        '--md-sys-color-surface-container-low': isOled
-          ? tone(0.145, 0.007, h)
-          : tone(0.19, 0.008, h),
-        '--md-sys-color-surface-container': isOled
-          ? tone(0.18, 0.009, h)
-          : tone(0.218, 0.01, h),
-        '--md-sys-color-surface-container-high': isOled
-          ? tone(0.22, 0.011, h)
-          : tone(0.255, 0.012, h),
-        '--md-sys-color-surface-container-highest': isOled
-          ? tone(0.26, 0.013, h)
-          : tone(0.295, 0.014, h),
-        '--md-sys-color-on-surface': tone(0.92, 0.007, h),
-        '--md-sys-color-surface-variant': tone(0.31, 0.018, h),
+        '--md-sys-color-ok': tone(0.8, 0.11, 148),
+        '--md-sys-color-ok-container': tone(0.31, 0.08, 148),
+        '--md-sys-color-on-ok-container': tone(0.91, 0.06, 148),
+        '--md-sys-color-warn': tone(0.82, 0.12, 78),
+        '--md-sys-color-warn-container': tone(0.34, 0.08, 78),
+        '--md-sys-color-on-warn-container': tone(0.91, 0.06, 78),
+        '--md-sys-color-surface': isOled ? '#000000' : tone(0.16, 0.008, h),
+        '--md-sys-color-surface-dim': isOled ? '#000000' : tone(0.14, 0.008, h),
+        '--md-sys-color-surface-bright': tone(0.28, 0.012, h),
+        '--md-sys-color-surface-container-lowest': isOled ? '#000000' : tone(0.12, 0.006, h),
+        '--md-sys-color-surface-container-low': isOled ? tone(0.15, 0.008, h) : tone(0.19, 0.01, h),
+        '--md-sys-color-surface-container': isOled ? tone(0.18, 0.01, h) : tone(0.215, 0.011, h),
+        '--md-sys-color-surface-container-high': tone(0.26, 0.013, h),
+        '--md-sys-color-surface-container-highest': tone(0.31, 0.015, h),
+        '--md-sys-color-on-surface': tone(0.91, 0.008, h),
+        '--md-sys-color-surface-variant': tone(0.33, 0.018, h),
         '--md-sys-color-on-surface-variant': tone(0.79, 0.016, h),
         '--md-sys-color-outline': tone(0.61, 0.016, h),
         '--md-sys-color-outline-variant': tone(0.34, 0.016, h),
@@ -185,6 +180,12 @@ export function applyAppearanceToDom(app: UiAppearance): void {
         '--md-sys-color-on-error': '#ffffff',
         '--md-sys-color-error-container': '#f9dedc',
         '--md-sys-color-on-error-container': '#410e0b',
+        '--md-sys-color-ok': tone(0.46, 0.13, 148),
+        '--md-sys-color-ok-container': tone(0.92, 0.055, 148),
+        '--md-sys-color-on-ok-container': tone(0.24, 0.075, 148),
+        '--md-sys-color-warn': tone(0.48, 0.13, 78),
+        '--md-sys-color-warn-container': tone(0.92, 0.065, 78),
+        '--md-sys-color-on-warn-container': tone(0.26, 0.07, 78),
         '--md-sys-color-surface': tone(0.985, 0.005, h),
         '--md-sys-color-surface-dim': tone(0.88, 0.008, h),
         '--md-sys-color-surface-bright': tone(0.988, 0.004, h),
@@ -253,6 +254,17 @@ export async function refreshAccountsAndConnections(): Promise<void> {
   appStore.connections = connRes.list || []
 }
 
+export function ensureAccountsLoaded(): Promise<void> {
+  if (!appStore.token) return Promise.resolve()
+  if (appStore.protocols.length > 0) return Promise.resolve()
+  if (!initialLoadPromise) {
+    initialLoadPromise = refreshAccountsAndConnections().finally(() => {
+      initialLoadPromise = null
+    })
+  }
+  return initialLoadPromise
+}
+
 export function startRealtimeStateStream(): void {
   stopRealtimeStateStream()
   if (!appStore.token) return
@@ -282,10 +294,12 @@ export function setAuthSession(token: string, mustChange = false): void {
   appStore.token = token
   appStore.mustChangePassword = mustChange
   setStoredToken(token)
+  initialLoadPromise = null
   if (token) {
     startRealtimeStateStream()
   } else {
     stopRealtimeStateStream()
+    appStore.protocols = []
     appStore.accounts = []
     appStore.connections = []
   }

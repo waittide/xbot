@@ -7,8 +7,8 @@ import { setUnauthorizedHook } from './api/client'
 import {
   appStore,
   dismissToast,
+  ensureAccountsLoaded,
   loadPublicAppearance,
-  refreshAccountsAndConnections,
   refreshAuthState,
   setAuthSession,
   startRealtimeStateStream,
@@ -29,7 +29,7 @@ onMounted(async () => {
   if (appStore.token) {
     startRealtimeStateStream()
     void refreshAuthState().catch(() => {})
-    void refreshAccountsAndConnections().catch(() => {})
+    void ensureAccountsLoaded().catch(() => {})
   }
 })
 </script>
@@ -40,14 +40,14 @@ onMounted(async () => {
     <RouterView />
   </AppLayout>
 
-  <!-- Google MD3 Snackbar Stack -->
+  <!-- MD3 Snackbar Stack -->
   <div
-    class="fixed bottom-24 md:bottom-6 right-4 md:right-6 z-50 flex flex-col gap-2.5 max-w-sm w-[calc(100vw-2rem)] sm:w-auto pointer-events-none"
+    class="fixed bottom-20 md:bottom-5 right-4 md:right-5 z-50 flex flex-col gap-2 max-w-sm w-[calc(100vw-2rem)] sm:w-auto pointer-events-none"
   >
     <div
       v-for="t in appStore.toasts"
       :key="t.id"
-      class="pointer-events-auto min-h-12 pl-4 pr-2 py-2 rounded-lg shadow-[var(--md-elevation-3)] flex items-center justify-between gap-3 md-body-medium transition-all"
+      class="pointer-events-auto min-h-11 pl-4 pr-2 py-2 rounded-lg shadow-[var(--md-elevation-3)] flex items-center justify-between gap-3 md-body transition-all"
       :class="
         t.kind === 'error'
           ? 'bg-md-error-container text-md-on-error-container'

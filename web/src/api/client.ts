@@ -45,9 +45,31 @@ export async function apiFetch<T>(
   }
 
   const text = await resp.text()
-  const data = text ? JSON.parse(text) : {}
+  let data: Record<string, unknown> = {}
+  if (text) {
+    try {
+      const parsed: unknown = JSON.parse(text)
+      if (parsed && typeof parsed === 'object') {
+        data = parsed as Record<string, unknown>
+      }
+    } catch {
+      if (!resp.ok) {
+        const snippet = text.trim().slice(0, 120)
+        throw new Error(
+          snippet
+            ? `请求失败 (HTTP ${resp.status}): ${snippet}`
+            : `请求失败 (HTTP ${resp.status})`,
+        )
+      }
+      throw new Error(`服务端返回了非 JSON 响应 (HTTP ${resp.status})`)
+    }
+  }
   if (!resp.ok) {
-    throw new Error(data.message || `请求失败 (HTTP ${resp.status})`)
+    const msg =
+      typeof data.message === 'string' && data.message
+        ? data.message
+        : `请求失败 (HTTP ${resp.status})`
+    throw new Error(msg)
   }
   return data as T
 }

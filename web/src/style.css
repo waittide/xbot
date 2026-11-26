@@ -1,10 +1,12 @@
 @import "tailwindcss";
 
 /* ==========================================================================
-   Google Material Design 3 (Material You) Baseline & Dynamic Tokens
+   Google Material Design 3 — Minimalist Tonal System
    ========================================================================== */
 
 :root {
+  color-scheme: light;
+
   --md-sys-color-primary: #0b57d0;
   --md-sys-color-on-primary: #ffffff;
   --md-sys-color-primary-container: #d3e3fd;
@@ -24,6 +26,14 @@
   --md-sys-color-on-error: #ffffff;
   --md-sys-color-error-container: #f9dedc;
   --md-sys-color-on-error-container: #410e0b;
+
+  --md-sys-color-ok: #146c2e;
+  --md-sys-color-ok-container: #c4eed0;
+  --md-sys-color-on-ok-container: #072711;
+
+  --md-sys-color-warn: #855300;
+  --md-sys-color-warn-container: #ffdf99;
+  --md-sys-color-on-warn-container: #261900;
 
   --md-sys-color-surface: #f8f9fc;
   --md-sys-color-surface-dim: #d8dae0;
@@ -45,26 +55,22 @@
   --md-sys-color-inverse-primary: #a8c7fa;
 
   --md-elevation-1:
-    0 1px 2px 0 rgb(0 0 0 / 0.14),
-    0 1px 3px 1px rgb(0 0 0 / 0.08);
-  --md-elevation-2:
-    0 1px 2px 0 rgb(0 0 0 / 0.16),
-    0 2px 6px 2px rgb(0 0 0 / 0.1);
+    0 1px 2px 0 rgb(0 0 0 / 0.1),
+    0 1px 3px 1px rgb(0 0 0 / 0.06);
   --md-elevation-3:
     0 4px 8px 3px rgb(0 0 0 / 0.12),
-    0 1px 3px 0 rgb(0 0 0 / 0.18);
+    0 1px 3px 0 rgb(0 0 0 / 0.16);
 }
 
 html.dark {
+  color-scheme: dark;
+
   --md-elevation-1:
     0 1px 3px 1px rgb(0 0 0 / 0.35),
-    0 1px 2px 0 rgb(0 0 0 / 0.5);
-  --md-elevation-2:
-    0 2px 6px 2px rgb(0 0 0 / 0.38),
-    0 1px 2px 0 rgb(0 0 0 / 0.55);
+    0 1px 2px 0 rgb(0 0 0 / 0.45);
   --md-elevation-3:
-    0 4px 8px 3px rgb(0 0 0 / 0.42),
-    0 1px 3px 0 rgb(0 0 0 / 0.6);
+    0 4px 10px 3px rgb(0 0 0 / 0.42),
+    0 1px 3px 0 rgb(0 0 0 / 0.55);
 }
 
 @theme inline {
@@ -88,6 +94,13 @@ html.dark {
   --color-md-error-container: var(--md-sys-color-error-container);
   --color-md-on-error-container: var(--md-sys-color-on-error-container);
 
+  --color-md-ok: var(--md-sys-color-ok);
+  --color-md-ok-container: var(--md-sys-color-ok-container);
+  --color-md-on-ok-container: var(--md-sys-color-on-ok-container);
+  --color-md-warn: var(--md-sys-color-warn);
+  --color-md-warn-container: var(--md-sys-color-warn-container);
+  --color-md-on-warn-container: var(--md-sys-color-on-warn-container);
+
   --color-md-surface: var(--md-sys-color-surface);
   --color-md-surface-dim: var(--md-sys-color-surface-dim);
   --color-md-surface-bright: var(--md-sys-color-surface-bright);
@@ -107,32 +120,10 @@ html.dark {
   --color-md-inverse-on-surface: var(--md-sys-color-inverse-on-surface);
   --color-md-inverse-primary: var(--md-sys-color-inverse-primary);
 
-  --color-primary: var(--md-sys-color-primary);
-  --color-primary-fg: var(--md-sys-color-on-primary);
-  --color-background: var(--md-sys-color-surface);
-  --color-sidebar: var(--md-sys-color-surface-container);
-  --color-card: var(--md-sys-color-surface-container-low);
-  --color-muted: var(--md-sys-color-surface-container-high);
-  --color-accent: var(--md-sys-color-secondary-container);
-  --color-border: var(--md-sys-color-outline-variant);
-  --color-foreground: var(--md-sys-color-on-surface);
-  --color-muted-fg: var(--md-sys-color-on-surface-variant);
-
   --font-sans:
-    "Roboto",
-    "Noto Sans SC",
-    "PingFang SC",
-    system-ui,
-    -apple-system,
-    sans-serif;
+    "Roboto", "Noto Sans SC", "PingFang SC", system-ui, -apple-system, sans-serif;
   --font-mono:
-    "Roboto Mono",
-    ui-monospace,
-    SFMono-Regular,
-    Menlo,
-    Monaco,
-    Consolas,
-    monospace;
+    "Roboto Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 body {
@@ -152,166 +143,166 @@ body {
 }
 
 /* ==========================================================================
-   MD3 Typography Roles
+   MD3 Typography Scale (Compact 6-Step Hierarchy)
    ========================================================================== */
 
-.md-headline-medium {
-  font-size: 1.75rem;
-  line-height: 2.25rem;
+.md-headline {
+  font-size: 1.375rem;
+  line-height: 1.875rem;
   font-weight: 500;
   letter-spacing: -0.01em;
 }
 
-.md-headline-small {
-  font-size: 1.375rem;
-  line-height: 1.875rem;
+.md-title-lg {
+  font-size: 1.125rem;
+  line-height: 1.625rem;
   font-weight: 500;
 }
 
-.md-title-large {
-  font-size: 1.25rem;
-  line-height: 1.75rem;
+.md-title {
+  font-size: 0.9375rem;
+  line-height: 1.375rem;
   font-weight: 500;
 }
 
-.md-title-medium {
-  font-size: 1rem;
-  line-height: 1.5rem;
-  font-weight: 500;
-  letter-spacing: 0.009em;
-}
-
-.md-title-small {
+.md-body {
   font-size: 0.875rem;
-  line-height: 1.25rem;
+  line-height: 1.3125rem;
+}
+
+.md-label {
+  font-size: 0.8125rem;
+  line-height: 1.125rem;
   font-weight: 500;
-  letter-spacing: 0.006em;
 }
 
-.md-body-large {
-  font-size: 1rem;
-  line-height: 1.5rem;
-  font-weight: 400;
-}
-
-.md-body-medium {
-  font-size: 0.875rem;
-  line-height: 1.25rem;
-  font-weight: 400;
-}
-
-.md-body-small {
+.md-caption {
   font-size: 0.75rem;
-  line-height: 1rem;
-  font-weight: 400;
-}
-
-.md-label-large {
-  font-size: 0.875rem;
-  line-height: 1.25rem;
-  font-weight: 500;
-  letter-spacing: 0.006em;
-}
-
-.md-label-medium {
-  font-size: 0.75rem;
-  line-height: 1rem;
-  font-weight: 500;
-  letter-spacing: 0.03em;
-}
-
-.md-label-small {
-  font-size: 0.6875rem;
-  line-height: 1rem;
-  font-weight: 500;
-  letter-spacing: 0.03em;
+  line-height: 1.0625rem;
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 /* ==========================================================================
-   MD3 Cards & Containers (Tonal Surface Hierarchy)
+   MD3 Tonal Surfaces & Lists (Minimalist, Borderless-First)
    ========================================================================== */
 
-.md-card-elevated {
+.md-pane {
   background-color: var(--md-sys-color-surface-container-low);
   border-radius: 16px;
-  box-shadow: var(--md-elevation-1);
-  transition:
-    box-shadow 200ms cubic-bezier(0.2, 0, 0, 1),
-    background-color 200ms cubic-bezier(0.2, 0, 0, 1);
 }
 
-.md-card-filled {
-  background-color: var(--md-sys-color-surface-container-highest);
-  border-radius: 16px;
-}
-
-.md-card-outlined {
-  background-color: var(--md-sys-color-surface-container-lowest);
-  border: 1px solid var(--md-sys-color-outline-variant);
-  border-radius: 16px;
-}
-
-.md-card-tonal {
+.md-pane-high {
   background-color: var(--md-sys-color-surface-container);
-  border-radius: 20px;
+  border-radius: 12px;
+}
+
+.md-list {
+  background-color: var(--md-sys-color-surface-container-low);
+  border-radius: 16px;
+  overflow: hidden;
+}
+
+.md-list > * + * {
+  border-top: 1px solid color-mix(in oklab, var(--md-sys-color-outline-variant) 48%, transparent);
+}
+
+.md-list-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.875rem;
+  padding: 0.875rem 1.125rem;
 }
 
 /* ==========================================================================
-   MD3 Buttons & Interactive State Layers
+   MD3 Status Badges (Harmonized Tonal Pills)
    ========================================================================== */
 
-.md-btn-filled {
+.md-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3125rem;
+  height: 22px;
+  padding-inline: 0.5625rem;
+  border-radius: 9999px;
+  font-size: 0.6875rem;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.md-badge-ok {
+  background-color: var(--md-sys-color-ok-container);
+  color: var(--md-sys-color-on-ok-container);
+}
+
+.md-badge-warn {
+  background-color: var(--md-sys-color-warn-container);
+  color: var(--md-sys-color-on-warn-container);
+}
+
+.md-badge-error {
+  background-color: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
+}
+
+.md-badge-tonal {
+  background-color: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+}
+
+.md-badge-neutral {
+  background-color: var(--md-sys-color-surface-container-highest);
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+/* ==========================================================================
+   MD3 Buttons (Standard 40px & Compact 32px)
+   ========================================================================== */
+
+.md-btn-filled,
+.md-btn-tonal,
+.md-btn-outlined,
+.md-btn-text,
+.md-btn-danger {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 0.5rem;
+  gap: 0.4375rem;
   height: 40px;
-  padding-inline: 1.375rem;
+  padding-inline: 1.125rem;
   border-radius: 9999px;
-  background-color: var(--md-sys-color-primary);
-  color: var(--md-sys-color-on-primary);
   font-size: 0.875rem;
   font-weight: 500;
-  letter-spacing: 0.006em;
+  white-space: nowrap;
   cursor: pointer;
   user-select: none;
   transition:
-    box-shadow 180ms cubic-bezier(0.2, 0, 0, 1),
-    filter 180ms cubic-bezier(0.2, 0, 0, 1),
-    transform 120ms cubic-bezier(0.2, 0, 0, 1);
+    background-color 160ms cubic-bezier(0.2, 0, 0, 1),
+    box-shadow 160ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.md-btn-sm {
+  height: 32px;
+  padding-inline: 0.8125rem;
+  font-size: 0.8125rem;
+}
+
+.md-btn-filled {
+  background-color: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
 }
 .md-btn-filled:hover:not(:disabled) {
   box-shadow: var(--md-elevation-1);
-  filter: brightness(1.06);
-}
-.md-btn-filled:active:not(:disabled) {
-  transform: scale(0.985);
-  box-shadow: none;
-}
-.md-btn-filled:disabled {
-  opacity: 0.38;
-  cursor: not-allowed;
+  background-color: color-mix(
+    in oklab,
+    var(--md-sys-color-on-primary) 10%,
+    var(--md-sys-color-primary)
+  );
 }
 
 .md-btn-tonal {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.5rem;
-  height: 40px;
-  padding-inline: 1.25rem;
-  border-radius: 9999px;
   background-color: var(--md-sys-color-secondary-container);
   color: var(--md-sys-color-on-secondary-container);
-  font-size: 0.875rem;
-  font-weight: 500;
-  letter-spacing: 0.006em;
-  cursor: pointer;
-  user-select: none;
-  transition:
-    background-color 180ms cubic-bezier(0.2, 0, 0, 1),
-    box-shadow 180ms cubic-bezier(0.2, 0, 0, 1),
-    transform 120ms cubic-bezier(0.2, 0, 0, 1);
 }
 .md-btn-tonal:hover:not(:disabled) {
   background-color: color-mix(
@@ -319,364 +310,295 @@ body {
     var(--md-sys-color-on-secondary-container) 8%,
     var(--md-sys-color-secondary-container)
   );
-  box-shadow: var(--md-elevation-1);
-}
-.md-btn-tonal:active:not(:disabled) {
-  transform: scale(0.985);
-}
-.md-btn-tonal:disabled {
-  opacity: 0.38;
-  cursor: not-allowed;
 }
 
 .md-btn-outlined {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.5rem;
-  height: 40px;
-  padding-inline: 1.25rem;
-  border-radius: 9999px;
-  border: 1px solid var(--md-sys-color-outline);
+  border: 1px solid var(--md-sys-color-outline-variant);
   background-color: transparent;
-  color: var(--md-sys-color-primary);
-  font-size: 0.875rem;
-  font-weight: 500;
-  cursor: pointer;
-  user-select: none;
-  transition:
-    background-color 180ms cubic-bezier(0.2, 0, 0, 1),
-    border-color 180ms cubic-bezier(0.2, 0, 0, 1);
+  color: var(--md-sys-color-on-surface);
 }
 .md-btn-outlined:hover:not(:disabled) {
-  background-color: color-mix(
-    in oklab,
-    var(--md-sys-color-primary) 8%,
-    transparent
-  );
-}
-.md-btn-outlined:disabled {
-  opacity: 0.38;
-  cursor: not-allowed;
+  background-color: color-mix(in oklab, var(--md-sys-color-on-surface) 6%, transparent);
 }
 
 .md-btn-text {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.375rem;
-  height: 36px;
-  padding-inline: 0.875rem;
-  border-radius: 9999px;
+  padding-inline: 0.75rem;
   background-color: transparent;
   color: var(--md-sys-color-primary);
-  font-size: 0.875rem;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background-color 180ms cubic-bezier(0.2, 0, 0, 1);
 }
 .md-btn-text:hover:not(:disabled) {
+  background-color: color-mix(in oklab, var(--md-sys-color-primary) 10%, transparent);
+}
+
+.md-btn-danger {
+  background-color: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
+}
+.md-btn-danger:hover:not(:disabled) {
   background-color: color-mix(
     in oklab,
-    var(--md-sys-color-primary) 10%,
-    transparent
+    var(--md-sys-color-on-error-container) 8%,
+    var(--md-sys-color-error-container)
   );
 }
 
-.md-btn-error-tonal {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.375rem;
-  height: 36px;
-  padding-inline: 1rem;
-  border-radius: 9999px;
-  background-color: var(--md-sys-color-error-container);
-  color: var(--md-sys-color-on-error-container);
-  font-size: 0.8125rem;
-  font-weight: 500;
-  cursor: pointer;
-  transition: filter 180ms cubic-bezier(0.2, 0, 0, 1);
-}
-.md-btn-error-tonal:hover:not(:disabled) {
-  filter: brightness(0.96);
+.md-btn-filled:disabled,
+.md-btn-tonal:disabled,
+.md-btn-outlined:disabled,
+.md-btn-text:disabled,
+.md-btn-danger:disabled,
+.md-icon-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
 }
 
 .md-icon-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 40px;
-  height: 40px;
+  width: 36px;
+  height: 36px;
   border-radius: 9999px;
   color: var(--md-sys-color-on-surface-variant);
   cursor: pointer;
+  flex-shrink: 0;
   transition:
-    background-color 180ms cubic-bezier(0.2, 0, 0, 1),
-    color 180ms cubic-bezier(0.2, 0, 0, 1);
+    background-color 160ms cubic-bezier(0.2, 0, 0, 1),
+    color 160ms cubic-bezier(0.2, 0, 0, 1);
 }
 .md-icon-btn:hover:not(:disabled) {
-  background-color: color-mix(
-    in oklab,
-    var(--md-sys-color-on-surface) 8%,
-    transparent
-  );
+  background-color: color-mix(in oklab, var(--md-sys-color-on-surface) 8%, transparent);
   color: var(--md-sys-color-on-surface);
 }
-.md-icon-btn:disabled {
-  opacity: 0.38;
-  cursor: not-allowed;
+
+.md-icon-btn-sm {
+  width: 30px;
+  height: 30px;
 }
 
-.md-fab {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.625rem;
-  min-width: 56px;
-  height: 56px;
-  border-radius: 16px;
-  background-color: var(--md-sys-color-primary-container);
-  color: var(--md-sys-color-on-primary-container);
-  box-shadow: var(--md-elevation-3);
-  font-size: 0.875rem;
-  font-weight: 500;
-  cursor: pointer;
-  transition:
-    transform 180ms cubic-bezier(0.2, 0, 0, 1),
-    background-color 180ms cubic-bezier(0.2, 0, 0, 1);
-}
-.md-fab:hover {
-  background-color: color-mix(
-    in oklab,
-    var(--md-sys-color-on-primary-container) 8%,
-    var(--md-sys-color-primary-container)
-  );
-  transform: translateY(-1px);
+.md-btn-filled:focus-visible,
+.md-btn-tonal:focus-visible,
+.md-btn-outlined:focus-visible,
+.md-btn-text:focus-visible,
+.md-btn-danger:focus-visible,
+.md-icon-btn:focus-visible,
+.md-chip:focus-visible,
+.md-segmented-item:focus-visible,
+.md-tab:focus-visible,
+.md-switch:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
 }
 
 /* ==========================================================================
-   MD3 Outlined Text Fields, Selects & Textareas
+   MD3 Fields, Pill Search Bar & Switch
    ========================================================================== */
 
-.md-input,
-.md-select,
-.md-textarea {
+.md-field {
   width: 100%;
-  border-radius: 8px;
-  border: 1px solid var(--md-sys-color-outline);
-  background-color: var(--md-sys-color-surface-container-lowest);
+  height: 40px;
+  border-radius: 10px;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background-color: var(--md-sys-color-surface);
   color: var(--md-sys-color-on-surface);
   font-size: 0.875rem;
-  padding: 0.5625rem 0.875rem;
-  transition:
-    border-color 150ms cubic-bezier(0.2, 0, 0, 1),
-    box-shadow 150ms cubic-bezier(0.2, 0, 0, 1);
+  padding-inline: 0.75rem;
+  transition: border-color 150ms cubic-bezier(0.2, 0, 0, 1);
 }
 
-.md-input::placeholder,
-.md-textarea::placeholder {
-  color: color-mix(in oklab, var(--md-sys-color-on-surface-variant) 75%, transparent);
+.md-field-sm {
+  height: 34px;
+  font-size: 0.8125rem;
+  padding-inline: 0.625rem;
 }
 
-.md-input:hover,
-.md-select:hover,
-.md-textarea:hover {
-  border-color: var(--md-sys-color-on-surface);
+textarea.md-field {
+  height: auto;
+  padding-block: 0.5rem;
 }
 
-.md-input:focus,
-.md-select:focus,
-.md-textarea:focus {
+.md-field::placeholder {
+  color: color-mix(in oklab, var(--md-sys-color-on-surface-variant) 70%, transparent);
+}
+
+.md-field:hover:not(:disabled) {
+  border-color: var(--md-sys-color-outline);
+}
+
+.md-field:focus {
   outline: none;
   border-color: var(--md-sys-color-primary);
   box-shadow: 0 0 0 1px var(--md-sys-color-primary);
 }
 
-/* ==========================================================================
-   MD3 Switch (52x32px Track + Scaling Thumb)
-   ========================================================================== */
+.md-field:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.md-search {
+  width: 100%;
+  height: 36px;
+  border-radius: 9999px;
+  background-color: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
+  font-size: 0.8125rem;
+  padding-left: 2.25rem;
+  padding-right: 0.875rem;
+  border: 1px solid transparent;
+  transition: background-color 150ms, border-color 150ms;
+}
+.md-search::placeholder {
+  color: var(--md-sys-color-on-surface-variant);
+}
+.md-search:focus {
+  outline: none;
+  background-color: var(--md-sys-color-surface);
+  border-color: var(--md-sys-color-primary);
+}
 
 .md-switch {
   appearance: none;
   position: relative;
   display: inline-flex;
   align-items: center;
-  width: 52px;
-  height: 32px;
+  width: 46px;
+  height: 26px;
   flex-shrink: 0;
   border-radius: 9999px;
   background-color: var(--md-sys-color-surface-container-highest);
   border: 2px solid var(--md-sys-color-outline);
   cursor: pointer;
-  transition:
-    background-color 200ms cubic-bezier(0.2, 0, 0, 1),
-    border-color 200ms cubic-bezier(0.2, 0, 0, 1);
+  transition: background-color 180ms, border-color 180ms;
 }
-
 .md-switch::after {
   content: "";
   position: absolute;
-  left: 6px;
-  width: 16px;
-  height: 16px;
+  left: 4px;
+  width: 14px;
+  height: 14px;
   border-radius: 9999px;
   background-color: var(--md-sys-color-outline);
-  transition:
-    transform 220ms cubic-bezier(0.2, 0, 0, 1),
-    width 220ms cubic-bezier(0.2, 0, 0, 1),
-    height 220ms cubic-bezier(0.2, 0, 0, 1),
-    left 220ms cubic-bezier(0.2, 0, 0, 1),
-    background-color 200ms cubic-bezier(0.2, 0, 0, 1);
+  transition: left 180ms, width 180ms, height 180ms, background-color 180ms;
 }
-
 .md-switch:checked {
   background-color: var(--md-sys-color-primary);
   border-color: var(--md-sys-color-primary);
 }
-
 .md-switch:checked::after {
-  left: 22px;
-  width: 24px;
-  height: 24px;
+  left: 20px;
+  width: 18px;
+  height: 18px;
   background-color: var(--md-sys-color-on-primary);
 }
 
 /* ==========================================================================
-   MD3 Chips, Segmented Buttons & Primary Tabs
+   MD3 Filter Chips, Segmented Button & Primary Tabs
    ========================================================================== */
 
 .md-chip {
   display: inline-flex;
   align-items: center;
-  gap: 0.375rem;
-  height: 32px;
-  padding-inline: 0.875rem;
+  gap: 0.3125rem;
+  height: 30px;
+  padding-inline: 0.75rem;
   border-radius: 8px;
-  font-size: 0.8125rem;
+  font-size: 0.75rem;
   font-weight: 500;
   border: 1px solid var(--md-sys-color-outline-variant);
   background-color: transparent;
   color: var(--md-sys-color-on-surface-variant);
   cursor: pointer;
-  transition:
-    background-color 160ms cubic-bezier(0.2, 0, 0, 1),
-    border-color 160ms cubic-bezier(0.2, 0, 0, 1),
-    color 160ms cubic-bezier(0.2, 0, 0, 1);
+  transition: background-color 150ms, border-color 150ms, color 150ms;
 }
 .md-chip:hover {
-  background-color: color-mix(
-    in oklab,
-    var(--md-sys-color-on-surface) 7%,
-    transparent
-  );
+  background-color: color-mix(in oklab, var(--md-sys-color-on-surface) 6%, transparent);
 }
-.md-chip-selected {
+.md-chip-active {
   border-color: transparent;
   background-color: var(--md-sys-color-secondary-container);
   color: var(--md-sys-color-on-secondary-container);
-}
-.md-chip-selected:hover {
-  background-color: color-mix(
-    in oklab,
-    var(--md-sys-color-on-secondary-container) 8%,
-    var(--md-sys-color-secondary-container)
-  );
 }
 
 .md-segmented {
   display: inline-flex;
   border-radius: 9999px;
-  border: 1px solid var(--md-sys-color-outline);
+  border: 1px solid var(--md-sys-color-outline-variant);
   overflow: hidden;
   background-color: transparent;
 }
-
 .md-segmented-item {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 0.375rem;
-  height: 38px;
-  padding-inline: 1rem;
+  height: 34px;
+  padding-inline: 0.875rem;
   font-size: 0.8125rem;
   font-weight: 500;
-  color: var(--md-sys-color-on-surface);
-  border-right: 1px solid var(--md-sys-color-outline);
+  color: var(--md-sys-color-on-surface-variant);
+  border-right: 1px solid var(--md-sys-color-outline-variant);
   cursor: pointer;
-  transition: background-color 160ms cubic-bezier(0.2, 0, 0, 1);
+  transition: background-color 150ms, color 150ms;
 }
 .md-segmented-item:last-child {
   border-right: none;
 }
 .md-segmented-item:hover:not(.md-segmented-active) {
-  background-color: color-mix(
-    in oklab,
-    var(--md-sys-color-on-surface) 8%,
-    transparent
-  );
+  background-color: color-mix(in oklab, var(--md-sys-color-on-surface) 6%, transparent);
 }
 .md-segmented-active {
   background-color: var(--md-sys-color-secondary-container);
   color: var(--md-sys-color-on-secondary-container);
 }
 
-.md-tabs-bar {
+.md-tabs {
   display: flex;
   align-items: center;
   gap: 0.25rem;
-  border-bottom: 1px solid var(--md-sys-color-outline-variant);
+  border-bottom: 1px solid color-mix(in oklab, var(--md-sys-color-outline-variant) 60%, transparent);
   overflow-x: auto;
 }
-
-.md-tab-btn {
+.md-tab {
   position: relative;
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  gap: 0.5rem;
-  height: 48px;
-  padding-inline: 1.125rem;
+  gap: 0.4375rem;
+  height: 42px;
+  padding-inline: 0.9375rem;
   font-size: 0.875rem;
   font-weight: 500;
   white-space: nowrap;
   color: var(--md-sys-color-on-surface-variant);
   cursor: pointer;
-  transition:
-    color 180ms cubic-bezier(0.2, 0, 0, 1),
-    background-color 180ms cubic-bezier(0.2, 0, 0, 1);
+  transition: color 150ms;
 }
-.md-tab-btn:hover {
+.md-tab:hover {
   color: var(--md-sys-color-on-surface);
-  background-color: color-mix(
-    in oklab,
-    var(--md-sys-color-primary) 6%,
-    transparent
-  );
 }
-.md-tab-btn-active {
+.md-tab-active {
   color: var(--md-sys-color-primary);
 }
-.md-tab-btn-active::after {
+.md-tab-active::after {
   content: "";
   position: absolute;
   bottom: 0;
-  left: 14px;
-  right: 14px;
+  left: 12px;
+  right: 12px;
   height: 3px;
   border-radius: 3px 3px 0 0;
   background-color: var(--md-sys-color-primary);
 }
 
 /* ==========================================================================
-   MD3 Dialogs (28px Extra-Large Shape) & Snackbar
+   MD3 Dialog (28px Extra-Large Shape)
    ========================================================================== */
 
-.md-dialog-scrim {
+.md-scrim {
   position: fixed;
   inset: 0;
   z-index: 50;
-  background-color: rgb(0 0 0 / 0.42);
+  background-color: rgb(0 0 0 / 0.4);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -685,10 +607,16 @@ body {
 
 .md-dialog {
   width: 100%;
-  max-width: 30rem;
+  max-width: 26rem;
+  max-height: calc(100dvh - 2rem);
+  overflow-y: auto;
   border-radius: 28px;
   background-color: var(--md-sys-color-surface-container-high);
   color: var(--md-sys-color-on-surface);
   padding: 1.5rem;
   box-shadow: var(--md-elevation-3);
+}
+
+.md-dialog-lg {
+  max-width: 34rem;
 }

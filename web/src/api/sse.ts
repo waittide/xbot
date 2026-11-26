@@ -6,6 +6,29 @@ export interface SseSubscription {
   close: () => void
 }
 
+const INITIAL_RETRY_MS = 1500
+const MAX_RETRY_MS = 30000
+
+function appendNormalizedChunk(
+  prevBuffer: string,
+  chunk: string,
+  prevEndedWithCr: boolean,
+): { nextBuffer: string; endedWithCr: boolean } {
+  if (!chunk) {
+    return { nextBuffer: prevBuffer, endedWithCr: prevEndedWithCr }
+  }
+  let slice = chunk
+  if (prevEndedWithCr && slice.startsWith('\n')) {
+    slice = slice.slice(1)
+  }
+  const endedWithCr = slice.endsWith('\r')
+  const normalized = slice.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+  return {
+    nextBuffer: prevBuffer + normalized,
+    endedWithCr,
+  }
+}
+
 export function connectSse(
   path: string,
   onMessage: (payload: unknown) => void,
@@ -14,6 +37,7 @@ export function connectSse(
   let closed = false
   let controller: AbortController | null = null
   let timer: number | null = null
+  let retryDelayMs = INITIAL_RETRY_MS
 
   const start = async () => {
     if (closed) return
@@ -46,15 +70,20 @@ export function connectSse(
         throw new Error(`SSE HTTP ${resp.status}`)
       }
 
+      retryDelayMs = INITIAL_RETRY_MS
       onStatus?.('connected')
       const reader = resp.body.getReader()
       const decoder = new TextDecoder()
       let buffer = ''
+      let endedWithCr = false
 
       while (!closed) {
         const { value, done } = await reader.read()
         if (done) break
-        buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, '\n')
+        const decoded = decoder.decode(value, { stream: true })
+        const res = appendNormalizedChunk(buffer, decoded, endedWithCr)
+        buffer = res.nextBuffer
+        endedWithCr = res.endedWithCr
 
         let sepIdx = buffer.indexOf('\n\n')
         while (sepIdx !== -1) {
@@ -81,7 +110,9 @@ export function connectSse(
 
     if (!closed) {
       onStatus?.('reconnecting')
-      timer = window.setTimeout(start, 1500)
+      const waitMs = retryDelayMs
+      retryDelayMs = Math.min(retryDelayMs * 2, MAX_RETRY_MS)
+      timer = window.setTimeout(start, waitMs)
     }
   }
 

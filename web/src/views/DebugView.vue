@@ -397,10 +397,6 @@ onMounted(async () => {
   try {
     const res = await apiFetch<{ actions: ActionMeta[] }>('/api/debug/actions')
     actions.value = res.actions || []
-    if (appStore.selectedDebugAction) {
-      activeActionName.value = appStore.selectedDebugAction
-      appStore.selectedDebugAction = ''
-    }
     resetActionParams(currentAction.value)
   } catch {
     // ignore
