@@ -3,7 +3,8 @@ use std::time::Duration;
 
 use dashmap::DashMap;
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Semaphore, broadcast, mpsc};
+use tokio::task::JoinSet;
 use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -15,7 +16,9 @@ use crate::adapters::ws_server::process_ws_api_text;
 use crate::config::WsClientConfig;
 use crate::converter::{make_heartbeat_event, make_lifecycle_event, shape_event_for_adapter};
 use crate::runtime::OneBotRuntime;
-use crate::types::AdapterRuntimeStatus;
+use crate::types::{AdapterRuntimeStatus, ApiResponse, RETCODE_BAD_REQUEST};
+
+const MAX_CONCURRENT_WS_API_TASKS: usize = 64;
 
 pub fn spawn_ws_client_worker(
     runtime: Arc<OneBotRuntime>,
@@ -152,6 +155,8 @@ pub fn spawn_ws_client_worker(
                         }
                     });
 
+                    let api_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_WS_API_TASKS));
+                    let mut api_tasks = JoinSet::new();
                     let mut should_exit = false;
                     loop {
                         tokio::select! {
@@ -159,30 +164,68 @@ pub fn spawn_ws_client_worker(
                                 should_exit = true;
                                 break;
                             }
+                            Some(_) = api_tasks.join_next(), if !api_tasks.is_empty() => {}
                             maybe_msg = stream.next() => {
-                                match maybe_msg {
+                                let raw_text = match maybe_msg {
                                     Some(Ok(WsMessage::Text(text))) => {
-                                        if cfg.role.accepts_api() {
-                                            let rt = Arc::clone(&runtime);
-                                            let reply_tx = out_tx.clone();
-                                            let text_owned = text.to_string();
-                                            tokio::spawn(async move {
-                                                let resp = process_ws_api_text(&rt, &text_owned).await;
+                                        if !cfg.role.accepts_api() {
+                                            continue;
+                                        }
+                                        text.to_string()
+                                    }
+                                    Some(Ok(WsMessage::Binary(bin))) => {
+                                        if !cfg.role.accepts_api() {
+                                            continue;
+                                        }
+                                        match std::str::from_utf8(&bin) {
+                                            Ok(s) => s.to_string(),
+                                            Err(e) => {
+                                                let resp = ApiResponse::failed(
+                                                    RETCODE_BAD_REQUEST,
+                                                    format!("invalid UTF-8 binary frame: {e}"),
+                                                    None,
+                                                );
                                                 if let Ok(s) = serde_json::to_string(&resp) {
-                                                    let _ = reply_tx.send(WsMessage::Text(s.into())).await;
+                                                    let _ = out_tx.send(WsMessage::Text(s.into())).await;
                                                 }
-                                            });
+                                                continue;
+                                            }
                                         }
                                     }
                                     Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => break,
-                                    _ => {}
-                                }
+                                    _ => continue,
+                                };
+
+                                let permit = tokio::select! {
+                                    _ = shutdown.recv() => {
+                                        should_exit = true;
+                                        break;
+                                    }
+                                    res = Arc::clone(&api_sem).acquire_owned() => match res {
+                                        Ok(p) => p,
+                                        Err(_) => break,
+                                    },
+                                };
+
+                                let rt = Arc::clone(&runtime);
+                                let reply_tx = out_tx.clone();
+                                api_tasks.spawn(async move {
+                                    let _permit = permit;
+                                    let resp = process_ws_api_text(&rt, &raw_text).await;
+                                    if let Ok(s) = serde_json::to_string(&resp) {
+                                        let _ = reply_tx.send(WsMessage::Text(s.into())).await;
+                                    }
+                                });
                             }
                         }
                     }
 
                     ev_task.abort();
+                    let _ = ev_task.await;
+                    api_tasks.abort_all();
+                    while api_tasks.join_next().await.is_some() {}
                     sink_task.abort();
+                    let _ = sink_task.await;
                     if should_exit {
                         break;
                     }
