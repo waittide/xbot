@@ -10,7 +10,7 @@ import {
   refreshAuthState,
   saveAppearance,
 } from '../stores/app'
-import { formatBytes } from '../utils/format'
+import { formatBytes, formatProtocolTag } from '../utils/format'
 
 type AccountCleanupCategory = 'all' | 'messages' | 'media' | 'reactions'
 
@@ -551,8 +551,12 @@ onMounted(async () => {
           class="md-list-row flex-wrap"
         >
           <div class="min-w-0 space-y-0.5">
-            <div class="md-body font-medium truncate">
-              {{ row.nickname }} <span class="md-caption font-mono">#{{ row.botId }}</span>
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="md-badge md-badge-tonal shrink-0">
+                {{ formatProtocolTag(row.protocol) }}
+              </span>
+              <span class="md-body font-medium truncate">{{ row.nickname }}</span>
+              <span class="md-caption font-mono shrink-0">#{{ row.botId }}</span>
             </div>
             <div class="md-caption tabular-nums">
               {{ row.messageCount }} 条消息 · {{ formatBytes(row.totalBytes) }}（消息 {{ formatBytes(row.messagesBytes) }} · 媒体 {{ formatBytes(row.mediaBytes) }} · 回应 {{ formatBytes(row.reactionsBytes) }}）

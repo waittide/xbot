@@ -17,7 +17,7 @@ import {
   pushToast,
   refreshAccountsAndConnections,
 } from '../stores/app'
-import { adapterBadgeClass } from '../utils/format'
+import { adapterBadgeClass, formatBotOptionLabel } from '../utils/format'
 
 type ConfigTab = 'httpServers' | 'httpClients' | 'wsServers' | 'wsClients' | 'general'
 
@@ -233,7 +233,7 @@ onMounted(async () => {
             :key="acc.botId"
             :value="acc.botId"
           >
-            {{ acc.nickname }} (#{{ acc.botId }})
+            {{ formatBotOptionLabel(acc) }}
           </option>
         </select>
 

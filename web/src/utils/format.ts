@@ -50,3 +50,40 @@ export function adapterBadgeClass(status: string): string {
       return 'md-badge-error'
   }
 }
+
+const KNOWN_PROTOCOL_TAGS: Record<string, string> = {
+  qq: 'QQ',
+  discord: 'Discord',
+  telegram: 'Telegram',
+  wechat: 'WeChat',
+  sandbox: 'Sandbox',
+  feishu: 'Feishu',
+  lark: 'Lark',
+  slack: 'Slack',
+  kook: 'KOOK',
+}
+
+export function formatProtocolTag(protocol: string, protocolName?: string): string {
+  const key = protocol.trim().toLowerCase()
+  if (KNOWN_PROTOCOL_TAGS[key]) {
+    return KNOWN_PROTOCOL_TAGS[key]
+  }
+  if (protocolName) {
+    const shortName = protocolName.split(/[（(\s]/)[0]?.trim()
+    if (shortName) return shortName
+  }
+  if (!key) return 'Bot'
+  return key.length <= 3
+    ? key.toUpperCase()
+    : key.charAt(0).toUpperCase() + key.slice(1)
+}
+
+export function formatBotOptionLabel(acc: {
+  botId: string
+  nickname: string
+  protocol: string
+  protocolName?: string
+}): string {
+  const tag = formatProtocolTag(acc.protocol, acc.protocolName)
+  return `[${tag}] ${acc.nickname} (#${acc.botId})`
+}

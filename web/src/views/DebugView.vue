@@ -19,6 +19,7 @@ import {
   ensureAccountsLoaded,
   pushToast,
 } from '../stores/app'
+import { formatBotOptionLabel } from '../utils/format'
 
 interface WireItem {
   seq: number
@@ -506,7 +507,7 @@ onUnmounted(() => {
           :key="acc.botId"
           :value="acc.botId"
         >
-          {{ acc.nickname }} (#{{ acc.botId }})
+          {{ formatBotOptionLabel(acc) }}
         </option>
       </select>
     </div>

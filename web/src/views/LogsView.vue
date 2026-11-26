@@ -5,6 +5,7 @@ import { apiFetch, getStoredToken, handleUnauthorized } from '../api/client'
 import { connectSse, type SseSubscription } from '../api/sse'
 import type { LogEntry } from '../api/types'
 import { appStore, pushToast } from '../stores/app'
+import { formatBotOptionLabel } from '../utils/format'
 
 const logs = ref<LogEntry[]>([])
 const runtimeLevel = ref('info')
@@ -180,7 +181,7 @@ onUnmounted(() => {
             :key="acc.botId"
             :value="acc.botId"
           >
-            #{{ acc.botId }} ({{ acc.nickname }})
+            {{ formatBotOptionLabel(acc) }}
           </option>
         </select>
       </div>
