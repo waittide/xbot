@@ -208,3 +208,78 @@ export interface StorageSnapshot {
     messageCount: number
   }>
 }
+
+export type QqSubProtocol = 'Linux' | 'MacOs' | 'Windows'
+
+export interface QqQrStartRequest {
+  botId?: number
+  nickname?: string
+  subProtocol?: QqSubProtocol | string
+  signServerUrl?: string
+  deviceName?: string
+  useIpv6?: boolean
+  autoConnect?: boolean
+}
+
+export interface QqQrStartResponse {
+  success: boolean
+  sessionId: string
+  qrSvg: string
+  qrUrl: string
+  expiresIn: number
+  message?: string
+}
+
+export type QqQrLoginState =
+  | 'waitingForScan'
+  | 'waitingForConfirm'
+  | 'confirmed'
+  | 'expired'
+  | 'canceled'
+  | 'error'
+
+export interface QqQrPollResponse {
+  success: boolean
+  sessionId: string
+  state: QqQrLoginState
+  uin?: number
+  nickname?: string
+  message?: string
+  account?: AccountSummary
+}
+
+export interface QqPasswordStartRequest {
+  uin: number
+  password: string
+  nickname?: string
+  subProtocol?: QqSubProtocol | string
+  signServerUrl?: string
+  deviceName?: string
+  useIpv6?: boolean
+  autoConnect?: boolean
+}
+
+export interface QqPasswordCaptchaRequest {
+  ticket: string
+  randStr: string
+}
+
+export type QqPasswordStepState =
+  | 'online'
+  | 'needCaptcha'
+  | 'needNewDeviceQr'
+  | 'waitingForConfirm'
+  | 'expired'
+  | 'failed'
+
+export interface QqPasswordStepResponse {
+  success: boolean
+  sessionId?: string
+  state: QqPasswordStepState
+  captchaUrl?: string
+  verifyUrl?: string
+  qrSvg?: string
+  message?: string
+  account?: AccountSummary
+}
+
