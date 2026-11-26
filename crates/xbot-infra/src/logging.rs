@@ -14,6 +14,35 @@ use tracing_subscriber::{Layer, reload};
 
 const MAX_RING_LOGS: usize = 2_000;
 
+pub(crate) fn parse_initial_level_from_str(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if matches!(
+        trimmed.as_str(),
+        "trace" | "debug" | "info" | "warn" | "error"
+    ) {
+        return Some(trimmed);
+    }
+    if let Some(first) = trimmed.split(',').next().map(str::trim)
+        && matches!(first, "trace" | "debug" | "info" | "warn" | "error")
+    {
+        return Some(first.to_string());
+    }
+    None
+}
+
+fn detect_initial_level() -> String {
+    std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|v| parse_initial_level_from_str(&v))
+        .unwrap_or_else(|| "info".to_string())
+}
+
+pub(crate) fn build_filter_directive(normalized: &str) -> String {
+    format!(
+        "{normalized},hyper=warn,h2=warn,rustls=warn,reqwest=warn,tungstenite=warn,tokio_tungstenite=warn"
+    )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogEntry {
     pub id: u64,
@@ -38,19 +67,23 @@ pub struct LogHub {
 impl LogHub {
     pub fn new_standalone() -> Arc<Self> {
         let (tx, _) = broadcast::channel(512);
+        let initial_level = detect_initial_level();
         Arc::new(Self {
             next_id: AtomicU64::new(1),
             ring: Mutex::new(VecDeque::with_capacity(MAX_RING_LOGS)),
             tx,
-            current_level: Mutex::new("info".to_string()),
+            current_level: Mutex::new(initial_level),
             filter_reload: Mutex::new(None),
         })
     }
 
     pub fn init_global() -> Arc<Self> {
         let hub = Self::new_standalone();
-        let default_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+        let initial_level = hub.get_level();
+        let default_filter =
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                tracing_subscriber::EnvFilter::new(build_filter_directive(&initial_level))
+            });
         let (filter_layer, reload_handle) = reload::Layer::new(default_filter);
         *hub.filter_reload.lock().unwrap() = Some(reload_handle);
 
@@ -118,7 +151,8 @@ impl LogHub {
             return Err(format!("invalid log level: {level}"));
         }
         if let Some(handle) = self.filter_reload.lock().unwrap().as_ref() {
-            let new_filter = tracing_subscriber::EnvFilter::new(&normalized);
+            let directive = build_filter_directive(&normalized);
+            let new_filter = tracing_subscriber::EnvFilter::new(directive);
             let _ = handle.reload(new_filter);
         }
         *self.current_level.lock().unwrap() = normalized;
@@ -140,30 +174,93 @@ impl LogHub {
     }
 }
 
-struct HubTracingLayer {
-    hub: Arc<LogHub>,
+pub(crate) struct HubTracingLayer {
+    pub(crate) hub: Arc<LogHub>,
 }
 
 #[derive(Default)]
 struct MessageVisitor {
     message: String,
     bot_id: Option<String>,
+    extra_fields: Vec<(String, String)>,
+}
+
+impl MessageVisitor {
+    fn finish(self) -> (Option<String>, String) {
+        if self.extra_fields.is_empty() {
+            return (self.bot_id, self.message);
+        }
+        let extras = self
+            .extra_fields
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let combined = if self.message.is_empty() {
+            extras
+        } else {
+            format!("{} {extras}", self.message)
+        };
+        (self.bot_id, combined)
+    }
 }
 
 impl Visit for MessageVisitor {
-    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        if field.name() == "message" {
-            self.message = format!("{value:?}");
-        } else if field.name() == "bot_id" || field.name() == "uin" {
-            self.bot_id = Some(format!("{value:?}").trim_matches('"').to_string());
+    fn record_str(&mut self, field: &Field, value: &str) {
+        match field.name() {
+            "message" => self.message = value.to_string(),
+            "bot_id" | "uin" => self.bot_id = Some(value.to_string()),
+            name if !name.starts_with("log.") => {
+                self.extra_fields
+                    .push((name.to_string(), value.to_string()));
+            }
+            _ => {}
         }
     }
 
-    fn record_str(&mut self, field: &Field, value: &str) {
-        if field.name() == "message" {
-            self.message = value.to_string();
-        } else if field.name() == "bot_id" || field.name() == "uin" {
-            self.bot_id = Some(value.to_string());
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        match field.name() {
+            "bot_id" | "uin" => self.bot_id = Some(value.to_string()),
+            name if name != "message" && !name.starts_with("log.") => {
+                self.extra_fields
+                    .push((name.to_string(), value.to_string()));
+            }
+            _ => {}
+        }
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        match field.name() {
+            "bot_id" | "uin" => self.bot_id = Some(value.to_string()),
+            name if name != "message" && !name.starts_with("log.") => {
+                self.extra_fields
+                    .push((name.to_string(), value.to_string()));
+            }
+            _ => {}
+        }
+    }
+
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        let name = field.name();
+        if name != "message" && name != "bot_id" && name != "uin" && !name.starts_with("log.") {
+            self.extra_fields
+                .push((name.to_string(), value.to_string()));
+        }
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        match field.name() {
+            "message" => self.message = format!("{value:?}"),
+            "bot_id" | "uin" => {
+                self.bot_id = Some(format!("{value:?}").trim_matches('"').to_string());
+            }
+            name if !name.starts_with("log.") => {
+                self.extra_fields.push((
+                    name.to_string(),
+                    format!("{value:?}").trim_matches('"').to_string(),
+                ));
+            }
+            _ => {}
         }
     }
 }
@@ -180,9 +277,10 @@ impl<S: Subscriber> Layer<S> for HubTracingLayer {
         };
         let mut visitor = MessageVisitor::default();
         event.record(&mut visitor);
-        if !visitor.message.is_empty() {
+        let (bot_id, message) = visitor.finish();
+        if !message.is_empty() {
             self.hub
-                .push_entry(level_str, meta.target(), visitor.bot_id, visitor.message);
+                .push_entry(level_str, meta.target(), bot_id, message);
         }
     }
 }

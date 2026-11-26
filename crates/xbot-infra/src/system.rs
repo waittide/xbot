@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::Path;
+use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
 use serde::Serialize;
@@ -44,7 +45,63 @@ pub struct SystemSnapshot {
     pub runtime: RuntimeMetrics,
 }
 
-static PROCESS_START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+static PROCESS_START: LazyLock<Instant> = LazyLock::new(Instant::now);
+static PREV_CPU_SAMPLE: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+
+pub(crate) fn parse_vm_rss_bytes_from_status(raw: &str) -> Option<u64> {
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb * 1024);
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_proc_stat_cpu(raw: &str) -> Option<(u64, u64)> {
+    let line = raw
+        .lines()
+        .find(|l| l.starts_with("cpu ") || l.starts_with("cpu\t"))?;
+    let vals: Vec<u64> = line
+        .split_whitespace()
+        .skip(1)
+        .take(8)
+        .filter_map(|s| s.parse::<u64>().ok())
+        .collect();
+    if vals.len() < 4 {
+        return None;
+    }
+    let total: u64 = vals.iter().sum();
+    let idle = vals[3] + vals.get(4).copied().unwrap_or(0);
+    Some((total, idle))
+}
+
+pub(crate) fn compute_cpu_usage_from_sample(
+    prev_slot: &Mutex<Option<(u64, u64)>>,
+    current_sample: Option<(u64, u64)>,
+    load_fallback: f64,
+) -> f64 {
+    let Some((total, idle)) = current_sample else {
+        return load_fallback;
+    };
+    let mut guard = prev_slot.lock().unwrap();
+    match *guard {
+        None => {
+            *guard = Some((total, idle));
+            load_fallback
+        }
+        Some((prev_total, prev_idle)) => {
+            let delta_total = total.saturating_sub(prev_total);
+            let delta_idle = idle.saturating_sub(prev_idle);
+            if delta_total == 0 {
+                return 0.0;
+            }
+            *guard = Some((total, idle));
+            let busy = delta_total.saturating_sub(delta_idle);
+            ((busy as f64 / delta_total as f64) * 100.0).clamp(0.0, 100.0)
+        }
+    }
+}
 
 pub fn collect_system_snapshot() -> SystemSnapshot {
     let hostname = fs::read_to_string("/etc/hostname")
@@ -93,7 +150,11 @@ pub fn collect_system_snapshot() -> SystemSnapshot {
             load_avg[i] = part.parse().unwrap_or(0.0);
         }
     }
-    let cpu_pct = ((load_avg[0] / cores as f64) * 100.0).clamp(0.0, 100.0);
+    let load_fallback = ((load_avg[0] / cores as f64) * 100.0).clamp(0.0, 100.0);
+    let stat_sample = fs::read_to_string("/proc/stat")
+        .ok()
+        .and_then(|raw| parse_proc_stat_cpu(&raw));
+    let cpu_pct = compute_cpu_usage_from_sample(&PREV_CPU_SAMPLE, stat_sample, load_fallback);
 
     let (mem_total, mem_avail) = parse_meminfo();
     let mem_used = mem_total.saturating_sub(mem_avail);
@@ -103,10 +164,15 @@ pub fn collect_system_snapshot() -> SystemSnapshot {
         0.0
     };
 
-    let rss_bytes = fs::read_to_string("/proc/self/statm")
+    let rss_bytes = fs::read_to_string("/proc/self/status")
         .ok()
-        .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
-        .map(|pages| pages * 4096)
+        .and_then(|raw| parse_vm_rss_bytes_from_status(&raw))
+        .or_else(|| {
+            fs::read_to_string("/proc/self/statm")
+                .ok()
+                .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
+                .map(|pages| pages * 4096)
+        })
         .unwrap_or(0);
 
     SystemSnapshot {
@@ -131,7 +197,7 @@ pub fn collect_system_snapshot() -> SystemSnapshot {
         runtime: RuntimeMetrics {
             pid: std::process::id(),
             rss_bytes,
-            rust_version: "1.100+",
+            rust_version: "1.85+ (Edition 2024)",
         },
     }
 }
