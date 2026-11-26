@@ -49,8 +49,13 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
     tracing::info!("  XBot · Pluggable DDD OneBot v11 Gateway & Web Console  ");
     tracing::info!("  Web Console: http://{}", local_addr);
     if let Some(pwd) = bootstrap_pwd {
-        tracing::warn!("  Initial Admin Password: {}", pwd);
-        tracing::warn!("  Please sign in and update your password in Settings.");
+        eprintln!("=========================================================");
+        eprintln!("  Initial Admin Password: {pwd}");
+        eprintln!("  Please sign in and update your password in Settings.");
+        eprintln!("=========================================================");
+        tracing::warn!(
+            "  Initial admin password generated (printed to stderr only). Please sign in and update your password in Settings."
+        );
     }
     tracing::info!("=========================================================");
 
@@ -66,13 +71,16 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
 
     let app = build_web_router(state);
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-            tracing::info!("Shutting down XBot instances and OneBot v11 adapters...");
-        })
-        .await
-        .map_err(|e| format!("axum serve error: {e}"))?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+        tracing::info!("Shutting down XBot instances and OneBot v11 adapters...");
+    })
+    .await
+    .map_err(|e| format!("axum serve error: {e}"))?;
 
     orchestrator.shutdown_all().await;
     Ok(())

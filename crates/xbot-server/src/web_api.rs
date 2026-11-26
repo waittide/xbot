@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, Request, StatusCode, header};
+use axum::extract::rejection::ExtensionRejection;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -17,8 +19,7 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_stream::wrappers::BroadcastStream;
-use tower_http::cors::CorsLayer;
-use tower_http::limit::RequestBodyLimitLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use xbot_app::{BotOrchestrator, CreateAccountCommand};
 use xbot_infra::{
@@ -79,7 +80,61 @@ async fn require_web_auth(
         )
             .into_response();
     }
+
+    if st.auth.must_change_password() {
+        let method = req.method();
+        let path = req.uri().path();
+        let allowed = method == Method::GET
+            || method == Method::HEAD
+            || method == Method::OPTIONS
+            || path.starts_with("/api/auth/")
+            || path == "/api/logout"
+            || path.starts_with("/api/ui");
+        if !allowed {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "success": false,
+                    "mustChangePassword": true,
+                    "message": "请先修改初始管理员密码",
+                })),
+            )
+                .into_response();
+        }
+    }
+
     next.run(req).await
+}
+
+fn build_cors_layer() -> Option<CorsLayer> {
+    let raw = std::env::var("XBOT_CORS_ORIGIN").ok()?;
+    let origins: Vec<HeaderValue> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "*")
+        .filter_map(|s| HeaderValue::from_str(s).ok())
+        .collect();
+    if origins.is_empty() {
+        return None;
+    }
+    Some(
+        CorsLayer::new()
+            .allow_origin(AllowOrigin::list(origins))
+            .allow_methods([
+                Method::GET,
+                Method::POST,
+                Method::PUT,
+                Method::DELETE,
+                Method::OPTIONS,
+            ])
+            .allow_headers([
+                header::CONTENT_TYPE,
+                header::AUTHORIZATION,
+                HeaderName::from_static("x-xbot-token"),
+                HeaderName::from_static("x-snowluma-token"),
+            ])
+            .allow_credentials(true),
+    )
 }
 
 pub fn build_web_router(state: Arc<WebAppState>) -> Router {
@@ -120,7 +175,10 @@ pub fn build_web_router(state: Arc<WebAppState>) -> Router {
         .route("/api/debug/actions", get(get_debug_actions))
         .route("/api/debug/invoke", post(post_debug_invoke))
         .route("/api/debug/simulate-event", post(post_debug_simulate_event))
-        .route("/api/debug/upload", post(post_debug_upload))
+        .route(
+            "/api/debug/upload",
+            post(post_debug_upload).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .route("/api/debug/stream", get(get_debug_stream))
         .route("/api/system", get(get_system_info))
         .route("/api/system/storage", get(get_storage_info))
@@ -132,12 +190,15 @@ pub fn build_web_router(state: Arc<WebAppState>) -> Router {
         ));
 
     let index_file = state.web_dist.join("index.html");
-    let app = Router::new()
+    let mut app = Router::new()
         .merge(public_api)
         .merge(protected_api)
-        .layer(RequestBodyLimitLayer::new(64 * 1024 * 1024))
-        .layer(CorsLayer::permissive())
+        .layer(DefaultBodyLimit::max(64 * 1024))
         .with_state(Arc::clone(&state));
+
+    if let Some(cors) = build_cors_layer() {
+        app = app.layer(cors);
+    }
 
     if index_file.is_file() {
         let spa = ServeDir::new(&state.web_dist).not_found_service(ServeFile::new(index_file));
@@ -176,22 +237,48 @@ struct LoginPayload {
     recovery_code: Option<String>,
 }
 
+fn extract_client_ip(headers: &HeaderMap, connect_info: Option<ConnectInfo<SocketAddr>>) -> String {
+    let trust_proxy = std::env::var("XBOT_TRUST_PROXY")
+        .map(|v| {
+            let t = v.trim();
+            t == "1" || t.eq_ignore_ascii_case("true")
+        })
+        .unwrap_or(false);
+
+    if trust_proxy
+        && let Some(xff) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return xff.to_string();
+    }
+
+    connect_info
+        .map(|ConnectInfo(addr)| addr.ip().to_string())
+        .unwrap_or_else(|| "local".to_string())
+}
+
 async fn post_login(
     State(st): State<Arc<WebAppState>>,
+    connect_info: Result<ConnectInfo<SocketAddr>, ExtensionRejection>,
     headers: HeaderMap,
     Json(body): Json<LoginPayload>,
 ) -> Response {
-    let ip_key = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("local");
+    let ip_key = extract_client_ip(&headers, connect_info.ok());
 
-    match st.auth.login(
-        ip_key,
-        &body.password,
-        body.totp.as_deref(),
-        body.recovery_code.as_deref(),
-    ) {
+    match st
+        .auth
+        .login(
+            &ip_key,
+            &body.password,
+            body.totp.as_deref(),
+            body.recovery_code.as_deref(),
+        )
+        .await
+    {
         LoginOutcome::Success {
             token,
             must_change_password,
@@ -231,11 +318,17 @@ async fn post_login(
     }
 }
 
-async fn post_logout(State(st): State<Arc<WebAppState>>, headers: HeaderMap) -> Json<Value> {
+async fn post_logout(State(st): State<Arc<WebAppState>>, headers: HeaderMap) -> Response {
     if let Some(tok) = extract_token(&headers) {
         st.auth.logout(&tok);
     }
-    Json(json!({ "success": true }))
+    let clear_cookie = "xbot_avatar_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/avatar";
+    (
+        StatusCode::OK,
+        [(header::SET_COOKIE, clear_cookie)],
+        Json(json!({ "success": true })),
+    )
+        .into_response()
 }
 
 async fn get_auth_state(State(st): State<Arc<WebAppState>>) -> Json<Value> {
@@ -271,6 +364,7 @@ async fn post_change_password(
     match st
         .auth
         .change_password(&token, &req.old_password, &req.new_password)
+        .await
     {
         Ok(()) => Json(json!({ "success": true })).into_response(),
         Err(msg) => (
@@ -313,9 +407,30 @@ async fn post_totp_confirm(
     }
 }
 
-async fn post_totp_disable(State(st): State<Arc<WebAppState>>) -> Json<Value> {
-    st.auth.disable_totp();
-    Json(json!({ "success": true }))
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct TotpDisableReq {
+    password: Option<String>,
+    code: Option<String>,
+}
+
+async fn post_totp_disable(
+    State(st): State<Arc<WebAppState>>,
+    payload: Option<Json<TotpDisableReq>>,
+) -> Response {
+    let req = payload.map(|Json(r)| r).unwrap_or_default();
+    match st
+        .auth
+        .disable_totp(req.password.as_deref(), req.code.as_deref())
+        .await
+    {
+        Ok(()) => Json(json!({ "success": true })).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "success": false, "message": msg })),
+        )
+            .into_response(),
+    }
 }
 
 async fn get_ui_prefs(State(st): State<Arc<WebAppState>>) -> Json<Value> {
@@ -818,13 +933,42 @@ async fn post_storage_cleanup(
     }
 }
 
+fn escape_svg_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 async fn get_avatar(State(st): State<Arc<WebAppState>>, Path(id): Path<String>) -> Response {
     if let Some(cached) = st.avatar_cache.get(&id) {
         let (ct, bytes) = cached.value().clone();
+        if ct.contains("svg") {
+            return (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, ct),
+                    (
+                        header::CONTENT_SECURITY_POLICY,
+                        "default-src 'none'; style-src 'unsafe-inline'".to_string(),
+                    ),
+                ],
+                bytes,
+            )
+                .into_response();
+        }
         return (StatusCode::OK, [(header::CONTENT_TYPE, ct)], bytes).into_response();
     }
 
-    let label: String = id
+    let raw_label: String = id
         .chars()
         .rev()
         .take(2)
@@ -832,6 +976,7 @@ async fn get_avatar(State(st): State<Arc<WebAppState>>, Path(id): Path<String>) 
         .into_iter()
         .rev()
         .collect();
+    let label = escape_svg_text(&raw_label);
     let svg = format!(
         "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 80 80'>\
          <defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'>\
@@ -844,7 +989,13 @@ async fn get_avatar(State(st): State<Arc<WebAppState>>, Path(id): Path<String>) 
     );
     (
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "image/svg+xml")],
+        [
+            (header::CONTENT_TYPE, "image/svg+xml"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; style-src 'unsafe-inline'",
+            ),
+        ],
         svg,
     )
         .into_response()
@@ -898,7 +1049,11 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let web_port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
-            let _ = axum::serve(listener, router).await;
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
         });
 
         let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -929,9 +1084,10 @@ mod tests {
             .json()
             .await
             .unwrap();
+        assert_eq!(login_res["mustChangePassword"], true);
         let token = login_res["token"].as_str().unwrap().to_string();
 
-        // 3. Query registered DDD southbound protocols (`sandbox` + `qq`)
+        // 3. Query registered DDD southbound protocols (`sandbox` + `qq`) - GET is allowed while mustChangePassword=true
         let protos_res: Value = client
             .get(format!("{base}/api/protocols"))
             .header("X-XBot-Token", &token)
@@ -942,6 +1098,39 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(protos_res["list"].as_array().unwrap().len(), 2);
+
+        // 3b. Verify mutating endpoints return 403 Forbidden while mustChangePassword=true
+        let blocked_resp = client
+            .post(format!("{base}/api/accounts"))
+            .header("X-XBot-Token", &token)
+            .json(&json!({
+                "protocol": "sandbox",
+                "botId": 99999,
+                "nickname": "Blocked",
+                "autoConnect": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked_resp.status(), StatusCode::FORBIDDEN);
+        let blocked_json: Value = blocked_resp.json().await.unwrap();
+        assert_eq!(blocked_json["success"], false);
+        assert_eq!(blocked_json["mustChangePassword"], true);
+
+        // 3c. Change initial admin password via `/api/auth/change-password`
+        let chg_resp = client
+            .post(format!("{base}/api/auth/change-password"))
+            .header("X-XBot-Token", &token)
+            .json(&json!({
+                "oldPassword": pwd,
+                "newPassword": "NewAdminPassword#2026"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(chg_resp.status(), StatusCode::OK);
+        let chg_json: Value = chg_resp.json().await.unwrap();
+        assert_eq!(chg_json["success"], true);
 
         // 4. Create QQ ACL skeleton account (autoConnect=true records NotImplemented cleanly)
         let qq_res: Value = client
