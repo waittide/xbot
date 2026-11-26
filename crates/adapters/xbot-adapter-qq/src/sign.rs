@@ -5,8 +5,52 @@ use std::time::Duration;
 use async_trait::async_trait;
 use prost::Message;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use crate::error::Result;
+use crate::app_info::BotAppInfo;
+use crate::error::{NtqqError, Result};
+
+/// Default local Docker NTQQ SignServer endpoint (`ntqq-sign`).
+pub const DEFAULT_LOCAL_SIGN_URL: &str = "http://127.0.0.1:13006/api/sign";
+
+/// Environment variable fallback when `BotConfig.sign_url` is unset/empty.
+pub const SIGN_URL_ENV: &str = "XBOT_QQ_SIGN_URL";
+
+/// Environment variable fallback when `BotConfig.sign_token` is unset/empty.
+pub const SIGN_TOKEN_ENV: &str = "XBOT_QQ_SIGN_TOKEN";
+
+/// Resolves the effective SignServer URL from explicit config, `XBOT_QQ_SIGN_URL`, or `DEFAULT_LOCAL_SIGN_URL`.
+pub fn resolve_sign_url(explicit: Option<&str>) -> String {
+    if let Some(url) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return url.to_string();
+    }
+    if let Ok(env_url) = std::env::var(SIGN_URL_ENV) {
+        let trimmed = env_url.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    DEFAULT_LOCAL_SIGN_URL.to_string()
+}
+
+/// Resolves the optional SignServer Bearer token from explicit config or `XBOT_QQ_SIGN_TOKEN`.
+pub fn resolve_sign_token(explicit: Option<&str>) -> Option<String> {
+    if let Some(tok) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(tok.to_string());
+    }
+    if let Ok(env_tok) = std::env::var(SIGN_TOKEN_ENV) {
+        let trimmed = env_tok.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+/// Returns `true` when `cmd` is a critical login/authentication SSO command that MUST carry a valid signature.
+pub fn is_critical_sign_command(cmd: &str) -> bool {
+    CRITICAL_SIGN_COMMANDS.contains(cmd)
+}
 
 #[derive(Clone, PartialEq, Message)]
 pub struct SsoSecureInfo {
@@ -18,10 +62,24 @@ pub struct SsoSecureInfo {
     pub sec_extra: Option<Vec<u8>>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct SignRequestContext<'a> {
+    pub uin: i64,
+    pub cmd: &'a str,
+    pub seq: i32,
+    pub body: &'a [u8],
+    pub guid: &'a [u8],
+    pub qua: &'a str,
+}
+
 #[async_trait]
 pub trait BotSignProvider: Send + Sync {
     fn is_whitelist_command(&self, cmd: &str) -> bool {
         WHITELIST_COMMANDS.contains(cmd)
+    }
+
+    fn is_critical_command(&self, cmd: &str) -> bool {
+        is_critical_sign_command(cmd)
     }
 
     async fn get_sec_sign(
@@ -31,56 +89,194 @@ pub trait BotSignProvider: Send + Sync {
         seq: i32,
         body: &[u8],
     ) -> Result<Option<SsoSecureInfo>>;
+
+    async fn get_sec_sign_with_context(
+        &self,
+        ctx: SignRequestContext<'_>,
+    ) -> Result<Option<SsoSecureInfo>> {
+        self.get_sec_sign(ctx.uin, ctx.cmd, ctx.seq, ctx.body).await
+    }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DefaultSignProvider {
     url: String,
+    token: Option<String>,
     client: reqwest::Client,
 }
 
+impl std::fmt::Debug for DefaultSignProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DefaultSignProvider")
+            .field("url", &self.url)
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
+}
+
 #[derive(Serialize)]
-struct SignRequest<'a> {
+struct ClassicSignRequest<'a> {
     cmd: &'a str,
     seq: i32,
     src: String,
+    uin: i64,
 }
 
-#[derive(Deserialize)]
-struct SignResponse {
-    value: SignValue,
+#[derive(Serialize)]
+struct MilkySecSignRequest<'a> {
+    uin: i64,
+    command: &'a str,
+    seq: i32,
+    body: String,
+    guid: String,
+    qua: &'a str,
 }
 
-#[derive(Deserialize)]
-struct SignValue {
-    #[serde(default)]
+#[derive(Default, Deserialize)]
+struct SignFields {
+    #[serde(default, alias = "sec_sign", alias = "secSign")]
     sign: String,
-    #[serde(default)]
+    #[serde(default, alias = "sec_token", alias = "secToken")]
     token: String,
-    #[serde(default)]
+    #[serde(default, alias = "sec_extra", alias = "secExtra")]
     extra: String,
+}
+
+fn is_sec_sign_endpoint(raw_url: &str) -> bool {
+    let trimmed = raw_url.trim();
+    if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+        return parsed.path().trim_end_matches('/').ends_with("/sec-sign");
+    }
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    without_query.trim_end_matches('/').ends_with("/sec-sign")
+}
+
+fn decode_hex_field(
+    field_name: &str,
+    raw_hex: &str,
+) -> std::result::Result<Option<Vec<u8>>, String> {
+    let trimmed = raw_hex.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let clean = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if clean.is_empty() {
+        return Ok(None);
+    }
+    hex::decode(clean)
+        .map(Some)
+        .map_err(|e| format!("字段 `{field_name}` 不是有效的十六进制字符串: {e}"))
+}
+
+fn extract_sign_fields(
+    root: &Value,
+    milky_dialect: bool,
+) -> std::result::Result<SignFields, String> {
+    let obj = root
+        .as_object()
+        .ok_or_else(|| "签名服务返回的 JSON 根节点不是对象".to_string())?;
+
+    if let Some(code) = obj.get("code").and_then(Value::as_i64)
+        && code != 0
+    {
+        let msg = obj
+            .get("message")
+            .or_else(|| obj.get("msg"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown error");
+        return Err(format!("签名服务返回业务错误 (code={code}): {msg}"));
+    }
+
+    if let Some(val_node) = obj.get("value").filter(|v| v.is_object()) {
+        return serde_json::from_value::<SignFields>(val_node.clone())
+            .map_err(|e| format!("解析 `value` 签名字段失败: {e}"));
+    }
+
+    if let Some(data_node) = obj.get("data").filter(|v| v.is_object()) {
+        return serde_json::from_value::<SignFields>(data_node.clone())
+            .map_err(|e| format!("解析 `data` 签名字段失败: {e}"));
+    }
+
+    if !milky_dialect
+        && (obj.contains_key("sign")
+            || obj.contains_key("sec_sign")
+            || obj.contains_key("token")
+            || obj.contains_key("extra"))
+    {
+        return serde_json::from_value::<SignFields>(root.clone())
+            .map_err(|e| format!("解析扁平签名字段失败: {e}"));
+    }
+
+    Err("响应 JSON 缺少 `value` / `data` / `sign` 签名字段".to_string())
+}
+
+fn truncate_preview(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out: String = trimmed.chars().take(max_chars).collect();
+    if trimmed.chars().count() > max_chars {
+        out.push_str("...");
+    }
+    format!(" ({out})")
 }
 
 impl DefaultSignProvider {
     pub fn new(url: impl Into<String>) -> Self {
+        Self::with_token(url, None)
+    }
+
+    pub fn with_token(url: impl Into<String>, token: Option<String>) -> Self {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()
             .unwrap_or_default();
+        let normalized_token = token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
         Self {
-            url: url.into(),
+            url: url.into().trim().to_string(),
+            token: normalized_token,
             client,
         }
     }
 
-    pub fn linux_default(app_client_version: u16) -> Self {
-        Self::new(format!(
-            "https://sign.lagrangecore.org/api/sign/{app_client_version}"
-        ))
+    pub fn from_config_or_env(sign_url: Option<&str>, sign_token: Option<&str>) -> Self {
+        Self::with_token(resolve_sign_url(sign_url), resolve_sign_token(sign_token))
+    }
+
+    pub fn linux_default(_app_client_version: u16) -> Self {
+        Self::from_config_or_env(None, None)
     }
 
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    pub fn has_token(&self) -> bool {
+        self.token.is_some()
+    }
+
+    pub fn is_milky_sec_sign(&self) -> bool {
+        is_sec_sign_endpoint(&self.url)
+    }
+
+    fn handle_sign_failure(
+        &self,
+        cmd: &str,
+        is_critical: bool,
+        reason: String,
+    ) -> Result<Option<SsoSecureInfo>> {
+        if is_critical {
+            Err(NtqqError::Auth(reason))
+        } else {
+            tracing::warn!(command = %cmd, "{reason}");
+            Ok(None)
+        }
     }
 }
 
@@ -88,56 +284,201 @@ impl DefaultSignProvider {
 impl BotSignProvider for DefaultSignProvider {
     async fn get_sec_sign(
         &self,
-        _uin: i64,
+        uin: i64,
         cmd: &str,
         seq: i32,
         body: &[u8],
     ) -> Result<Option<SsoSecureInfo>> {
-        if !self.is_whitelist_command(cmd) || self.url.is_empty() {
+        let default_app = BotAppInfo::linux();
+        let empty_guid = [0u8; 16];
+        self.get_sec_sign_with_context(SignRequestContext {
+            uin,
+            cmd,
+            seq,
+            body,
+            guid: &empty_guid,
+            qua: &default_app.qua,
+        })
+        .await
+    }
+
+    async fn get_sec_sign_with_context(
+        &self,
+        ctx: SignRequestContext<'_>,
+    ) -> Result<Option<SsoSecureInfo>> {
+        if !self.is_whitelist_command(ctx.cmd) {
             return Ok(None);
         }
 
-        let payload = SignRequest {
-            cmd,
-            seq,
-            src: hex::encode_upper(body),
+        let is_critical = self.is_critical_command(ctx.cmd);
+        if self.url.is_empty() {
+            return self.handle_sign_failure(
+                ctx.cmd,
+                is_critical,
+                format!(
+                    "QQ 关键登录指令 `{}` 签名失败：签名服务地址 (signServerUrl) 为空，请确认本地 ntqq-sign 容器已启动 ({DEFAULT_LOCAL_SIGN_URL}) 或配置有效的签名服务地址",
+                    ctx.cmd
+                ),
+            );
+        }
+
+        let milky = self.is_milky_sec_sign();
+        let mut req_builder = self.client.post(&self.url);
+        if let Some(tok) = &self.token {
+            req_builder = req_builder.bearer_auth(tok);
+        }
+
+        req_builder = if milky {
+            req_builder.json(&MilkySecSignRequest {
+                uin: ctx.uin,
+                command: ctx.cmd,
+                seq: ctx.seq,
+                body: hex::encode(ctx.body),
+                guid: hex::encode(ctx.guid),
+                qua: ctx.qua,
+            })
+        } else {
+            req_builder.json(&ClassicSignRequest {
+                cmd: ctx.cmd,
+                seq: ctx.seq,
+                src: hex::encode_upper(ctx.body),
+                uin: ctx.uin,
+            })
         };
 
-        let resp = match self.client.post(&self.url).json(&payload).send().await {
-            Ok(r) if r.status().is_success() => r,
-            Ok(r) => {
-                tracing::warn!("sign provider returned HTTP {} for {}", r.status(), cmd);
-                return Ok(None);
-            }
+        let resp = match req_builder.send().await {
+            Ok(r) => r,
             Err(e) => {
-                tracing::warn!("sign provider request failed for {}: {}", cmd, e);
-                return Ok(None);
+                return self.handle_sign_failure(
+                    ctx.cmd,
+                    is_critical,
+                    format!(
+                        "QQ 登录/协议指令 `{}` 请求签名服务 ({}) 失败：{e}。请确认本地 ntqq-sign 容器已启动并监听对应端口，或检查 signServerUrl 配置",
+                        ctx.cmd, self.url
+                    ),
+                );
             }
         };
 
-        let parsed: SignResponse = match resp.json().await {
+        let status = resp.status();
+        if !status.is_success() {
+            let preview = resp
+                .text()
+                .await
+                .map(|t| truncate_preview(&t, 160))
+                .unwrap_or_default();
+            return self.handle_sign_failure(
+                ctx.cmd,
+                is_critical,
+                format!(
+                    "QQ 登录/协议指令 `{}` 签名服务 ({}) 返回 HTTP {status}{preview}。请检查签名服务路径或 signServerToken 鉴权令牌是否正确",
+                    ctx.cmd, self.url
+                ),
+            );
+        }
+
+        let raw_json: Value = match resp.json().await {
             Ok(v) => v,
             Err(e) => {
-                tracing::warn!("failed to decode sign provider response for {}: {}", cmd, e);
-                return Ok(None);
+                return self.handle_sign_failure(
+                    ctx.cmd,
+                    is_critical,
+                    format!(
+                        "QQ 登录/协议指令 `{}` 解析签名服务 ({}) JSON 响应失败：{e}",
+                        ctx.cmd, self.url
+                    ),
+                );
             }
         };
 
-        let decode_opt = |h: &str| -> Option<Vec<u8>> {
-            if h.is_empty() {
-                None
-            } else {
-                hex::decode(h).ok()
+        let fields = match extract_sign_fields(&raw_json, milky) {
+            Ok(f) => f,
+            Err(detail) => {
+                return self.handle_sign_failure(
+                    ctx.cmd,
+                    is_critical,
+                    format!(
+                        "QQ 登录/协议指令 `{}` 签名服务 ({}) 响应无效：{detail}",
+                        ctx.cmd, self.url
+                    ),
+                );
             }
         };
+
+        let sec_sign = match decode_hex_field("sign", &fields.sign) {
+            Ok(v) => v,
+            Err(detail) => {
+                return self.handle_sign_failure(
+                    ctx.cmd,
+                    is_critical,
+                    format!(
+                        "QQ 登录/协议指令 `{}` 签名服务 ({}) 返回的签名格式错误：{detail}",
+                        ctx.cmd, self.url
+                    ),
+                );
+            }
+        };
+
+        let sec_token = match decode_hex_field("token", &fields.token) {
+            Ok(v) => v,
+            Err(detail) => {
+                return self.handle_sign_failure(
+                    ctx.cmd,
+                    is_critical,
+                    format!(
+                        "QQ 登录/协议指令 `{}` 签名服务 ({}) 返回的 token 格式错误：{detail}",
+                        ctx.cmd, self.url
+                    ),
+                );
+            }
+        };
+
+        let sec_extra = match decode_hex_field("extra", &fields.extra) {
+            Ok(v) => v,
+            Err(detail) => {
+                return self.handle_sign_failure(
+                    ctx.cmd,
+                    is_critical,
+                    format!(
+                        "QQ 登录/协议指令 `{}` 签名服务 ({}) 返回的 extra 格式错误：{detail}",
+                        ctx.cmd, self.url
+                    ),
+                );
+            }
+        };
+
+        if sec_sign.as_ref().is_none_or(Vec::is_empty) {
+            return self.handle_sign_failure(
+                ctx.cmd,
+                is_critical,
+                format!(
+                    "QQ 关键登录指令 `{}` 签名服务 ({}) 返回了空签名 (sec_sign 为空)，已拒绝发送未签名登录请求以避免触发「请升级版本」拦截",
+                    ctx.cmd, self.url
+                ),
+            );
+        }
 
         Ok(Some(SsoSecureInfo {
-            sec_sign: decode_opt(&parsed.value.sign),
-            sec_token: decode_opt(&parsed.value.token),
-            sec_extra: decode_opt(&parsed.value.extra),
+            sec_sign,
+            sec_token,
+            sec_extra,
         }))
     }
 }
+
+/// Critical login/authentication SSO commands that MUST NOT silently fall back to unsigned packets.
+pub static CRITICAL_SIGN_COMMANDS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    HashSet::from([
+        "wtlogin.trans_emp",
+        "wtlogin.login",
+        "wtlogin.exchange_emp",
+        "trpc.login.ecdh.EcdhService.SsoKeyExchange",
+        "trpc.login.ecdh.EcdhService.SsoNTLoginPasswordLogin",
+        "trpc.login.ecdh.EcdhService.SsoNTLoginEasyLogin",
+        "trpc.login.ecdh.EcdhService.SsoNTLoginPasswordLoginNewDevice",
+        "trpc.login.ecdh.EcdhService.SsoNTLoginPasswordLoginUnusualDevice",
+    ])
+});
 
 /// Commands requiring SSO signature (aligned with `Lagrange.Core/Common/BotSignProvider.cs`).
 pub static WHITELIST_COMMANDS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {

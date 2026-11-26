@@ -49,7 +49,7 @@ use crate::services::{
     parse_offline_file_upload_oidb, parse_password_login_response, parse_pb_send_msg,
     parse_sso_info_sync, resolve_media_input, upload_chunks_to_highway, upload_ntv2_via_highway,
 };
-use crate::sign::{BotSignProvider, DefaultSignProvider};
+use crate::sign::{BotSignProvider, DefaultSignProvider, SignRequestContext};
 use crate::wtlogin::{
     QrCodeFetchResult, QrCodeQueryResult, QrCodeState, build_trans_emp_12, build_trans_emp_31,
     build_wtlogin_0810_qrcode, parse_trans_emp_12, parse_trans_emp_31, parse_wtlogin_0810,
@@ -106,14 +106,9 @@ impl NtqqClient {
         event_tx: broadcast::Sender<DomainEvent>,
     ) -> Arc<Self> {
         let app_info = BotAppInfo::for_protocol(config.protocol);
-        let sign_provider: Arc<dyn BotSignProvider> = match &config.sign_url {
-            Some(url) if !url.trim().is_empty() => {
-                Arc::new(DefaultSignProvider::new(url.trim().to_string()))
-            }
-            _ => Arc::new(DefaultSignProvider::linux_default(
-                app_info.app_client_version,
-            )),
-        };
+        let sign_provider: Arc<dyn BotSignProvider> = Arc::new(
+            DefaultSignProvider::from_config_or_env(config.sign_url.as_deref(), None),
+        );
 
         Arc::new(Self {
             config,
@@ -473,10 +468,20 @@ impl NtqqClient {
             .ok_or_else(|| NtqqError::Closed("TCP transport not connected".to_string()))?;
 
         let seq = self.next_sequence();
-        let uin = self.uin().await;
+        let (uin, guid) = {
+            let ks = self.keystore.read().await;
+            (ks.uin, ks.guid.clone())
+        };
         let sec_info = self
             .sign_provider
-            .get_sec_sign(uin, command, seq, &body)
+            .get_sec_sign_with_context(SignRequestContext {
+                uin,
+                cmd: command,
+                seq,
+                body: &body,
+                guid: &guid,
+                qua: &self.app_info.qua,
+            })
             .await?;
 
         let frame = {
