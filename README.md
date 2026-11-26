@@ -14,7 +14,7 @@
 .
 ├── src/main.rs                           # 二进制启动入口 (xbot)
 ├── crates/
-│   ├── xbot-domain/                      # 【领域层】零基础设施依赖：实体、值对象、领域事件、南向/仓储端口 Trait
+│   ├── xbot-domain/                      # 【领域层】纯领域核心（仅最小化依赖 serde / thiserror / tokio::sync 通道契约，零网络与存储实现）：实体、值对象、领域事件、南向/仓储端口 Trait
 │   ├── xbot-app/                         # 【应用层】ProtocolRegistry 协议注册表、BotOrchestrator 多实例生命周期编排
 │   ├── xbot-infra/                       # 【基础设施层】SQLite WAL 消息仓库、JSON 配置仓储、Scrypt + TOTP 2FA、日志中心
 │   ├── xbot-onebot/                      # 【北向适配层】标准 OneBot v11 动作分发、事件转换与四类网络适配器
@@ -76,14 +76,24 @@ cd ..
 ### 2. 编译并启动 XBot 服务端
 
 ```bash
-# 可通过环境变量指定初始管理员密码与监听地址
+# 可通过环境变量或 CLI 参数指定初始管理员密码、监听地址与目录
 XBOT_WEB_PASSWORD="YourStrongPassword123!" \
 XBOT_HOST="127.0.0.1" \
 XBOT_PORT="5099" \
-cargo run --release
+cargo run --release -- --host 127.0.0.1 --port 5099 --data-dir . --web-dist web/dist
 ```
 
-若未设置 `XBOT_WEB_PASSWORD`，首次启动时会自动生成高强度随机密码并打印在终端日志中（哈希持久化于 `config/web.json`）。
+常用 CLI 参数与环境变量说明（可执行 `cargo run -- --help` 查看完整帮助）：
+- `--host <ADDR>` / `XBOT_HOST`：Web 控制台监听地址（默认 `127.0.0.1`）
+- `--port <PORT>` / `XBOT_PORT`：Web 控制台监听端口（默认 `5099`）
+- `--data-dir <PATH>`（别名 `--dir`）/ `XBOT_DATA_DIR`：工作数据根目录（包含 `config/` 与 `data/`，默认 `.`）
+- `--web-dist <PATH>` / `XBOT_WEB_DIST`：前端静态产物目录（默认 `web/dist`）
+- `--help` (`-h`) / `--version` (`-V`)：打印命令行帮助或版本信息
+- `XBOT_WEB_PASSWORD`：首次初始化时的管理员密码（满足强度要求时无需强制改密）
+- `XBOT_TRUST_PROXY`：设为 `1` 或 `true` 时，登录限流信任反向代理传入的 `X-Forwarded-For` 客户端 IP（默认关闭，仅使用直连对端 Socket IP）
+- `XBOT_CORS_ORIGIN`：可选允许的跨域来源列表（默认同源严格策略）
+
+若未设置 `XBOT_WEB_PASSWORD`，首次启动时会自动生成高强度随机密码并仅通过标准错误流（`stderr`）打印在终端提示中（哈希持久化于 `config/web.json`，且首次登录后需修改初始密码）。
 
 打开浏览器访问 `http://127.0.0.1:5099`：
 1. 使用管理员密码登录 **Google Material Design 3** 控制台。
