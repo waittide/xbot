@@ -30,7 +30,7 @@ export function connectSse(
       const resp = await fetch(path, {
         headers: {
           Accept: 'text/event-stream',
-          'X-SnowLuma-Token': token,
+          'X-XBot-Token': token,
         },
         signal: controller.signal,
       })

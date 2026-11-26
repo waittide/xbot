@@ -1,4 +1,4 @@
-const TOKEN_KEY = 'snowluma_token'
+const TOKEN_KEY = 'xbot_token'
 
 export function getStoredToken(): string {
   return localStorage.getItem(TOKEN_KEY) || ''
@@ -25,7 +25,7 @@ export async function apiFetch<T>(
   const headers = new Headers(init.headers || {})
   const token = getStoredToken()
   if (token) {
-    headers.set('X-SnowLuma-Token', token)
+    headers.set('X-XBot-Token', token)
   }
   if (init.body && typeof init.body === 'string' && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json')

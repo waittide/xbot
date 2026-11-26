@@ -33,7 +33,7 @@ const segmentTypes = [
 function defaultDataFor(type: string): Record<string, unknown> {
   switch (type) {
     case 'text':
-      return { text: '你好，世界！' }
+      return { text: '你好，XBot！' }
     case 'at':
       return { qq: '20001' }
     case 'face':
@@ -41,13 +41,13 @@ function defaultDataFor(type: string): Record<string, unknown> {
     case 'reply':
       return { id: '1' }
     case 'image':
-      return { file: 'https://q1.qlogo.cn/g?b=qq&nk=10001&s=100' }
+      return { file: 'https://example.com/sample.png' }
     case 'record':
       return { file: 'https://example.com/voice.amr' }
     case 'video':
       return { file: 'https://example.com/demo.mp4' }
     case 'json':
-      return { data: '{"app":"com.tencent.miniapp","prompt":"测试卡片"}' }
+      return { data: '{"app":"xbot.card","prompt":"测试卡片"}' }
     case 'poke':
       return { type: '1', id: '-1' }
     case 'node':
@@ -106,7 +106,7 @@ async function handleUploadMedia(idx: number, ev: Event) {
       {
         method: 'POST',
         headers: {
-          'X-SnowLuma-Token': getStoredToken(),
+          'X-XBot-Token': getStoredToken(),
           'Content-Type': 'application/octet-stream',
         },
         body: buf,
@@ -132,7 +132,6 @@ async function handleUploadMedia(idx: number, ev: Event) {
 
 <template>
   <div class="space-y-3.5">
-    <!-- MD3 Assist Chips Bar -->
     <div class="flex flex-wrap gap-2">
       <button
         v-for="st in segmentTypes"

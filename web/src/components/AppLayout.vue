@@ -31,8 +31,8 @@ const isDrawerExpanded = computed(() => appStore.appearance.sidebarPinned)
 
 const navItems = [
   { to: '/', name: 'overview', label: '总览', shortLabel: '总览', icon: LayoutDashboard },
-  { to: '/accounts', name: 'accounts', label: '账号实例', shortLabel: '账号', icon: Users },
-  { to: '/config', name: 'config', label: '节点配置', shortLabel: '配置', icon: Network },
+  { to: '/accounts', name: 'accounts', label: '机器人实例', shortLabel: '实例', icon: Users },
+  { to: '/config', name: 'config', label: 'OneBot 网关', shortLabel: '网关', icon: Network },
   { to: '/logs', name: 'logs', label: '实时日志', shortLabel: '日志', icon: ScrollText },
   { to: '/debug', name: 'debug', label: '调试控制台', shortLabel: '调试', icon: TerminalSquare },
   { to: '/settings', name: 'settings', label: '系统设置', shortLabel: '设置', icon: Settings },
@@ -75,7 +75,6 @@ async function handleLogout() {
       class="hidden md:flex flex-col shrink-0 select-none transition-[width] duration-250 ease-[cubic-bezier(0.2,0,0,1)] py-3"
       :class="isDrawerExpanded ? 'w-66 px-3' : 'w-20 items-center px-2'"
     >
-      <!-- Rail / Drawer Header -->
       <div
         class="flex items-center h-14 mb-2"
         :class="isDrawerExpanded ? 'justify-between px-2 w-full' : 'justify-center'"
@@ -87,8 +86,8 @@ async function handleLogout() {
             <Bot class="w-5 h-5" />
           </div>
           <div class="truncate">
-            <div class="md-title-medium truncate">SnowLagrange</div>
-            <div class="md-label-small text-md-on-surface-variant">OneBot v11 · MD3</div>
+            <div class="md-title-medium truncate">XBot</div>
+            <div class="md-label-small text-md-on-surface-variant">OneBot v11 · DDD</div>
           </div>
         </div>
 
@@ -109,11 +108,11 @@ async function handleLogout() {
           type="button"
           class="md-fab"
           :class="isDrawerExpanded ? 'w-full px-5 justify-start' : 'w-14'"
-          title="接入或新建机器人实例"
+          title="添加多协议机器人实例"
           @click="router.push('/accounts')"
         >
           <Plus class="w-5 h-5 shrink-0" />
-          <span v-if="isDrawerExpanded" class="truncate">接入机器人</span>
+          <span v-if="isDrawerExpanded" class="truncate">新建机器人</span>
         </button>
       </div>
 
@@ -134,7 +133,6 @@ async function handleLogout() {
               : 'group flex flex-col items-center gap-1 py-1 text-center'
           "
         >
-          <!-- Expanded Drawer Item -->
           <template v-if="isDrawerExpanded">
             <component :is="item.icon" class="w-5 h-5 shrink-0" />
             <span class="truncate flex-1">{{ item.label }}</span>
@@ -146,7 +144,6 @@ async function handleLogout() {
             </span>
           </template>
 
-          <!-- Compact MD3 Rail Item (56x32px Active Pill Indicator) -->
           <template v-else>
             <div
               class="relative w-14 h-8 rounded-full flex items-center justify-center transition-colors"
@@ -178,12 +175,11 @@ async function handleLogout() {
         </RouterLink>
       </nav>
 
-      <!-- Drawer Footer -->
       <div
         v-if="isDrawerExpanded"
         class="mt-2 pt-3 px-4 border-t border-md-outline-variant/60 flex items-center justify-between md-body-small text-md-on-surface-variant"
       >
-        <span>Rust Edition 2024</span>
+        <span>XBot Hexagonal Core</span>
         <span class="font-mono tabular-nums">v0.1.0</span>
       </div>
     </aside>
@@ -203,7 +199,7 @@ async function handleLogout() {
             <div class="w-8 h-8 rounded-xl bg-md-primary text-md-on-primary flex items-center justify-center">
               <Bot class="w-4.5 h-4.5" />
             </div>
-            <span class="md-title-medium">SnowLagrange</span>
+            <span class="md-title-medium">XBot</span>
           </div>
           <button type="button" class="md-icon-btn" @click="mobileDrawerOpen = false">
             <X class="w-5 h-5" />
@@ -232,7 +228,6 @@ async function handleLogout() {
     <div
       class="flex-1 flex flex-col min-w-0 bg-md-surface md:my-2 md:mr-2 md:rounded-[28px] overflow-hidden border border-md-outline-variant/40"
     >
-      <!-- MD3 Small/Medium Top App Bar -->
       <header
         class="h-16 shrink-0 px-4 md:px-6 flex items-center justify-between transition-colors duration-200"
         :class="
@@ -252,7 +247,7 @@ async function handleLogout() {
           </button>
           <div class="truncate">
             <h1 class="md-title-large truncate">
-              {{ (route.meta.title as string) || '管理控制台' }}
+              {{ (route.meta.title as string) || 'XBot 控制台' }}
             </h1>
             <p class="md-body-small text-md-on-surface-variant truncate hidden sm:block">
               {{ (route.meta.subtitle as string) || '' }}
@@ -261,7 +256,6 @@ async function handleLogout() {
         </div>
 
         <div class="flex items-center gap-2">
-          <!-- Initial Password Security Assist Chip -->
           <RouterLink
             v-if="appStore.mustChangePassword"
             to="/settings"
@@ -271,7 +265,6 @@ async function handleLogout() {
             <span>请修改初始密码</span>
           </RouterLink>
 
-          <!-- Live SSE Status Chip -->
           <div
             class="inline-flex items-center gap-2 h-8 px-3 rounded-lg border border-md-outline-variant bg-md-surface-container-low md-label-medium"
           >
@@ -315,7 +308,6 @@ async function handleLogout() {
         </div>
       </header>
 
-      <!-- Scrollable Viewport -->
       <main
         class="flex-1 overflow-y-auto px-4 md:px-6 pb-6 pt-2"
         @scroll.passive="onMainScroll"

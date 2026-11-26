@@ -5,15 +5,33 @@ export interface UiAppearance {
   sidebarPinned: boolean
 }
 
+export interface ProtocolFieldSpec {
+  key: string
+  label: string
+  fieldType: 'text' | 'password' | 'number' | string
+  required: boolean
+  placeholder: string
+  defaultValue: string
+  help: string
+}
+
+export interface ProtocolDescriptor {
+  id: string
+  displayName: string
+  summary: string
+  implemented: boolean
+  badge: string
+  fields: ProtocolFieldSpec[]
+}
+
 export interface AccountSummary {
-  uin: string
+  botId: string
   nickname: string
   status: 'online' | 'offline' | 'error' | string
-  mode: 'ntqq' | 'sandbox' | string
-  deviceName: string
   protocol: string
-  autoLogin: boolean
-  hasKeystore: boolean
+  protocolName: string
+  protocolImplemented: boolean
+  autoConnect: boolean
   lastError?: string
 }
 
@@ -27,20 +45,10 @@ export interface AdapterRuntimeStatus {
 }
 
 export interface ConnectionSummary {
-  uin: string
+  botId: string
   nickname: string
-  adapters: AdapterRuntimeStatus[]
-}
-
-export interface QrLoginSession {
-  sessionId: string
   protocol: string
-  state: 'waiting_scan' | 'scanned' | 'confirmed' | 'expired' | 'canceled' | 'error' | string
-  qrUrl: string
-  qrSvg: string
-  qrPngBase64?: string
-  uin?: string
-  error?: string
+  adapters: AdapterRuntimeStatus[]
 }
 
 export interface HttpServerConfig {
@@ -114,7 +122,7 @@ export interface LogEntry {
   id: number
   time: string
   level: 'trace' | 'debug' | 'info' | 'warn' | 'error' | string
-  uin?: string
+  bot_id?: string
   scope: string
   message: string
   line: string
@@ -178,8 +186,9 @@ export interface StorageSnapshot {
     logsBytes: number
   }
   accounts: Array<{
-    uin: string
+    botId: string
     nickname: string
+    protocol: string
     online: boolean
     totalBytes: number
     messagesBytes: number

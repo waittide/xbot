@@ -107,7 +107,6 @@ html.dark {
   --color-md-inverse-on-surface: var(--md-sys-color-inverse-on-surface);
   --color-md-inverse-primary: var(--md-sys-color-inverse-primary);
 
-  /* Semantic aliases */
   --color-primary: var(--md-sys-color-primary);
   --color-primary-fg: var(--md-sys-color-on-primary);
   --color-background: var(--md-sys-color-surface);
@@ -686,7 +685,7 @@ body {
 
 .md-dialog {
   width: 100%;
-  max-width: 28rem;
+  max-width: 30rem;
   border-radius: 28px;
   background-color: var(--md-sys-color-surface-container-high);
   color: var(--md-sys-color-on-surface);

@@ -4,7 +4,7 @@ import { connectSse, type SseStatus, type SseSubscription } from '../api/sse'
 import type {
   AccountSummary,
   ConnectionSummary,
-  QrLoginSession,
+  ProtocolDescriptor,
   UiAppearance,
 } from '../api/types'
 
@@ -18,9 +18,9 @@ export const appStore = reactive({
   token: getStoredToken(),
   mustChangePassword: false,
   sseStatus: 'disconnected' as SseStatus,
+  protocols: [] as ProtocolDescriptor[],
   accounts: [] as AccountSummary[],
   connections: [] as ConnectionSummary[],
-  qrSession: null as QrLoginSession | null,
   selectedDebugAction: '',
   appearance: {
     mode: 'system',
@@ -52,10 +52,6 @@ export function dismissToast(id: number): void {
   if (idx !== -1) appStore.toasts.splice(idx, 1)
 }
 
-/**
- * Convert #RRGGBB seed hex into perceptual OKLCH { l, c, h } so we can
- * synthesize a complete Google Material Design 3 (Material You) tonal scheme.
- */
 function hexToOklch(hex: string): { l: number; c: number; h: number } {
   const clean = hex.replace('#', '').trim()
   const full =
@@ -213,7 +209,7 @@ export async function loadPublicAppearance(): Promise<void> {
       Object.assign(appStore.appearance, res.appearance)
     }
   } catch {
-    // fallback to default MD3 seed
+    // fallback
   }
   applyAppearanceToDom(appStore.appearance)
 }
@@ -234,10 +230,12 @@ export async function saveAppearance(next: Partial<UiAppearance>): Promise<void>
 
 export async function refreshAccountsAndConnections(): Promise<void> {
   if (!appStore.token) return
-  const [accRes, connRes] = await Promise.all([
+  const [protoRes, accRes, connRes] = await Promise.all([
+    apiFetch<{ list: ProtocolDescriptor[] }>('/api/protocols'),
     apiFetch<{ list: AccountSummary[] }>('/api/accounts'),
     apiFetch<{ list: ConnectionSummary[] }>('/api/connections'),
   ])
+  appStore.protocols = protoRes.list || []
   appStore.accounts = accRes.list || []
   appStore.connections = connRes.list || []
 }
@@ -254,8 +252,6 @@ export function startRealtimeStateStream(): void {
         appStore.accounts = obj.data as AccountSummary[]
       } else if (obj.resource === 'connections' && Array.isArray(obj.data)) {
         appStore.connections = obj.data as ConnectionSummary[]
-      } else if (obj.resource === 'qrcode' && obj.data) {
-        appStore.qrSession = obj.data as QrLoginSession
       }
     },
     (st) => {
