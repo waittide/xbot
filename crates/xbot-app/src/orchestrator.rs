@@ -146,6 +146,43 @@ impl BotOrchestrator {
         self.broadcast_full_state().await;
     }
 
+    fn spawn_session_event_listener(
+        self: &Arc<Self>,
+        bot_id: i64,
+        session: &Arc<dyn ProtocolSession>,
+    ) -> AbortHandle {
+        let orch_weak = Arc::downgrade(self);
+        let mut rx = session.subscribe_events();
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => {
+                        let Some(orch) = orch_weak.upgrade() else {
+                            break;
+                        };
+                        if matches!(ev, DomainEvent::Online { .. } | DomainEvent::Offline { .. }) {
+                            orch.broadcast_full_state().await;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        tracing::warn!(
+                            bot_id = %bot_id,
+                            skipped = n,
+                            "BotOrchestrator event listener lagged; resyncing state"
+                        );
+                        let Some(orch) = orch_weak.upgrade() else {
+                            break;
+                        };
+                        orch.broadcast_full_state().await;
+                        continue;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        })
+        .abort_handle()
+    }
+
     async fn mount_account(
         self: &Arc<Self>,
         rec: PersistedAccount,
@@ -189,36 +226,7 @@ impl BotOrchestrator {
             );
         }
 
-        let orch_weak = Arc::downgrade(self);
-        let mut rx = session.subscribe_events();
-        let event_listener_abort = tokio::spawn(async move {
-            loop {
-                match rx.recv().await {
-                    Ok(ev) => {
-                        let Some(orch) = orch_weak.upgrade() else {
-                            break;
-                        };
-                        if matches!(ev, DomainEvent::Online { .. } | DomainEvent::Offline { .. }) {
-                            orch.broadcast_full_state().await;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::warn!(
-                            bot_id = %bot_id,
-                            skipped = n,
-                            "BotOrchestrator event listener lagged; resyncing state"
-                        );
-                        let Some(orch) = orch_weak.upgrade() else {
-                            break;
-                        };
-                        orch.broadcast_full_state().await;
-                        continue;
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        })
-        .abort_handle();
+        let event_listener_abort = self.spawn_session_event_listener(bot_id, &session);
 
         let managed = Arc::new(ManagedBot {
             bot_id,
@@ -234,6 +242,160 @@ impl BotOrchestrator {
         self.bots.insert(bot_id, Arc::clone(&managed));
 
         Ok(managed)
+    }
+
+    pub async fn mount_authenticated_session(
+        self: &Arc<Self>,
+        bot_id: i64,
+        nickname: String,
+        protocol: String,
+        auto_connect: bool,
+        settings: Value,
+        session: Arc<dyn ProtocolSession>,
+    ) -> Result<AccountSummary, String> {
+        if bot_id <= 0 {
+            let _ = session.disconnect().await;
+            return Err("无效机器人实例 ID".to_string());
+        }
+
+        let _lifecycle_guard = self.lifecycle_lock.lock().await;
+        self.auto_id_seq
+            .fetch_max(bot_id.saturating_add(1), Ordering::SeqCst);
+
+        let protocol_id = protocol.trim().to_ascii_lowercase();
+        let trimmed_nick = nickname.trim();
+        let resolved_nickname = if !trimmed_nick.is_empty() {
+            trimmed_nick.to_string()
+        } else {
+            let sess_nick = session.nickname().await;
+            if !sess_nick.trim().is_empty() {
+                sess_nick
+            } else {
+                format!("{}-{}", protocol_id.to_uppercase(), bot_id % 1000)
+            }
+        };
+
+        let persisted = PersistedAccount {
+            bot_id,
+            nickname: resolved_nickname,
+            protocol: protocol_id,
+            auto_connect,
+            settings: if settings.is_null() {
+                json!({})
+            } else {
+                settings
+            },
+        };
+
+        if self.bots.contains_key(&bot_id) {
+            if let Err(e) = self.repo.save_account(&persisted) {
+                let _ = session.disconnect().await;
+                return Err(e.to_string());
+            }
+
+            let (_, old_bot) = self
+                .bots
+                .remove(&bot_id)
+                .expect("bot existed under lifecycle_lock");
+            let ob_cfg = old_bot.onebot.get_config().await;
+            let store = Arc::clone(&old_bot.store);
+            Self::teardown_managed_bot(old_bot).await;
+
+            let onebot = OneBotRuntime::new(
+                Arc::clone(&session),
+                Arc::clone(&store),
+                ob_cfg.clone(),
+                self.debug_tx.clone(),
+            );
+            let apply_errors = onebot.apply_config(ob_cfg).await;
+            if !apply_errors.is_empty() {
+                tracing::warn!(
+                    bot_id = %bot_id,
+                    errors = ?apply_errors,
+                    "OneBot gateway adapter errors while re-mounting authenticated session"
+                );
+            }
+
+            let event_listener_abort = self.spawn_session_event_listener(bot_id, &session);
+            let managed = Arc::new(ManagedBot {
+                bot_id,
+                protocol: persisted.protocol,
+                auto_connect: persisted.auto_connect,
+                settings: persisted.settings,
+                session,
+                onebot,
+                store,
+                last_error: RwLock::new(None),
+                event_listener_abort,
+            });
+            self.bots.insert(bot_id, Arc::clone(&managed));
+
+            tracing::info!(
+                bot_id = %bot_id,
+                protocol = %managed.protocol,
+                "Re-mounted authenticated session on existing XBot instance"
+            );
+            self.broadcast_full_state().await;
+            return Ok(self.account_summary(&managed).await);
+        }
+
+        let store = match self.repo.open_message_store(bot_id) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = session.disconnect().await;
+                return Err(e.to_string());
+            }
+        };
+
+        let ob_cfg: OneBotConfig = self
+            .repo
+            .load_gateway_config(bot_id)
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+
+        let onebot = OneBotRuntime::new(
+            Arc::clone(&session),
+            Arc::clone(&store),
+            ob_cfg.clone(),
+            self.debug_tx.clone(),
+        );
+        let apply_errors = onebot.apply_config(ob_cfg).await;
+        if !apply_errors.is_empty() {
+            tracing::warn!(
+                bot_id = %bot_id,
+                errors = ?apply_errors,
+                "OneBot gateway adapter errors while mounting authenticated session"
+            );
+        }
+
+        let event_listener_abort = self.spawn_session_event_listener(bot_id, &session);
+        let managed = Arc::new(ManagedBot {
+            bot_id,
+            protocol: persisted.protocol.clone(),
+            auto_connect: persisted.auto_connect,
+            settings: persisted.settings.clone(),
+            session,
+            onebot,
+            store,
+            last_error: RwLock::new(None),
+            event_listener_abort,
+        });
+
+        if let Err(e) = self.repo.save_account(&persisted) {
+            Self::teardown_managed_bot(managed).await;
+            return Err(e.to_string());
+        }
+
+        self.bots.insert(bot_id, Arc::clone(&managed));
+        tracing::info!(
+            bot_id = %bot_id,
+            protocol = %managed.protocol,
+            "Mounted new authenticated XBot instance"
+        );
+        self.broadcast_full_state().await;
+        Ok(self.account_summary(&managed).await)
     }
 
     pub async fn create_account(
@@ -988,5 +1150,158 @@ mod tests {
         repo.fail_delete.store(true, Ordering::SeqCst);
         let del_err = orch.remove_account(90003).await;
         assert!(del_err.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_mount_authenticated_session_fresh_remount_and_rollback() {
+        let (repo, orch) = setup_orchestrator();
+
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ob_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        // 1. Pre-create an offline bot and configure a live OneBot HTTP server on it
+        let pre = orch
+            .create_account(CreateAccountCommand {
+                protocol: "mock".to_string(),
+                bot_id: Some(300_000_001),
+                nickname: Some("OfflineQQ".to_string()),
+                auto_connect: false,
+                settings: json!({ "subProtocol": "Linux" }),
+            })
+            .await
+            .unwrap();
+        assert_eq!(pre.status, "offline");
+
+        let old_bot = orch.get_bot(300_000_001).unwrap();
+        *old_bot.last_error.write().await = Some("expired ticket".to_string());
+        let old_store_ptr = Arc::as_ptr(&old_bot.store) as *const () as usize;
+
+        let cfg: xbot_onebot::OneBotConfig = serde_json::from_value(json!({
+            "networks": {
+                "httpServers": [{
+                    "name": "preserve-http",
+                    "enabled": true,
+                    "host": "127.0.0.1",
+                    "port": ob_port,
+                    "path": "/",
+                    "enableWebSocket": false,
+                    "enableSse": false,
+                    "maxPayloadBytes": 1048576,
+                    "accessToken": "keep_token",
+                    "messageFormat": "array",
+                    "reportSelfMessage": false
+                }],
+                "httpClients": [],
+                "wsServers": [],
+                "wsClients": []
+            }
+        }))
+        .unwrap();
+        let (errs, _) = orch.update_gateway_config(300_000_001, cfg).await.unwrap();
+        assert!(errs.is_empty());
+        drop(old_bot);
+
+        // 2. Re-mount an authenticated online session onto the existing bot_id
+        let (ev_tx, _) = broadcast::channel(8);
+        let new_session: Arc<dyn ProtocolSession> = Arc::new(SmallBufferSession {
+            bot_id: 300_000_001,
+            nickname: "ReloginQQ".to_string(),
+            online: AtomicBool::new(true),
+            event_tx: ev_tx,
+        });
+
+        let remounted = orch
+            .mount_authenticated_session(
+                300_000_001,
+                "ReloginQQ".to_string(),
+                "mock".to_string(),
+                true,
+                json!({ "subProtocol": "MacOs" }),
+                Arc::clone(&new_session),
+            )
+            .await
+            .unwrap();
+        assert_eq!(remounted.bot_id, "300000001");
+        assert_eq!(remounted.nickname, "ReloginQQ");
+        assert_eq!(remounted.status, "online");
+        assert!(remounted.last_error.is_none());
+
+        let updated_bot = orch.get_bot(300_000_001).unwrap();
+        let new_store_ptr = Arc::as_ptr(&updated_bot.store) as *const () as usize;
+        assert_eq!(old_store_ptr, new_store_ptr);
+        let preserved_cfg = updated_bot.onebot.get_config().await;
+        assert_eq!(preserved_cfg.networks.http_servers.len(), 1);
+        assert_eq!(preserved_cfg.networks.http_servers[0].port, ob_port);
+        assert_eq!(
+            preserved_cfg.networks.http_servers[0].access_token,
+            "keep_token"
+        );
+        assert!(
+            updated_bot
+                .onebot
+                .adapter_statuses()
+                .iter()
+                .any(|s| s.name == "preserve-http" && s.status == "ok")
+        );
+
+        // 3. Fresh mount on a brand new bot_id bumps auto_id_seq and persists account
+        let (ev_tx2, _) = broadcast::channel(8);
+        let fresh_session: Arc<dyn ProtocolSession> = Arc::new(SmallBufferSession {
+            bot_id: 400_000_010,
+            nickname: "FreshQQ".to_string(),
+            online: AtomicBool::new(true),
+            event_tx: ev_tx2,
+        });
+        let fresh = orch
+            .mount_authenticated_session(
+                400_000_010,
+                "FreshQQ".to_string(),
+                "mock".to_string(),
+                true,
+                json!({ "subProtocol": "Linux" }),
+                fresh_session,
+            )
+            .await
+            .unwrap();
+        assert_eq!(fresh.bot_id, "400000010");
+        assert_eq!(fresh.status, "online");
+
+        let auto_next = orch
+            .create_account(CreateAccountCommand {
+                protocol: "mock".to_string(),
+                bot_id: None,
+                nickname: None,
+                auto_connect: false,
+                settings: json!({}),
+            })
+            .await
+            .unwrap();
+        assert_eq!(auto_next.bot_id, "400000011");
+
+        // 4. Rollback on save_account failure disconnects incoming session and leaves bots clean
+        repo.fail_save.store(true, Ordering::SeqCst);
+        let (ev_tx3, _) = broadcast::channel(8);
+        let fail_sess = Arc::new(SmallBufferSession {
+            bot_id: 500_000_001,
+            nickname: "FailSaveQQ".to_string(),
+            online: AtomicBool::new(true),
+            event_tx: ev_tx3,
+        });
+        let fail_res = orch
+            .mount_authenticated_session(
+                500_000_001,
+                "FailSaveQQ".to_string(),
+                "mock".to_string(),
+                true,
+                json!({}),
+                fail_sess.clone(),
+            )
+            .await;
+        assert!(fail_res.is_err());
+        assert!(orch.get_bot(500_000_001).is_none());
+        assert!(!fail_sess.is_online());
+
+        orch.shutdown_all().await;
     }
 }
