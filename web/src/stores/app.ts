@@ -254,6 +254,16 @@ export async function refreshAccountsAndConnections(): Promise<void> {
   appStore.connections = connRes.list || []
 }
 
+export async function refreshConnectionsOnly(): Promise<void> {
+  if (!appStore.token) return
+  try {
+    const connRes = await apiFetch<{ list: ConnectionSummary[] }>('/api/connections')
+    appStore.connections = connRes.list || []
+  } catch {
+    // ignore transient poll error
+  }
+}
+
 export function ensureAccountsLoaded(): Promise<void> {
   if (!appStore.token) return Promise.resolve()
   if (appStore.protocols.length > 0) return Promise.resolve()

@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import {
+  AlertCircle,
   ChevronDown,
   ChevronUp,
   Plus,
@@ -18,8 +19,14 @@ import {
   ensureAccountsLoaded,
   pushToast,
   refreshAccountsAndConnections,
+  refreshConnectionsOnly,
 } from '../stores/app'
-import { adapterBadgeClass, formatBotOptionLabel } from '../utils/format'
+import {
+  formatAdapterKindLabel,
+  formatAdapterStatus,
+  formatBotOptionLabel,
+  formatClockTime,
+} from '../utils/format'
 
 type ConfigTab = 'httpServers' | 'httpClients' | 'wsServers' | 'wsClients' | 'general'
 type MsgFmt = 'array' | 'string'
@@ -65,6 +72,27 @@ function toggleExpand(key: string) {
   expandedKeys[key] = !expandedKeys[key]
 }
 
+let connPollTimer: number | null = null
+const followUpTimers: number[] = []
+
+function clearFollowUpTimers() {
+  while (followUpTimers.length > 0) {
+    const id = followUpTimers.pop()
+    if (id !== undefined) window.clearTimeout(id)
+  }
+}
+
+function schedulePostReloadSync() {
+  clearFollowUpTimers()
+  for (const delayMs of [600, 1800, 3500]) {
+    followUpTimers.push(
+      window.setTimeout(() => {
+        void refreshConnectionsOnly()
+      }, delayMs),
+    )
+  }
+}
+
 async function loadConfig(botId: string) {
   if (!botId) {
     config.value = null
@@ -72,7 +100,10 @@ async function loadConfig(botId: string) {
   }
   loading.value = true
   try {
-    const res = await apiFetch<{ config: OneBotConfig }>(`/api/config/${botId}`)
+    const [res] = await Promise.all([
+      apiFetch<{ config: OneBotConfig }>(`/api/config/${botId}`),
+      refreshConnectionsOnly(),
+    ])
     config.value = res.config
   } catch (e) {
     pushToast(e instanceof Error ? e.message : '读取网关配置失败', 'error')
@@ -102,6 +133,7 @@ async function saveConfig() {
       config.value = res.config
     }
     await refreshAccountsAndConnections()
+    schedulePostReloadSync()
     if (res.errors && res.errors.length > 0) {
       pushToast(`部分节点启动失败：${res.errors.join('; ')}`, 'error')
     } else {
@@ -192,6 +224,16 @@ onMounted(async () => {
   } else if (appStore.accounts[0]) {
     selectedBotId.value = appStore.accounts[0].botId
   }
+  connPollTimer = window.setInterval(() => {
+    void refreshConnectionsOnly()
+  }, 3000)
+})
+
+onUnmounted(() => {
+  if (connPollTimer !== null) {
+    window.clearInterval(connPollTimer)
+  }
+  clearFollowUpTimers()
 })
 </script>
 
@@ -305,14 +347,18 @@ onMounted(async () => {
                   class="text-left min-w-0 cursor-pointer"
                   @click="toggleExpand(`httpServers-${idx}`)"
                 >
-                  <div class="flex items-center gap-2">
+                  <div class="flex flex-wrap items-center gap-2">
                     <span class="md-body font-mono font-medium truncate">{{ srv.name }}</span>
                     <span
-                      v-if="findRuntimeStatus('httpServers', srv.name)"
-                      class="md-badge font-mono"
-                      :class="adapterBadgeClass(findRuntimeStatus('httpServers', srv.name)!.status)"
+                      class="md-badge"
+                      :class="formatAdapterStatus(findRuntimeStatus('httpServers', srv.name), srv.enabled).cls"
+                      :title="formatAdapterStatus(findRuntimeStatus('httpServers', srv.name), srv.enabled).summary"
                     >
-                      {{ findRuntimeStatus('httpServers', srv.name)!.status }}
+                      <span
+                        class="w-1.5 h-1.5 rounded-full"
+                        :class="formatAdapterStatus(findRuntimeStatus('httpServers', srv.name), srv.enabled).dotCls"
+                      />
+                      {{ formatAdapterStatus(findRuntimeStatus('httpServers', srv.name), srv.enabled).label }}
                     </span>
                   </div>
                   <div class="md-caption font-mono truncate">
@@ -339,6 +385,24 @@ onMounted(async () => {
                   <Trash2 class="w-4 h-4" />
                 </button>
               </div>
+            </div>
+
+            <div
+              v-if="findRuntimeStatus('httpServers', srv.name)?.lastError"
+              class="mx-4.5 mb-3 rounded-xl bg-md-error-container/85 text-md-on-error-container px-3 py-2 flex items-start justify-between gap-2 text-xs"
+            >
+              <div class="flex items-start gap-2 min-w-0">
+                <AlertCircle class="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span class="font-mono break-all leading-relaxed">
+                  {{ findRuntimeStatus('httpServers', srv.name)!.lastError }}
+                </span>
+              </div>
+              <span
+                v-if="findRuntimeStatus('httpServers', srv.name)?.lastErrorAt"
+                class="font-mono opacity-80 shrink-0 tabular-nums"
+              >
+                {{ formatClockTime(findRuntimeStatus('httpServers', srv.name)!.lastErrorAt) }}
+              </span>
             </div>
 
             <div v-if="expandedKeys[`httpServers-${idx}`]" class="px-4.5 pb-4 pt-1 space-y-3">
@@ -430,14 +494,18 @@ onMounted(async () => {
                   class="text-left min-w-0 cursor-pointer"
                   @click="toggleExpand(`httpClients-${idx}`)"
                 >
-                  <div class="flex items-center gap-2">
+                  <div class="flex flex-wrap items-center gap-2">
                     <span class="md-body font-mono font-medium truncate">{{ cli.name }}</span>
                     <span
-                      v-if="findRuntimeStatus('httpClients', cli.name)"
-                      class="md-badge font-mono"
-                      :class="adapterBadgeClass(findRuntimeStatus('httpClients', cli.name)!.status)"
+                      class="md-badge"
+                      :class="formatAdapterStatus(findRuntimeStatus('httpClients', cli.name), cli.enabled).cls"
+                      :title="formatAdapterStatus(findRuntimeStatus('httpClients', cli.name), cli.enabled).summary"
                     >
-                      {{ findRuntimeStatus('httpClients', cli.name)!.status }}
+                      <span
+                        class="w-1.5 h-1.5 rounded-full"
+                        :class="formatAdapterStatus(findRuntimeStatus('httpClients', cli.name), cli.enabled).dotCls"
+                      />
+                      {{ formatAdapterStatus(findRuntimeStatus('httpClients', cli.name), cli.enabled).label }}
                     </span>
                   </div>
                   <div class="md-caption font-mono truncate">{{ cli.url }}</div>
@@ -462,6 +530,24 @@ onMounted(async () => {
                   <Trash2 class="w-4 h-4" />
                 </button>
               </div>
+            </div>
+
+            <div
+              v-if="findRuntimeStatus('httpClients', cli.name)?.lastError"
+              class="mx-4.5 mb-3 rounded-xl bg-md-error-container/85 text-md-on-error-container px-3 py-2 flex items-start justify-between gap-2 text-xs"
+            >
+              <div class="flex items-start gap-2 min-w-0">
+                <AlertCircle class="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span class="font-mono break-all leading-relaxed">
+                  {{ findRuntimeStatus('httpClients', cli.name)!.lastError }}
+                </span>
+              </div>
+              <span
+                v-if="findRuntimeStatus('httpClients', cli.name)?.lastErrorAt"
+                class="font-mono opacity-80 shrink-0 tabular-nums"
+              >
+                {{ formatClockTime(findRuntimeStatus('httpClients', cli.name)!.lastErrorAt) }}
+              </span>
             </div>
 
             <div v-if="expandedKeys[`httpClients-${idx}`]" class="px-4.5 pb-4 pt-1 space-y-3">
@@ -525,15 +611,19 @@ onMounted(async () => {
                   class="text-left min-w-0 cursor-pointer"
                   @click="toggleExpand(`wsServers-${idx}`)"
                 >
-                  <div class="flex items-center gap-2">
+                  <div class="flex flex-wrap items-center gap-2">
                     <span class="md-body font-mono font-medium truncate">{{ ws.name }}</span>
                     <span class="md-badge md-badge-neutral font-mono">{{ ws.role }}</span>
                     <span
-                      v-if="findRuntimeStatus('wsServers', ws.name)"
-                      class="md-badge font-mono"
-                      :class="adapterBadgeClass(findRuntimeStatus('wsServers', ws.name)!.status)"
+                      class="md-badge"
+                      :class="formatAdapterStatus(findRuntimeStatus('wsServers', ws.name), ws.enabled).cls"
+                      :title="formatAdapterStatus(findRuntimeStatus('wsServers', ws.name), ws.enabled).summary"
                     >
-                      {{ findRuntimeStatus('wsServers', ws.name)!.status }}
+                      <span
+                        class="w-1.5 h-1.5 rounded-full"
+                        :class="formatAdapterStatus(findRuntimeStatus('wsServers', ws.name), ws.enabled).dotCls"
+                      />
+                      {{ formatAdapterStatus(findRuntimeStatus('wsServers', ws.name), ws.enabled).label }}
                     </span>
                   </div>
                   <div class="md-caption font-mono truncate">
@@ -560,6 +650,24 @@ onMounted(async () => {
                   <Trash2 class="w-4 h-4" />
                 </button>
               </div>
+            </div>
+
+            <div
+              v-if="findRuntimeStatus('wsServers', ws.name)?.lastError"
+              class="mx-4.5 mb-3 rounded-xl bg-md-error-container/85 text-md-on-error-container px-3 py-2 flex items-start justify-between gap-2 text-xs"
+            >
+              <div class="flex items-start gap-2 min-w-0">
+                <AlertCircle class="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span class="font-mono break-all leading-relaxed">
+                  {{ findRuntimeStatus('wsServers', ws.name)!.lastError }}
+                </span>
+              </div>
+              <span
+                v-if="findRuntimeStatus('wsServers', ws.name)?.lastErrorAt"
+                class="font-mono opacity-80 shrink-0 tabular-nums"
+              >
+                {{ formatClockTime(findRuntimeStatus('wsServers', ws.name)!.lastErrorAt) }}
+              </span>
             </div>
 
             <div v-if="expandedKeys[`wsServers-${idx}`]" class="px-4.5 pb-4 pt-1 space-y-3">
@@ -640,15 +748,19 @@ onMounted(async () => {
                   class="text-left min-w-0 cursor-pointer"
                   @click="toggleExpand(`wsClients-${idx}`)"
                 >
-                  <div class="flex items-center gap-2">
+                  <div class="flex flex-wrap items-center gap-2">
                     <span class="md-body font-mono font-medium truncate">{{ wsc.name }}</span>
                     <span class="md-badge md-badge-neutral font-mono">{{ wsc.role }}</span>
                     <span
-                      v-if="findRuntimeStatus('wsClients', wsc.name)"
-                      class="md-badge font-mono"
-                      :class="adapterBadgeClass(findRuntimeStatus('wsClients', wsc.name)!.status)"
+                      class="md-badge"
+                      :class="formatAdapterStatus(findRuntimeStatus('wsClients', wsc.name), wsc.enabled).cls"
+                      :title="formatAdapterStatus(findRuntimeStatus('wsClients', wsc.name), wsc.enabled).summary"
                     >
-                      {{ findRuntimeStatus('wsClients', wsc.name)!.status }}
+                      <span
+                        class="w-1.5 h-1.5 rounded-full"
+                        :class="formatAdapterStatus(findRuntimeStatus('wsClients', wsc.name), wsc.enabled).dotCls"
+                      />
+                      {{ formatAdapterStatus(findRuntimeStatus('wsClients', wsc.name), wsc.enabled).label }}
                     </span>
                   </div>
                   <div class="md-caption font-mono truncate">{{ wsc.url }}</div>
@@ -673,6 +785,24 @@ onMounted(async () => {
                   <Trash2 class="w-4 h-4" />
                 </button>
               </div>
+            </div>
+
+            <div
+              v-if="findRuntimeStatus('wsClients', wsc.name)?.lastError"
+              class="mx-4.5 mb-3 rounded-xl bg-md-error-container/85 text-md-on-error-container px-3 py-2 flex items-start justify-between gap-2 text-xs"
+            >
+              <div class="flex items-start gap-2 min-w-0">
+                <AlertCircle class="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span class="font-mono break-all leading-relaxed">
+                  {{ findRuntimeStatus('wsClients', wsc.name)!.lastError }}
+                </span>
+              </div>
+              <span
+                v-if="findRuntimeStatus('wsClients', wsc.name)?.lastErrorAt"
+                class="font-mono opacity-80 shrink-0 tabular-nums"
+              >
+                {{ formatClockTime(findRuntimeStatus('wsClients', wsc.name)!.lastErrorAt) }}
+              </span>
             </div>
 
             <div v-if="expandedKeys[`wsClients-${idx}`]" class="px-4.5 pb-4 pt-1 space-y-3">
@@ -793,16 +923,26 @@ onMounted(async () => {
             >
               <div class="min-w-0 space-y-0.5">
                 <div class="md-body font-mono font-medium truncate">{{ ad.name }}</div>
-                <div class="md-caption truncate">{{ ad.kind }} · {{ ad.detail }}</div>
-                <div v-if="ad.lastError" class="text-xs text-md-error break-words">
+                <div class="md-caption truncate">
+                  {{ formatAdapterKindLabel(ad.kind) }} · {{ ad.detail }}
+                </div>
+                <div v-if="ad.lastError" class="text-xs text-md-error font-mono break-all">
                   {{ ad.lastError }}
+                  <span v-if="ad.lastErrorAt" class="opacity-75">
+                    ({{ formatClockTime(ad.lastErrorAt) }})
+                  </span>
                 </div>
               </div>
               <span
-                class="md-badge font-mono shrink-0"
-                :class="adapterBadgeClass(ad.status)"
+                class="md-badge shrink-0"
+                :class="formatAdapterStatus(ad).cls"
+                :title="formatAdapterStatus(ad).summary"
               >
-                {{ ad.status }}
+                <span
+                  class="w-1.5 h-1.5 rounded-full"
+                  :class="formatAdapterStatus(ad).dotCls"
+                />
+                {{ formatAdapterStatus(ad).label }}
               </span>
             </div>
           </div>

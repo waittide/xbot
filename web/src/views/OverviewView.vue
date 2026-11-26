@@ -16,10 +16,11 @@ import {
   appStore,
   ensureAccountsLoaded,
   refreshAccountsAndConnections,
+  refreshConnectionsOnly,
 } from '../stores/app'
 import {
-  adapterBadgeClass,
   botStatusBadge,
+  formatAdapterStatus,
   formatBytes,
   formatDuration,
 } from '../utils/format'
@@ -69,7 +70,10 @@ async function handleRefreshAll() {
 
 onMounted(async () => {
   await Promise.all([ensureAccountsLoaded(), fetchTelemetry()])
-  pollTimer = window.setInterval(fetchTelemetry, 5000)
+  pollTimer = window.setInterval(() => {
+    void fetchTelemetry()
+    void refreshConnectionsOnly()
+  }, 5000)
 })
 
 onUnmounted(() => {
@@ -177,11 +181,20 @@ onUnmounted(() => {
                     <span
                       v-for="ad in adaptersForBot(acc.botId)"
                       :key="`${ad.kind}-${ad.name}`"
-                      class="md-badge font-mono"
-                      :class="adapterBadgeClass(ad.status)"
-                      :title="ad.lastError ? `${ad.detail} — ${ad.lastError}` : ad.detail"
+                      class="md-badge"
+                      :class="formatAdapterStatus(ad).cls"
+                      :title="
+                        ad.lastError
+                          ? `${formatAdapterStatus(ad).summary} — ${ad.lastError}`
+                          : formatAdapterStatus(ad).summary
+                      "
                     >
-                      {{ ad.name }}
+                      <span
+                        class="w-1.5 h-1.5 rounded-full"
+                        :class="formatAdapterStatus(ad).dotCls"
+                      />
+                      <span class="font-mono">{{ ad.name }}</span>
+                      <span>· {{ formatAdapterStatus(ad).label }}</span>
                     </span>
                   </template>
                 </div>
