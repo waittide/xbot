@@ -121,7 +121,11 @@ pub fn spawn_ws_client_worker(
                                     }
                                 }
                                 res = event_rx.recv(), if role.pushes_events() => {
-                                    let Ok(ev) = res else { continue };
+                                    let ev = match res {
+                                        Ok(ev) => ev,
+                                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                        Err(broadcast::error::RecvError::Closed) => break,
+                                    };
                                     if let Some(shaped) = shape_event_for_adapter(&ev, fmt, report_self)
                                         && out_ev
                                             .send(WsMessage::Text(shaped.to_string().into()))

@@ -76,7 +76,11 @@ impl OneBotRuntime {
                 tokio::select! {
                     _ = shut_ev.recv() => break,
                     res = dom_rx.recv() => {
-                        let Ok(dom_ev) = res else { continue };
+                        let dom_ev = match res {
+                            Ok(ev) => ev,
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        };
                         let self_id = rt_ev.session.bot_id();
 
                         let ob_ev_opt = rt_ev.converter.convert_domain_event(self_id, &dom_ev);

@@ -152,7 +152,11 @@ pub async fn handle_ws_socket(
                     }
                 }
                 res = event_rx.recv() => {
-                    let Ok(ev) = res else { continue };
+                    let ev = match res {
+                        Ok(ev) => ev,
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    };
                     let Some(shaped) = shape_event_for_adapter(&ev, format, report_self) else {
                         continue;
                     };

@@ -52,7 +52,11 @@ pub fn spawn_http_post_worker(
             tokio::select! {
                 _ = shutdown.recv() => break,
                 res = event_rx.recv() => {
-                    let Ok(ev) = res else { continue };
+                    let ev = match res {
+                        Ok(ev) => ev,
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    };
                     let Some(shaped) = shape_event_for_adapter(&ev, cfg.message_format, cfg.report_self_message) else {
                         continue;
                     };
