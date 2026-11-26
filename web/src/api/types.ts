@@ -216,6 +216,7 @@ export interface QqQrStartRequest {
   nickname?: string
   subProtocol?: QqSubProtocol | string
   signServerUrl?: string
+  signServerToken?: string
   deviceName?: string
   useIpv6?: boolean
   autoConnect?: boolean
@@ -254,6 +255,7 @@ export interface QqPasswordStartRequest {
   nickname?: string
   subProtocol?: QqSubProtocol | string
   signServerUrl?: string
+  signServerToken?: string
   deviceName?: string
   useIpv6?: boolean
   autoConnect?: boolean
