@@ -2,6 +2,8 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
+  ChevronDown,
+  ChevronUp,
   Play,
   Search,
   Send,
@@ -12,6 +14,7 @@ import { apiFetch } from '../api/client'
 import { connectSse, type SseSubscription } from '../api/sse'
 import type { ActionMeta, OneBotSegment } from '../api/types'
 import JsonTree from '../components/JsonTree.vue'
+import MdSelect, { type SelectOption } from '../components/MdSelect.vue'
 import MessageBuilder from '../components/MessageBuilder.vue'
 import LogsView from './LogsView.vue'
 import {
@@ -68,10 +71,28 @@ const sendingComposer = ref(false)
 
 // Wiretap stream
 const wireFrames = ref<WireItem[]>([])
+const expandedWireSeqs = reactive<Record<number, boolean>>({})
 const wireKindFilter = ref<'all' | 'event' | 'action'>('all')
 const wireBotFilter = ref<'selected' | 'all'>('selected')
 let wireSeq = 1
 let debugSub: SseSubscription | null = null
+
+const botSelectOptions = computed<SelectOption[]>(() =>
+  appStore.accounts.map((acc) => ({
+    value: acc.botId,
+    label: formatBotOptionLabel(acc),
+  })),
+)
+
+const composerTargetOptions: SelectOption<'group' | 'private'>[] = [
+  { value: 'group', label: '群聊' },
+  { value: 'private', label: '私聊' },
+]
+
+const simMessageTypeOptions: SelectOption<'group' | 'private'>[] = [
+  { value: 'group', label: '模拟群聊' },
+  { value: 'private', label: '模拟私聊' },
+]
 
 const categories = computed(() => {
   const set = new Set<string>()
@@ -495,21 +516,16 @@ onUnmounted(() => {
         </button>
       </div>
 
-      <select
+      <MdSelect
         v-if="activeTab !== 'logs'"
         v-model="selectedBotId"
-        class="md-field md-field-sm w-auto min-w-48 font-mono"
+        :options="botSelectOptions"
+        placeholder="暂无实例"
+        size="sm"
+        mono
         :disabled="appStore.accounts.length === 0"
-      >
-        <option v-if="appStore.accounts.length === 0" value="">暂无实例</option>
-        <option
-          v-for="acc in appStore.accounts"
-          :key="acc.botId"
-          :value="acc.botId"
-        >
-          {{ formatBotOptionLabel(acc) }}
-        </option>
-      </select>
+        class="w-auto min-w-56"
+      />
     </div>
 
     <!-- Tab 1: Action Tester -->
@@ -669,10 +685,12 @@ onUnmounted(() => {
         <div class="flex flex-wrap items-center justify-between gap-2">
           <h3 class="md-title">消息段编排</h3>
           <div class="flex flex-wrap items-center gap-2">
-            <select v-model="composerTargetType" class="md-field md-field-sm w-auto">
-              <option value="group">群聊</option>
-              <option value="private">私聊</option>
-            </select>
+            <MdSelect
+              v-model="composerTargetType"
+              :options="composerTargetOptions"
+              size="sm"
+              class="w-auto min-w-24"
+            />
             <input
               v-model="composerTargetId"
               type="text"
@@ -761,10 +779,12 @@ onUnmounted(() => {
         </div>
 
         <div class="flex flex-wrap items-center gap-1.5">
-          <select v-model="simForm.messageType" class="md-field md-field-sm w-auto">
-            <option value="group">模拟群聊</option>
-            <option value="private">模拟私聊</option>
-          </select>
+          <MdSelect
+            v-model="simForm.messageType"
+            :options="simMessageTypeOptions"
+            size="sm"
+            class="w-auto min-w-28"
+          />
           <input
             v-model="simForm.text"
             type="text"
@@ -800,12 +820,15 @@ onUnmounted(() => {
       </div>
 
       <div v-else class="md-list">
-        <details
+        <div
           v-for="frame in filteredWireFrames"
           :key="frame.seq"
-          class="group"
         >
-          <summary class="md-list-row cursor-pointer list-none hover:bg-md-on-surface/4">
+          <button
+            type="button"
+            class="md-list-row w-full text-left cursor-pointer hover:bg-md-on-surface/4"
+            @click="expandedWireSeqs[frame.seq] = !expandedWireSeqs[frame.seq]"
+          >
             <div class="flex items-center gap-2.5 min-w-0">
               <span class="font-mono text-xs text-md-on-surface-variant tabular-nums shrink-0">
                 {{ frame.time }}
@@ -819,12 +842,19 @@ onUnmounted(() => {
               <span class="font-mono text-xs text-md-primary shrink-0">#{{ frame.botId }}</span>
               <span class="md-body truncate">{{ frame.summary }}</span>
             </div>
-            <span class="md-caption shrink-0">JSON</span>
-          </summary>
-          <div class="px-4 pb-4">
+            <div class="flex items-center gap-1.5 shrink-0">
+              <span class="md-caption">JSON</span>
+              <ChevronUp
+                v-if="expandedWireSeqs[frame.seq]"
+                class="w-4 h-4 text-md-on-surface-variant"
+              />
+              <ChevronDown v-else class="w-4 h-4 text-md-on-surface-variant" />
+            </div>
+          </button>
+          <div v-if="expandedWireSeqs[frame.seq]" class="px-4 pb-4">
             <JsonTree :value="frame.payload" max-height="280px" />
           </div>
-        </details>
+        </div>
       </div>
     </div>
 

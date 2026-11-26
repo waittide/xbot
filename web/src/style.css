@@ -138,6 +138,45 @@ html.dark {
     background-color: var(--md-sys-color-primary-container);
     color: var(--md-sys-color-on-primary-container);
   }
+
+  /* Strip native OS form chrome across Chromium / Edge / Firefox / Safari */
+  input[type="number"] {
+    appearance: textfield;
+    -moz-appearance: textfield;
+  }
+  input[type="number"]::-webkit-outer-spin-button,
+  input[type="number"]::-webkit-inner-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+  input::-ms-reveal,
+  input::-ms-clear {
+    display: none;
+  }
+  input[type="search"]::-webkit-search-decoration,
+  input[type="search"]::-webkit-search-cancel-button {
+    -webkit-appearance: none;
+  }
+
+  /* Unified cross-platform thin scrollbars */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--md-sys-color-outline-variant) transparent;
+  }
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  *::-webkit-scrollbar-thumb {
+    background-color: var(--md-sys-color-outline-variant);
+    border-radius: 9999px;
+  }
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: var(--md-sys-color-outline);
+  }
 }
 
 @layer components {
@@ -415,24 +454,156 @@ html.dark {
   padding-inline: 0.625rem;
 }
 
-select.md-field {
-  appearance: none;
+.md-select-trigger {
+  width: 100%;
+  height: 40px;
+  border-radius: 10px;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background-color: var(--md-sys-color-surface);
+  color: var(--md-sys-color-on-surface);
+  font-size: 0.875rem;
+  padding-inline: 0.75rem 0.625rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
   cursor: pointer;
-  padding-right: 2.125rem;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%237e848d' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
-  background-repeat: no-repeat;
-  background-position: right 0.625rem center;
-  background-size: 1rem 1rem;
+  user-select: none;
+  transition: border-color 150ms cubic-bezier(0.2, 0, 0, 1), box-shadow 150ms cubic-bezier(0.2, 0, 0, 1);
 }
 
-select.md-field.md-field-sm {
-  padding-right: 1.875rem;
-  background-position: right 0.5rem center;
+.md-select-trigger-sm {
+  height: 34px;
+  font-size: 0.8125rem;
+  padding-inline: 0.625rem 0.5rem;
 }
 
-select.md-field option {
+.md-select-trigger:hover:not(:disabled) {
+  border-color: var(--md-sys-color-outline);
+}
+
+.md-select-trigger:focus-visible,
+.md-select-trigger-open {
+  outline: none;
+  border-color: var(--md-sys-color-primary);
+  box-shadow: 0 0 0 1px var(--md-sys-color-primary);
+}
+
+.md-select-trigger:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.md-select-menu {
+  position: fixed;
+  z-index: 70;
+  overflow-y: auto;
+  border-radius: 14px;
   background-color: var(--md-sys-color-surface-container-high);
   color: var(--md-sys-color-on-surface);
+  border: 1px solid color-mix(in oklab, var(--md-sys-color-outline-variant) 70%, transparent);
+  box-shadow: var(--md-elevation-3);
+  padding: 0.25rem;
+}
+
+.md-select-option {
+  width: 100%;
+  min-height: 36px;
+  padding: 0.4375rem 0.6875rem;
+  border-radius: 10px;
+  font-size: 0.8125rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.625rem;
+  color: var(--md-sys-color-on-surface);
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 120ms;
+}
+
+.md-select-option-active {
+  background-color: color-mix(in oklab, var(--md-sys-color-on-surface) 8%, transparent);
+}
+
+.md-select-option-selected {
+  background-color: color-mix(in oklab, var(--md-sys-color-secondary-container) 78%, transparent);
+  color: var(--md-sys-color-on-secondary-container);
+  font-weight: 500;
+}
+
+.md-select-option:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.md-number-field {
+  width: 100%;
+  height: 40px;
+  border-radius: 10px;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background-color: var(--md-sys-color-surface);
+  color: var(--md-sys-color-on-surface);
+  display: flex;
+  align-items: stretch;
+  overflow: hidden;
+  transition: border-color 150ms cubic-bezier(0.2, 0, 0, 1), box-shadow 150ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.md-number-field-sm {
+  height: 34px;
+}
+
+.md-number-field:hover:not(.opacity-50) {
+  border-color: var(--md-sys-color-outline);
+}
+
+.md-number-field-focused {
+  border-color: var(--md-sys-color-primary);
+  box-shadow: 0 0 0 1px var(--md-sys-color-primary);
+}
+
+.md-number-input {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 0.875rem;
+  padding-inline: 0.75rem 0.375rem;
+  outline: none;
+}
+
+.md-number-field-sm .md-number-input {
+  font-size: 0.8125rem;
+  padding-inline: 0.625rem 0.375rem;
+}
+
+.md-number-stepper {
+  width: 24px;
+  flex-shrink: 0;
+  border-left: 1px solid color-mix(in oklab, var(--md-sys-color-outline-variant) 55%, transparent);
+  display: flex;
+  flex-direction: column;
+}
+
+.md-number-step-btn {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--md-sys-color-on-surface-variant);
+  cursor: pointer;
+  transition: background-color 120ms, color 120ms;
+}
+
+.md-number-step-btn:hover:not(:disabled) {
+  background-color: color-mix(in oklab, var(--md-sys-color-on-surface) 8%, transparent);
+  color: var(--md-sys-color-on-surface);
+}
+
+.md-number-step-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
 }
 
 textarea.md-field {

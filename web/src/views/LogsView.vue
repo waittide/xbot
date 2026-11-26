@@ -4,6 +4,7 @@ import { Download, Pause, Play, Search, Trash2 } from 'lucide-vue-next'
 import { apiFetch, getStoredToken, handleUnauthorized } from '../api/client'
 import { connectSse, type SseSubscription } from '../api/sse'
 import type { LogEntry } from '../api/types'
+import MdSelect, { type SelectOption } from '../components/MdSelect.vue'
 import { appStore, pushToast } from '../stores/app'
 import { formatBotOptionLabel } from '../utils/format'
 
@@ -18,6 +19,24 @@ const scrollContainer = ref<HTMLElement | null>(null)
 let logSub: SseSubscription | null = null
 
 const levels = ['trace', 'debug', 'info', 'warn', 'error']
+
+const runtimeLevelOptions: SelectOption[] = levels.map((lv) => ({
+  value: lv,
+  label: lv.toUpperCase(),
+}))
+
+const filterLevelOptions: SelectOption[] = [
+  { value: 'all', label: '全部级别' },
+  ...runtimeLevelOptions,
+]
+
+const filterBotOptions = computed<SelectOption[]>(() => [
+  { value: 'all', label: '全部实例' },
+  ...appStore.accounts.map((acc) => ({
+    value: acc.botId,
+    label: formatBotOptionLabel(acc),
+  })),
+])
 
 const filteredLogs = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
@@ -167,36 +186,32 @@ onUnmounted(() => {
           />
         </div>
 
-        <select v-model="filterLevel" class="md-field md-field-sm w-auto">
-          <option value="all">全部级别</option>
-          <option v-for="lv in levels" :key="lv" :value="lv">
-            {{ lv.toUpperCase() }}
-          </option>
-        </select>
+        <MdSelect
+          v-model="filterLevel"
+          :options="filterLevelOptions"
+          size="sm"
+          class="w-auto min-w-28"
+        />
 
-        <select v-model="filterBotId" class="md-field md-field-sm w-auto font-mono">
-          <option value="all">全部实例</option>
-          <option
-            v-for="acc in appStore.accounts"
-            :key="acc.botId"
-            :value="acc.botId"
-          >
-            {{ formatBotOptionLabel(acc) }}
-          </option>
-        </select>
+        <MdSelect
+          v-model="filterBotId"
+          :options="filterBotOptions"
+          size="sm"
+          mono
+          class="w-auto min-w-52"
+        />
       </div>
 
       <div class="flex flex-wrap items-center gap-1.5">
         <span class="md-caption">采集</span>
-        <select
-          :value="runtimeLevel"
-          class="md-field md-field-sm w-auto font-mono"
-          @change="updateRuntimeLevel(($event.target as HTMLSelectElement).value)"
-        >
-          <option v-for="lv in levels" :key="lv" :value="lv">
-            {{ lv.toUpperCase() }}
-          </option>
-        </select>
+        <MdSelect
+          :model-value="runtimeLevel"
+          :options="runtimeLevelOptions"
+          size="sm"
+          mono
+          class="w-auto min-w-24"
+          @update:model-value="updateRuntimeLevel"
+        />
 
         <button
           type="button"

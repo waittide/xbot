@@ -11,6 +11,8 @@ import {
 } from 'lucide-vue-next'
 import { apiFetch } from '../api/client'
 import type { AdapterRuntimeStatus, OneBotConfig } from '../api/types'
+import MdNumberField from '../components/MdNumberField.vue'
+import MdSelect, { type SelectOption } from '../components/MdSelect.vue'
 import {
   appStore,
   ensureAccountsLoaded,
@@ -20,6 +22,19 @@ import {
 import { adapterBadgeClass, formatBotOptionLabel } from '../utils/format'
 
 type ConfigTab = 'httpServers' | 'httpClients' | 'wsServers' | 'wsClients' | 'general'
+type MsgFmt = 'array' | 'string'
+type WsRoleType = 'Universal' | 'Api' | 'Event'
+
+const messageFormatOptions: SelectOption<MsgFmt>[] = [
+  { value: 'array', label: 'array (消息段)' },
+  { value: 'string', label: 'string (CQ 码)' },
+]
+
+const wsRoleOptions: SelectOption<WsRoleType>[] = [
+  { value: 'Universal', label: 'Universal (双向)' },
+  { value: 'Api', label: 'Api (仅动作)' },
+  { value: 'Event', label: 'Event (仅事件)' },
+]
 
 const route = useRoute()
 
@@ -29,6 +44,13 @@ const config = ref<OneBotConfig | null>(null)
 const loading = ref(false)
 const saving = ref(false)
 const expandedKeys = reactive<Record<string, boolean>>({})
+
+const botSelectOptions = computed<SelectOption[]>(() =>
+  appStore.accounts.map((acc) => ({
+    value: acc.botId,
+    label: formatBotOptionLabel(acc),
+  })),
+)
 
 const currentAdapters = computed<AdapterRuntimeStatus[]>(() => {
   const conn = appStore.connections.find((c) => c.botId === selectedBotId.value)
@@ -222,20 +244,15 @@ onMounted(async () => {
       <div v-else />
 
       <div class="flex flex-wrap items-center gap-2">
-        <select
+        <MdSelect
           v-model="selectedBotId"
-          class="md-field md-field-sm w-auto min-w-48 font-mono"
+          :options="botSelectOptions"
+          placeholder="暂无实例"
+          size="sm"
+          mono
           :disabled="appStore.accounts.length === 0"
-        >
-          <option v-if="appStore.accounts.length === 0" value="">暂无实例</option>
-          <option
-            v-for="acc in appStore.accounts"
-            :key="acc.botId"
-            :value="acc.botId"
-          >
-            {{ formatBotOptionLabel(acc) }}
-          </option>
-        </select>
+          class="w-auto min-w-56"
+        />
 
         <button
           type="button"
@@ -336,7 +353,7 @@ onMounted(async () => {
                 </div>
                 <div class="space-y-1">
                   <label class="md-caption block">端口</label>
-                  <input v-model.number="srv.port" type="number" class="md-field md-field-sm font-mono" />
+                  <MdNumberField v-model="srv.port" :min="1" :max="65535" size="sm" />
                 </div>
                 <div class="space-y-1">
                   <label class="md-caption block">路径</label>
@@ -344,18 +361,19 @@ onMounted(async () => {
                 </div>
                 <div class="space-y-1">
                   <label class="md-caption block">消息格式</label>
-                  <select v-model="srv.messageFormat" class="md-field md-field-sm">
-                    <option value="array">array (消息段)</option>
-                    <option value="string">string (CQ 码)</option>
-                  </select>
+                  <MdSelect
+                    v-model="srv.messageFormat"
+                    :options="messageFormatOptions"
+                    size="sm"
+                  />
                 </div>
                 <div class="space-y-1">
                   <label class="md-caption block">最大负载 (Bytes)</label>
-                  <input
-                    v-model.number="srv.maxPayloadBytes"
-                    type="number"
-                    min="1024"
-                    class="md-field md-field-sm font-mono"
+                  <MdNumberField
+                    v-model="srv.maxPayloadBytes"
+                    :min="1024"
+                    :step="1048576"
+                    size="sm"
                   />
                 </div>
                 <div class="space-y-1 sm:col-span-2">
@@ -458,14 +476,15 @@ onMounted(async () => {
                 </div>
                 <div class="space-y-1">
                   <label class="md-caption block">超时 (ms)</label>
-                  <input v-model.number="cli.timeoutMs" type="number" class="md-field md-field-sm font-mono" />
+                  <MdNumberField v-model="cli.timeoutMs" :min="500" :step="500" size="sm" />
                 </div>
                 <div class="space-y-1">
                   <label class="md-caption block">消息格式</label>
-                  <select v-model="cli.messageFormat" class="md-field md-field-sm">
-                    <option value="array">array</option>
-                    <option value="string">string</option>
-                  </select>
+                  <MdSelect
+                    v-model="cli.messageFormat"
+                    :options="messageFormatOptions"
+                    size="sm"
+                  />
                 </div>
                 <div class="space-y-1 sm:col-span-3">
                   <label class="md-caption block">Secret / Access Token（可选）</label>
@@ -555,7 +574,7 @@ onMounted(async () => {
                 </div>
                 <div class="space-y-1">
                   <label class="md-caption block">Port</label>
-                  <input v-model.number="ws.port" type="number" class="md-field md-field-sm font-mono" />
+                  <MdNumberField v-model="ws.port" :min="1" :max="65535" size="sm" />
                 </div>
                 <div class="space-y-1">
                   <label class="md-caption block">Path</label>
@@ -563,26 +582,23 @@ onMounted(async () => {
                 </div>
                 <div class="space-y-1">
                   <label class="md-caption block">角色</label>
-                  <select v-model="ws.role" class="md-field md-field-sm">
-                    <option value="Universal">Universal (双向)</option>
-                    <option value="Api">Api (仅动作)</option>
-                    <option value="Event">Event (仅事件)</option>
-                  </select>
+                  <MdSelect v-model="ws.role" :options="wsRoleOptions" size="sm" />
                 </div>
                 <div class="space-y-1">
                   <label class="md-caption block">消息格式</label>
-                  <select v-model="ws.messageFormat" class="md-field md-field-sm">
-                    <option value="array">array</option>
-                    <option value="string">string</option>
-                  </select>
+                  <MdSelect
+                    v-model="ws.messageFormat"
+                    :options="messageFormatOptions"
+                    size="sm"
+                  />
                 </div>
                 <div class="space-y-1">
                   <label class="md-caption block">最大负载 (Bytes)</label>
-                  <input
-                    v-model.number="ws.maxPayloadBytes"
-                    type="number"
-                    min="1024"
-                    class="md-field md-field-sm font-mono"
+                  <MdNumberField
+                    v-model="ws.maxPayloadBytes"
+                    :min="1024"
+                    :step="1048576"
+                    size="sm"
                   />
                 </div>
                 <div class="space-y-1">
@@ -671,30 +687,32 @@ onMounted(async () => {
                 </div>
                 <div class="space-y-1">
                   <label class="md-caption block">重连间隔 (ms)</label>
-                  <input v-model.number="wsc.reconnectIntervalMs" type="number" class="md-field md-field-sm font-mono" />
+                  <MdNumberField
+                    v-model="wsc.reconnectIntervalMs"
+                    :min="1000"
+                    :step="500"
+                    size="sm"
+                  />
                 </div>
                 <div class="space-y-1">
                   <label class="md-caption block">角色</label>
-                  <select v-model="wsc.role" class="md-field md-field-sm">
-                    <option value="Universal">Universal</option>
-                    <option value="Api">Api</option>
-                    <option value="Event">Event</option>
-                  </select>
+                  <MdSelect v-model="wsc.role" :options="wsRoleOptions" size="sm" />
                 </div>
                 <div class="space-y-1">
                   <label class="md-caption block">消息格式</label>
-                  <select v-model="wsc.messageFormat" class="md-field md-field-sm">
-                    <option value="array">array</option>
-                    <option value="string">string</option>
-                  </select>
+                  <MdSelect
+                    v-model="wsc.messageFormat"
+                    :options="messageFormatOptions"
+                    size="sm"
+                  />
                 </div>
                 <div class="space-y-1">
                   <label class="md-caption block">最大负载 (Bytes)</label>
-                  <input
-                    v-model.number="wsc.maxPayloadBytes"
-                    type="number"
-                    min="1024"
-                    class="md-field md-field-sm font-mono"
+                  <MdNumberField
+                    v-model="wsc.maxPayloadBytes"
+                    :min="1024"
+                    :step="1048576"
+                    size="sm"
                   />
                 </div>
                 <div class="space-y-1">
@@ -733,10 +751,11 @@ onMounted(async () => {
               </div>
               <div class="space-y-1">
                 <label class="md-caption block">冷却时间 (秒)</label>
-                <input
-                  v-model.number="config.statusCommand.cooldownSeconds"
-                  type="number"
-                  class="md-field md-field-sm font-mono"
+                <MdNumberField
+                  v-model="config.statusCommand.cooldownSeconds"
+                  :min="0"
+                  :step="1"
+                  size="sm"
                 />
               </div>
             </div>

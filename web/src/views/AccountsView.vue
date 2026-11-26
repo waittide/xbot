@@ -24,6 +24,8 @@ import type {
   ProtocolFieldSpec,
 } from '../api/types'
 import QqLoginDialog from '../components/QqLoginDialog.vue'
+import MdNumberField from '../components/MdNumberField.vue'
+import MdSelect, { type SelectOption } from '../components/MdSelect.vue'
 import {
   appStore,
   ensureAccountsLoaded,
@@ -63,6 +65,23 @@ const protocolCounts = computed<Record<string, number>>(() => {
 
 const selectedProtocol = computed<ProtocolDescriptor | undefined>(() =>
   appStore.protocols.find((p) => p.id === createForm.protocol),
+)
+
+const protocolFilterOptions = computed<SelectOption[]>(() => [
+  { value: 'all', label: `全部协议 (${appStore.accounts.length})` },
+  ...appStore.protocols.map((proto) => ({
+    value: proto.id,
+    label: `${proto.displayName} (${protocolCounts.value[proto.id] || 0})`,
+  })),
+])
+
+const protocolCreateOptions = computed<SelectOption[]>(() =>
+  appStore.protocols.map((proto) => ({
+    value: proto.id,
+    label: proto.displayName,
+    badge: proto.implemented ? proto.badge || undefined : '开发中',
+    badgeClass: proto.implemented ? 'md-badge-tonal' : 'md-badge-warn',
+  })),
 )
 
 const nicknamePlaceholder = computed(() => {
@@ -283,20 +302,13 @@ onMounted(async () => {
     <div class="flex flex-wrap items-center justify-between gap-2.5">
       <div class="flex items-center gap-2">
         <label for="accounts-protocol-filter" class="md-caption shrink-0">协议</label>
-        <select
+        <MdSelect
           id="accounts-protocol-filter"
           v-model="filterProtocol"
-          class="md-field md-field-sm w-auto min-w-48"
-        >
-          <option value="all">全部协议 ({{ appStore.accounts.length }})</option>
-          <option
-            v-for="proto in appStore.protocols"
-            :key="proto.id"
-            :value="proto.id"
-          >
-            {{ proto.displayName }} ({{ protocolCounts[proto.id] || 0 }})
-          </option>
-        </select>
+          :options="protocolFilterOptions"
+          size="sm"
+          class="w-auto min-w-52"
+        />
       </div>
 
       <div class="flex items-center gap-1.5">
@@ -455,36 +467,15 @@ onMounted(async () => {
 
         <!-- Protocol Dropdown Selector -->
         <div class="space-y-2">
-          <div class="flex items-center justify-between gap-2">
-            <label for="create-protocol-select" class="md-label text-md-on-surface-variant">
-              选择协议
-            </label>
-            <div v-if="selectedProtocol" class="flex items-center gap-1.5">
-              <span v-if="selectedProtocol.badge" class="md-badge md-badge-tonal">
-                {{ selectedProtocol.badge }}
-              </span>
-              <span
-                v-if="!selectedProtocol.implemented"
-                class="md-badge md-badge-warn"
-              >
-                开发中
-              </span>
-            </div>
-          </div>
+          <label for="create-protocol-select" class="md-label text-md-on-surface-variant block">
+            选择协议
+          </label>
 
-          <select
+          <MdSelect
             id="create-protocol-select"
             v-model="createForm.protocol"
-            class="md-field"
-          >
-            <option
-              v-for="proto in appStore.protocols"
-              :key="proto.id"
-              :value="proto.id"
-            >
-              {{ proto.displayName }}{{ proto.implemented ? '' : '（开发中）' }}
-            </option>
-          </select>
+            :options="protocolCreateOptions"
+          />
 
           <p v-if="selectedProtocol?.summary" class="md-caption leading-relaxed">
             {{ selectedProtocol.summary }}
@@ -561,19 +552,13 @@ onMounted(async () => {
                   <span v-if="field.required" class="text-md-error">*</span>
                 </label>
 
-                <select
+                <MdSelect
                   v-if="isFieldSelect(field)"
-                  v-model="formSettings[field.key]"
-                  class="md-field md-field-sm"
-                >
-                  <option
-                    v-for="opt in resolveSelectOptions(field)"
-                    :key="opt.value"
-                    :value="opt.value"
-                  >
-                    {{ opt.label }}
-                  </option>
-                </select>
+                  :model-value="String(formSettings[field.key] ?? '')"
+                  :options="resolveSelectOptions(field)"
+                  size="sm"
+                  @update:model-value="formSettings[field.key] = $event"
+                />
 
                 <div v-else-if="field.fieldType === 'password'" class="relative">
                   <input
@@ -594,11 +579,19 @@ onMounted(async () => {
                   </button>
                 </div>
 
+                <MdNumberField
+                  v-else-if="field.fieldType === 'number'"
+                  :model-value="String(formSettings[field.key] ?? '')"
+                  :placeholder="field.placeholder"
+                  size="sm"
+                  allow-empty
+                  @update:text-value="formSettings[field.key] = $event"
+                />
+
                 <input
                   v-else
                   v-model="formSettings[field.key]"
-                  :type="field.fieldType === 'number' ? 'number' : 'text'"
-                  :inputmode="field.fieldType === 'number' ? 'numeric' : undefined"
+                  type="text"
                   :placeholder="field.placeholder"
                   class="md-field md-field-sm font-mono"
                 />

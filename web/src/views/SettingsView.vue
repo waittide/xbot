@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { Check, RefreshCw, Trash2 } from 'lucide-vue-next'
 import { apiFetch } from '../api/client'
 import type { PasswordRuleCheck, StorageSnapshot } from '../api/types'
+import MdColorPicker from '../components/MdColorPicker.vue'
+import MdSelect, { type SelectOption } from '../components/MdSelect.vue'
 import {
   appStore,
   ensureAccountsLoaded,
@@ -29,6 +31,19 @@ const categoryLabels: Record<AccountCleanupCategory, string> = {
   media: '媒体索引',
   reactions: '表情回应',
 }
+
+const cleanupCategoryOptions: SelectOption<AccountCleanupCategory>[] = [
+  { value: 'all', label: '全部数据' },
+  { value: 'messages', label: '仅消息' },
+  { value: 'media', label: '仅媒体' },
+  { value: 'reactions', label: '仅回应' },
+]
+
+const isPresetAccent = computed(() =>
+  seedPresets.some(
+    (p) => p.hex.toLowerCase() === appStore.appearance.accent.toLowerCase(),
+  ),
+)
 
 // Password & TOTP state
 const oldPassword = ref('')
@@ -287,12 +302,10 @@ onMounted(async () => {
                 class="w-3.5 h-3.5 text-white"
               />
             </button>
-            <input
-              :value="appStore.appearance.accent"
-              type="color"
-              class="w-7 h-7 rounded-full cursor-pointer border border-md-outline-variant bg-transparent p-0.5"
-              title="自定义颜色"
-              @change="saveAppearance({ accent: ($event.target as HTMLInputElement).value })"
+            <MdColorPicker
+              :model-value="appStore.appearance.accent"
+              :active="!isPresetAccent"
+              @change="(hex) => saveAppearance({ accent: hex })"
             />
           </div>
         </div>
@@ -564,15 +577,13 @@ onMounted(async () => {
           </div>
 
           <div class="flex items-center gap-2 shrink-0">
-            <select
-              v-model="selectedCategory[row.botId]"
-              class="md-field md-field-sm w-auto"
-            >
-              <option value="all">全部数据</option>
-              <option value="messages">仅消息</option>
-              <option value="media">仅媒体</option>
-              <option value="reactions">仅回应</option>
-            </select>
+            <MdSelect
+              :model-value="selectedCategory[row.botId] || 'all'"
+              :options="cleanupCategoryOptions"
+              size="sm"
+              class="w-auto min-w-28"
+              @update:model-value="(val) => (selectedCategory[row.botId] = val)"
+            />
             <button
               type="button"
               class="md-btn-danger md-btn-sm"
