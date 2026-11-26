@@ -53,7 +53,7 @@ impl EventConverter {
         self.prune_dedup();
         let is_group = group_id.is_some();
         let session_id = group_id.or(target_id).unwrap_or(self_id);
-        let msg_id = MessageId::compute(is_group, session_id, seq, 0, timestamp).get();
+        let msg_id = MessageId::compute(is_group, session_id, seq, random, timestamp).get();
 
         let dedup_key = format!("{is_group}:{session_id}:{seq}:{msg_id}");
         self.self_sent_dedup.insert(dedup_key, Instant::now());
@@ -156,8 +156,8 @@ impl EventConverter {
                 operator_id,
                 author_id,
                 sequence,
+                random,
                 time,
-                ..
             } => {
                 let message_id = self
                     .store
@@ -166,7 +166,7 @@ impl EventConverter {
                     .flatten()
                     .map(|m| m.message_id)
                     .unwrap_or_else(|| {
-                        MessageId::compute(true, *group_id, *sequence, 0, *time).get()
+                        MessageId::compute(true, *group_id, *sequence, *random, *time).get()
                     });
                 Some(json!({
                     "time": time,
@@ -182,8 +182,8 @@ impl EventConverter {
             DomainEvent::PrivateMessageRecalled {
                 user_id,
                 sequence,
+                random,
                 time,
-                ..
             } => {
                 let message_id = self
                     .store
@@ -192,7 +192,7 @@ impl EventConverter {
                     .flatten()
                     .map(|m| m.message_id)
                     .unwrap_or_else(|| {
-                        MessageId::compute(false, *user_id, *sequence, 0, *time).get()
+                        MessageId::compute(false, *user_id, *sequence, *random, *time).get()
                     });
                 Some(json!({
                     "time": time,
@@ -395,7 +395,7 @@ impl EventConverter {
         } else {
             inc.client_sequence
         };
-        let msg_id = MessageId::compute(inc.is_group, session_id, seq, 0, inc.time).get();
+        let msg_id = MessageId::compute(inc.is_group, session_id, seq, inc.random, inc.time).get();
 
         let dedup_key = format!("{}:{session_id}:{seq}:{msg_id}", inc.is_group);
         if is_self && self.self_sent_dedup.contains_key(&dedup_key) {

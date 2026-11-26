@@ -16,10 +16,12 @@ use crate::types::{AdapterRuntimeStatus, ApiResponse};
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum DebugWireFrame {
     Event {
+        #[serde(alias = "botId")]
         bot_id: String,
         event: Value,
     },
     Action {
+        #[serde(alias = "botId")]
         bot_id: String,
         action: String,
         params: Value,
@@ -201,6 +203,7 @@ impl OneBotRuntime {
             store: Arc::clone(&self.store),
             converter: Arc::clone(&self.converter),
             event_broadcaster: self.event_tx.clone(),
+            debug_tx: self.debug_tx.clone(),
         }
     }
 

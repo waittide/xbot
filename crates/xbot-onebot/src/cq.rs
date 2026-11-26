@@ -24,6 +24,20 @@ pub fn cq_unescape(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
+fn push_or_merge_text(segments: &mut Vec<OneBotSegment>, text: String) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = segments.last_mut()
+        && last.seg_type == "text"
+        && let Some(Value::String(existing)) = last.data.get_mut("text")
+    {
+        existing.push_str(&text);
+        return;
+    }
+    segments.push(OneBotSegment::text(text));
+}
+
 pub fn parse_cq_string(input: &str) -> Vec<OneBotSegment> {
     let mut segments = Vec::new();
     let mut cursor = 0usize;
@@ -34,9 +48,7 @@ pub fn parse_cq_string(input: &str) -> Vec<OneBotSegment> {
             let open = cursor + rel_open;
             if open > cursor {
                 let text_part = cq_unescape(&input[cursor..open]);
-                if !text_part.is_empty() {
-                    segments.push(OneBotSegment::text(text_part));
-                }
+                push_or_merge_text(&mut segments, text_part);
             }
             if let Some(rel_close) = input[open + 4..].find(']') {
                 let close = open + 4 + rel_close;
@@ -71,13 +83,11 @@ pub fn parse_cq_string(input: &str) -> Vec<OneBotSegment> {
                 }
             }
             let literal = cq_unescape(&input[open..open + 4]);
-            segments.push(OneBotSegment::text(literal));
+            push_or_merge_text(&mut segments, literal);
             cursor = open + 4;
         } else {
             let tail = cq_unescape(&input[cursor..]);
-            if !tail.is_empty() {
-                segments.push(OneBotSegment::text(tail));
-            }
+            push_or_merge_text(&mut segments, tail);
             break;
         }
     }
@@ -343,8 +353,7 @@ where
                             "expected signed message_id".to_string(),
                         )
                     })?;
-                let (sequence, sender_id, timestamp) =
-                    lookup_reply(id).unwrap_or((id.unsigned_abs() as u64, 0, 0));
+                let (sequence, sender_id, timestamp) = lookup_reply(id).unwrap_or((0, 0, 0));
                 out.push(MessageElement::Reply {
                     sequence,
                     sender_id,

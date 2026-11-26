@@ -9,6 +9,7 @@ use crate::converter::EventConverter;
 use crate::cq::{
     elements_to_segments, parse_message_input, segments_to_cq_string, segments_to_elements,
 };
+use crate::runtime::DebugWireFrame;
 use crate::types::{OneBotError, OneBotSegment};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +42,7 @@ pub struct ActionExecContext {
     pub store: Arc<dyn MessageStorePort>,
     pub converter: Arc<EventConverter>,
     pub event_broadcaster: tokio::sync::broadcast::Sender<Value>,
+    pub debug_tx: tokio::sync::broadcast::Sender<DebugWireFrame>,
 }
 
 pub fn opt_uint(params: &Value, key: &str) -> Result<Option<i64>, OneBotError> {
@@ -254,6 +256,36 @@ pub fn action_catalog() -> Vec<ActionMeta> {
             params: vec![p("domain", "string", false, None, "目标域名")],
         },
         ActionMeta {
+            name: "get_online_clients",
+            aliases: vec![],
+            category: "账号与状态",
+            summary: "获取当前账号在线客户端列表",
+            read_only: true,
+            stream: false,
+            returns: "{ clients: array }",
+            params: vec![p("no_cache", "bool", false, None, "是否不使用缓存")],
+        },
+        ActionMeta {
+            name: "clean_cache",
+            aliases: vec![],
+            category: "账号与状态",
+            summary: "清理本地缓存",
+            read_only: false,
+            stream: false,
+            returns: "null",
+            params: vec![],
+        },
+        ActionMeta {
+            name: "check_url_safely",
+            aliases: vec![],
+            category: "账号与状态",
+            summary: "检查链接安全性",
+            read_only: true,
+            stream: false,
+            returns: "{ level: number }",
+            params: vec![p("url", "string", false, None, "待检查的 URL")],
+        },
+        ActionMeta {
             name: "send_msg",
             aliases: vec![],
             category: "消息",
@@ -382,6 +414,20 @@ pub fn action_catalog() -> Vec<ActionMeta> {
             ],
         },
         ActionMeta {
+            name: "upload_forward_msg",
+            aliases: vec!["upload_foward_msg"],
+            category: "消息",
+            summary: "上传合并转发消息并获取 res_id",
+            read_only: false,
+            stream: false,
+            returns: "{ res_id: string, forward_id: string, message_id: number }",
+            params: vec![
+                p("group_id", "uint", false, Some("group_id"), "目标群组 ID"),
+                p("user_id", "uint", false, Some("user_id"), "目标用户 ID"),
+                p("messages", "message", true, None, "node 转发节点数组"),
+            ],
+        },
+        ActionMeta {
             name: "get_forward_msg",
             aliases: vec![],
             category: "消息",
@@ -390,6 +436,44 @@ pub fn action_catalog() -> Vec<ActionMeta> {
             stream: false,
             returns: "{ messages: NodeSegment[] }",
             params: vec![p("id", "string", true, None, "合并转发 res_id 或消息 ID")],
+        },
+        ActionMeta {
+            name: "forward_friend_single_msg",
+            aliases: vec![],
+            category: "消息",
+            summary: "转发单条消息到好友私聊",
+            read_only: false,
+            stream: false,
+            returns: "{ message_id: number }",
+            params: vec![
+                p("user_id", "uint", true, Some("user_id"), "目标好友 ID"),
+                p(
+                    "message_id",
+                    "messageId",
+                    true,
+                    Some("message_id"),
+                    "待转发消息 ID",
+                ),
+            ],
+        },
+        ActionMeta {
+            name: "forward_group_single_msg",
+            aliases: vec![],
+            category: "消息",
+            summary: "转发单条消息到群聊",
+            read_only: false,
+            stream: false,
+            returns: "{ message_id: number }",
+            params: vec![
+                p("group_id", "uint", true, Some("group_id"), "目标群组 ID"),
+                p(
+                    "message_id",
+                    "messageId",
+                    true,
+                    Some("message_id"),
+                    "待转发消息 ID",
+                ),
+            ],
         },
         ActionMeta {
             name: "get_group_msg_history",
@@ -590,6 +674,19 @@ pub fn action_catalog() -> Vec<ActionMeta> {
                 p("group_id", "uint", true, Some("group_id"), "群组 ID"),
                 p("user_id", "uint", true, Some("member_id"), "成员 ID"),
                 p("no_cache", "bool", false, None, "是否强制刷新"),
+            ],
+        },
+        ActionMeta {
+            name: "get_group_honor_info",
+            aliases: vec![],
+            category: "群组与管理",
+            summary: "获取群荣誉信息",
+            read_only: true,
+            stream: false,
+            returns: "{ group_id: number, talkative_list: array, performer_list: array, legend_list: array, strong_newbie_list: array, emotion_list: array }",
+            params: vec![
+                p("group_id", "uint", true, Some("group_id"), "群组 ID"),
+                p("type", "string", false, None, "荣誉类型"),
             ],
         },
         ActionMeta {
@@ -975,22 +1072,70 @@ pub async fn dispatch_action(
                 .or_else(|| opt_str(params, "message_id"))
                 .ok_or_else(|| OneBotError::BadParam("id".to_string(), "missing id".to_string()))?;
 
+            let mut session_hint: Option<(bool, i64)> = None;
             let res_id = if let Ok(mid) = raw_id.parse::<i32>()
                 && let Some(stored) = ctx.store.get_message(mid)?
-                && let Some(found) = stored.elements.iter().find_map(|el| match el {
+            {
+                session_hint = Some((stored.is_group, stored.session_id));
+                if let Some(found) = stored.elements.iter().find_map(|el| match el {
                     MessageElement::Forward { res_id } => Some(res_id.clone()),
                     _ => None,
                 }) {
-                found
+                    found
+                } else {
+                    raw_id
+                }
             } else {
+                if let Ok(Some(gid)) = opt_uint(params, "group_id") {
+                    session_hint = Some((true, gid));
+                } else if let Ok(Some(uid)) = opt_uint(params, "user_id") {
+                    session_hint = Some((false, uid));
+                }
                 raw_id
+            };
+
+            let known_groups: Vec<i64> = if session_hint.is_none() {
+                ctx.session
+                    .fetch_groups(false)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|g| g.group_id)
+                    .collect()
+            } else {
+                Vec::new()
             };
 
             let nodes = ctx.session.download_forward_messages(&res_id).await?;
             let formatted: Vec<Value> = nodes
                 .into_iter()
                 .map(|n| {
-                    let segs = elements_to_segments(&n.elements, |_| None);
+                    let segs = elements_to_segments(&n.elements, |orig_seq| {
+                        if let Some((is_group, session_id)) = session_hint
+                            && let Some(m) = ctx
+                                .store
+                                .find_by_sequence(is_group, session_id, orig_seq)
+                                .ok()
+                                .flatten()
+                        {
+                            return Some(m.message_id);
+                        }
+                        if let Some(m) = ctx
+                            .store
+                            .find_by_sequence(false, n.sender_id, orig_seq)
+                            .ok()
+                            .flatten()
+                        {
+                            return Some(m.message_id);
+                        }
+                        known_groups.iter().find_map(|&gid| {
+                            ctx.store
+                                .find_by_sequence(true, gid, orig_seq)
+                                .ok()
+                                .flatten()
+                                .map(|m| m.message_id)
+                        })
+                    });
                     let raw_msg = segments_to_cq_string(&segs);
                     json!({
                         "type": "node",
@@ -1014,7 +1159,13 @@ pub async fn dispatch_action(
                 .store
                 .get_message(mid)?
                 .ok_or_else(|| OneBotError::ActionFailed(format!("message {mid} not found")))?;
-            let segs = elements_to_segments(&row.elements, |_| None);
+            let segs = elements_to_segments(&row.elements, |orig_seq| {
+                ctx.store
+                    .find_by_sequence(row.is_group, row.session_id, orig_seq)
+                    .ok()
+                    .flatten()
+                    .map(|m| m.message_id)
+            });
             send_segments_helper(ctx, None, Some(user_id), &segs).await
         }
         "forward_group_single_msg" => {
@@ -1024,7 +1175,13 @@ pub async fn dispatch_action(
                 .store
                 .get_message(mid)?
                 .ok_or_else(|| OneBotError::ActionFailed(format!("message {mid} not found")))?;
-            let segs = elements_to_segments(&row.elements, |_| None);
+            let segs = elements_to_segments(&row.elements, |orig_seq| {
+                ctx.store
+                    .find_by_sequence(row.is_group, row.session_id, orig_seq)
+                    .ok()
+                    .flatten()
+                    .map(|m| m.message_id)
+            });
             send_segments_helper(ctx, Some(group_id), None, &segs).await
         }
         "get_group_msg_history" => {
@@ -1154,6 +1311,12 @@ pub async fn dispatch_action(
                 .store
                 .get_message(mid)?
                 .ok_or_else(|| OneBotError::ActionFailed(format!("message {mid} not found")))?;
+            if !row.is_group {
+                return Err(OneBotError::BadParam(
+                    "message_id".to_string(),
+                    "emoji reaction requires a group message".to_string(),
+                ));
+            }
             let list = ctx.store.get_reactions(row.session_id, row.sequence)?;
             let items: Vec<Value> = list
                 .into_iter()
@@ -1473,6 +1636,10 @@ async fn send_segments_helper(
         receipt.timestamp,
         &elements,
     );
+    let _ = ctx.debug_tx.send(DebugWireFrame::Event {
+        bot_id: self_id.to_string(),
+        event: sent_event.clone(),
+    });
     let _ = ctx.event_broadcaster.send(sent_event);
 
     Ok(json!({ "message_id": message_id }))
