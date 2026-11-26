@@ -1,7 +1,13 @@
-//! Southbound Anti-Corruption Layer (ACL) skeleton for QQ protocol integration.
-//!
-//! By architectural design, XBot exposes a complete Northbound OneBot v11 runtime while
-//! leaving internal QQ wire/SDK implementation uncoupled inside this adapter boundary.
+//! Southbound Anti-Corruption Layer (ACL) for NTQQ Linux/PC protocol integration.
+
+pub mod app_info;
+pub mod binary;
+pub mod crypto;
+pub mod error;
+pub mod frame;
+pub mod keystore;
+pub mod proto;
+pub mod sign;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
