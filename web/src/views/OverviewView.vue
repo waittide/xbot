@@ -48,6 +48,20 @@ const adapterStats = computed(() => {
   return { active, total }
 })
 
+function adapterStatusClass(status: string): string {
+  switch (status) {
+    case 'ok':
+      return 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+    case 'warn':
+      return 'bg-amber-500/20 text-amber-800 dark:text-amber-200'
+    case 'disabled':
+      return 'bg-md-surface text-md-on-surface-variant'
+    case 'down':
+    default:
+      return 'bg-md-error-container text-md-on-error-container'
+  }
+}
+
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
   const units = ['B', 'KB', 'MB', 'GB', 'TB']
@@ -337,14 +351,23 @@ onUnmounted(() => {
                   :class="
                     acc.status === 'online'
                       ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                      : 'bg-md-surface-container-highest text-md-on-surface-variant'
+                      : acc.status === 'error'
+                        ? 'bg-md-error-container text-md-on-error-container'
+                        : 'bg-md-surface-container-highest text-md-on-surface-variant'
                   "
+                  :title="acc.lastError"
                 >
                   <span
                     class="w-2 h-2 rounded-full"
-                    :class="acc.status === 'online' ? 'bg-emerald-500' : 'bg-md-outline'"
+                    :class="
+                      acc.status === 'online'
+                        ? 'bg-emerald-500'
+                        : acc.status === 'error'
+                          ? 'bg-md-error'
+                          : 'bg-md-outline'
+                    "
                   />
-                  {{ acc.status === 'online' ? '在线' : '离线' }}
+                  {{ acc.status === 'online' ? '在线' : acc.status === 'error' ? '异常' : '离线' }}
                 </span>
                 <button
                   type="button"
@@ -452,14 +475,8 @@ onUnmounted(() => {
                   v-for="ad in conn.adapters"
                   :key="`${ad.kind}-${ad.name}`"
                   class="px-2.5 py-1 rounded-lg md-label-small font-mono"
-                  :class="
-                    ad.status === 'ok'
-                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                      : ad.status === 'disabled'
-                        ? 'bg-md-surface text-md-on-surface-variant'
-                        : 'bg-md-error-container text-md-on-error-container'
-                  "
-                  :title="ad.detail"
+                  :class="adapterStatusClass(ad.status)"
+                  :title="ad.lastError ? `${ad.detail} — ${ad.lastError}` : ad.detail"
                 >
                   {{ ad.name }} · {{ ad.status }}
                 </span>

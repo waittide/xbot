@@ -48,7 +48,7 @@ function onMainScroll(ev: Event) {
 }
 
 function toggleDark() {
-  const next = appStore.appearance.mode === 'dark' ? 'light' : 'dark'
+  const next = appStore.isDark ? 'light' : 'dark'
   void saveAppearance({ mode: next })
 }
 
@@ -293,8 +293,8 @@ async function handleLogout() {
             title="切换浅色 / 深色模式"
             @click="toggleDark"
           >
-            <Moon v-if="appStore.appearance.mode !== 'dark'" class="w-5 h-5" />
-            <Sun v-else class="w-5 h-5" />
+            <Sun v-if="appStore.isDark" class="w-5 h-5" />
+            <Moon v-else class="w-5 h-5" />
           </button>
 
           <button

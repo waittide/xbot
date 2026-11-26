@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { Download, Pause, Play, Search, Trash2 } from 'lucide-vue-next'
-import { apiFetch, getStoredToken } from '../api/client'
+import { apiFetch, getStoredToken, handleUnauthorized } from '../api/client'
 import { connectSse, type SseSubscription } from '../api/sse'
 import type { LogEntry } from '../api/types'
 import { appStore, pushToast } from '../stores/app'
@@ -78,7 +78,22 @@ async function exportLogs() {
     const resp = await fetch('/api/logs/export/trace', {
       headers: { 'X-XBot-Token': getStoredToken() },
     })
+    if (resp.status === 401) {
+      handleUnauthorized()
+      return
+    }
     const text = await resp.text()
+    if (!resp.ok) {
+      let errMsg = `导出日志文件失败 (HTTP ${resp.status})`
+      try {
+        const data = text ? (JSON.parse(text) as { message?: string }) : {}
+        if (data.message) errMsg = data.message
+      } catch {
+        // ignore non-json error body
+      }
+      pushToast(errMsg, 'error')
+      return
+    }
     const blob = new Blob([text], { type: 'text/plain;charset=utf-8' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
@@ -87,8 +102,8 @@ async function exportLogs() {
     a.click()
     URL.revokeObjectURL(url)
     pushToast('已导出追踪日志文件', 'success')
-  } catch {
-    pushToast('导出日志文件失败', 'error')
+  } catch (e) {
+    pushToast(e instanceof Error ? e.message : '导出日志文件失败', 'error')
   }
 }
 

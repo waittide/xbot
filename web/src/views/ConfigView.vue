@@ -33,6 +33,20 @@ const currentAdapters = computed<AdapterRuntimeStatus[]>(() => {
   return conn?.adapters || []
 })
 
+function adapterStatusClass(status: string): string {
+  switch (status) {
+    case 'ok':
+      return 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+    case 'warn':
+      return 'bg-amber-500/20 text-amber-800 dark:text-amber-200'
+    case 'disabled':
+      return 'bg-md-surface-container-highest text-md-on-surface-variant'
+    case 'down':
+    default:
+      return 'bg-md-error-container text-md-on-error-container'
+  }
+}
+
 async function loadConfig(botId: string) {
   if (!botId) {
     config.value = null
@@ -319,7 +333,16 @@ onMounted(async () => {
                 <option value="string">string (CQ 码字符串)</option>
               </select>
             </div>
-            <div class="space-y-1 sm:col-span-2">
+            <div class="space-y-1">
+              <label class="md-label-medium text-md-on-surface-variant">最大负载字节</label>
+              <input
+                v-model.number="srv.maxPayloadBytes"
+                type="number"
+                min="1024"
+                class="md-input font-mono"
+              />
+            </div>
+            <div class="space-y-1 sm:col-span-3">
               <label class="md-label-medium text-md-on-surface-variant">Access Token（可选）</label>
               <input
                 v-model="srv.accessToken"
@@ -328,6 +351,9 @@ onMounted(async () => {
                 class="md-input font-mono"
               />
             </div>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <label class="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-md-surface-container">
               <span class="md-body-small">启用 /_events SSE</span>
               <input v-model="srv.enableSse" type="checkbox" class="md-switch" />
@@ -335,6 +361,10 @@ onMounted(async () => {
             <label class="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-md-surface-container">
               <span class="md-body-small">同端口 WS 升级</span>
               <input v-model="srv.enableWebSocket" type="checkbox" class="md-switch" />
+            </label>
+            <label class="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-md-surface-container">
+              <span class="md-body-small">上报自身消息</span>
+              <input v-model="srv.reportSelfMessage" type="checkbox" class="md-switch" />
             </label>
           </div>
         </div>
@@ -442,6 +472,10 @@ onMounted(async () => {
               <input v-model.number="ws.port" type="number" class="md-input font-mono" />
             </div>
             <div class="space-y-1">
+              <label class="md-label-medium text-md-on-surface-variant">挂载路径 Path</label>
+              <input v-model="ws.path" type="text" class="md-input font-mono" />
+            </div>
+            <div class="space-y-1">
               <label class="md-label-medium text-md-on-surface-variant">角色 Role</label>
               <select v-model="ws.role" class="md-select">
                 <option value="Universal">Universal (双向)</option>
@@ -456,7 +490,16 @@ onMounted(async () => {
                 <option value="string">string</option>
               </select>
             </div>
-            <div class="space-y-1 sm:col-span-3">
+            <div class="space-y-1">
+              <label class="md-label-medium text-md-on-surface-variant">最大负载字节</label>
+              <input
+                v-model.number="ws.maxPayloadBytes"
+                type="number"
+                min="1024"
+                class="md-input font-mono"
+              />
+            </div>
+            <div class="space-y-1">
               <label class="md-label-medium text-md-on-surface-variant">Access Token</label>
               <input v-model="ws.accessToken" type="password" class="md-input font-mono" />
             </div>
@@ -517,7 +560,23 @@ onMounted(async () => {
                 <option value="Event">Event</option>
               </select>
             </div>
-            <div class="space-y-1 sm:col-span-3">
+            <div class="space-y-1">
+              <label class="md-label-medium text-md-on-surface-variant">消息格式</label>
+              <select v-model="wsc.messageFormat" class="md-select">
+                <option value="array">array</option>
+                <option value="string">string</option>
+              </select>
+            </div>
+            <div class="space-y-1">
+              <label class="md-label-medium text-md-on-surface-variant">最大负载字节</label>
+              <input
+                v-model.number="wsc.maxPayloadBytes"
+                type="number"
+                min="1024"
+                class="md-input font-mono"
+              />
+            </div>
+            <div class="space-y-1">
               <label class="md-label-medium text-md-on-surface-variant">Access Token</label>
               <input v-model="wsc.accessToken" type="password" class="md-input font-mono" />
             </div>
@@ -571,9 +630,9 @@ onMounted(async () => {
 
           <label class="flex items-center justify-between gap-3 p-3.5 rounded-2xl bg-md-surface-container">
             <div>
-              <div class="md-title-small">启用 SQLite WAL 历史消息索引</div>
+              <div class="md-title-small">启用运行时 SQLite 消息与媒体持久化</div>
               <div class="md-body-small text-md-on-surface-variant">
-                支撑 <code class="font-mono">get_msg</code>、合并转发反查与确定性 32 位 message_id 映射
+                控制网关运行时是否将收发消息与媒体索引写入 SQLite（支撑 <code class="font-mono">get_msg</code> 与历史消息查询；关闭后跳过落盘）
               </div>
             </div>
             <input v-model="config.historySync.enabled" type="checkbox" class="md-switch" />
@@ -592,21 +651,23 @@ onMounted(async () => {
             <div
               v-for="ad in currentAdapters"
               :key="`${ad.kind}-${ad.name}`"
-              class="p-3.5 rounded-2xl bg-md-surface-container-low flex items-center justify-between gap-3"
+              class="p-3.5 rounded-2xl bg-md-surface-container-low flex items-start justify-between gap-3"
             >
-              <div class="min-w-0">
+              <div class="min-w-0 space-y-0.5">
                 <div class="md-title-small font-mono truncate">{{ ad.name }}</div>
                 <div class="md-body-small text-md-on-surface-variant truncate">
                   {{ ad.kind }} · {{ ad.detail }}
                 </div>
+                <div
+                  v-if="ad.lastError"
+                  class="md-body-small text-md-error break-words"
+                >
+                  {{ ad.lastError }}
+                </div>
               </div>
               <span
                 class="px-2.5 py-0.5 rounded-full md-label-small font-mono shrink-0"
-                :class="
-                  ad.status === 'ok'
-                    ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                    : 'bg-md-error-container text-md-on-error-container'
-                "
+                :class="adapterStatusClass(ad.status)"
               >
                 {{ ad.status }}
               </span>

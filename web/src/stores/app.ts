@@ -18,6 +18,10 @@ export interface ToastItem {
 export const appStore = reactive({
   token: getStoredToken(),
   mustChangePassword: false,
+  isDark:
+    typeof window !== 'undefined'
+      ? window.matchMedia('(prefers-color-scheme: dark)').matches
+      : false,
   sseStatus: 'disconnected' as SseStatus,
   protocols: [] as ProtocolDescriptor[],
   accounts: [] as AccountSummary[],
@@ -114,6 +118,7 @@ export function applyAppearanceToDom(app: UiAppearance): void {
 
   const isDark = app.mode === 'dark' || (app.mode === 'system' && mql.matches)
   const isOled = isDark && app.pureBlack
+  appStore.isDark = isDark
 
   root.classList.toggle('dark', isDark)
   root.classList.toggle('oled', isOled)
