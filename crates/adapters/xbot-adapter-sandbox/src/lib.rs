@@ -1,6 +1,8 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAX_FORWARD_ENTRIES: usize = 1_000;
 
 use async_trait::async_trait;
 use dashmap::DashMap;
@@ -63,8 +65,9 @@ pub struct SandboxSession {
     bot_id: i64,
     nickname: RwLock<String>,
     online: AtomicBool,
-    started_at: i64,
+    connected_at: AtomicI64,
     seq: AtomicU64,
+    forward_seq: AtomicU64,
     event_tx: broadcast::Sender<DomainEvent>,
     friends: DashMap<i64, FriendProfile>,
     groups: DashMap<i64, GroupProfile>,
@@ -79,8 +82,9 @@ impl SandboxSession {
             bot_id,
             nickname: RwLock::new(nickname.clone()),
             online: AtomicBool::new(false),
-            started_at: now_secs(),
+            connected_at: AtomicI64::new(0),
             seq: AtomicU64::new(1000),
+            forward_seq: AtomicU64::new(1),
             event_tx,
             friends: DashMap::new(),
             groups: DashMap::new(),
@@ -89,6 +93,16 @@ impl SandboxSession {
         });
         sess.seed_defaults(&nickname, default_group);
         sess
+    }
+
+    fn ensure_online(&self) -> DomainResult<()> {
+        if !self.is_online() {
+            return Err(DomainError::Offline(format!(
+                "bot {} is offline",
+                self.bot_id
+            )));
+        }
+        Ok(())
     }
 
     fn seed_defaults(&self, bot_nick: &str, group_id: i64) {
@@ -171,15 +185,23 @@ impl ProtocolSession for SandboxSession {
     }
 
     fn is_online(&self) -> bool {
-        self.online.load(Ordering::Relaxed)
+        self.online.load(Ordering::SeqCst)
     }
 
     fn uptime_secs(&self) -> i64 {
-        (now_secs() - self.started_at).max(0)
+        if !self.is_online() {
+            return 0;
+        }
+        let connected_at = self.connected_at.load(Ordering::SeqCst);
+        if connected_at == 0 {
+            return 0;
+        }
+        (now_secs() - connected_at).max(0)
     }
 
     async fn connect(&self) -> DomainResult<()> {
-        self.online.store(true, Ordering::Relaxed);
+        self.connected_at.store(now_secs(), Ordering::SeqCst);
+        self.online.store(true, Ordering::SeqCst);
         let nick = self.nickname().await;
         let _ = self.event_tx.send(DomainEvent::Online {
             bot_id: self.bot_id,
@@ -189,7 +211,8 @@ impl ProtocolSession for SandboxSession {
     }
 
     async fn disconnect(&self) -> DomainResult<()> {
-        let was_online = self.online.swap(false, Ordering::Relaxed);
+        let was_online = self.online.swap(false, Ordering::SeqCst);
+        self.connected_at.store(0, Ordering::SeqCst);
         if was_online {
             let _ = self.event_tx.send(DomainEvent::Offline {
                 bot_id: self.bot_id,
@@ -213,12 +236,7 @@ impl ProtocolSession for SandboxSession {
         user_id: Option<i64>,
         _elements: &[MessageElement],
     ) -> DomainResult<MessageReceipt> {
-        if !self.is_online() {
-            return Err(DomainError::Offline(format!(
-                "bot {} is offline",
-                self.bot_id
-            )));
-        }
+        self.ensure_online()?;
         if group_id.is_none() && user_id.is_none() {
             return Err(DomainError::InvalidInput {
                 field: "target".to_string(),
@@ -240,6 +258,7 @@ impl ProtocolSession for SandboxSession {
         sequence: u64,
         random: u32,
     ) -> DomainResult<()> {
+        self.ensure_online()?;
         let _ = self.event_tx.send(DomainEvent::GroupMessageRecalled {
             group_id,
             operator_id: self.bot_id,
@@ -259,6 +278,7 @@ impl ProtocolSession for SandboxSession {
         random: u32,
         _timestamp: i64,
     ) -> DomainResult<()> {
+        self.ensure_online()?;
         let _ = self.event_tx.send(DomainEvent::PrivateMessageRecalled {
             user_id,
             sequence,
@@ -274,7 +294,15 @@ impl ProtocolSession for SandboxSession {
         _user_id: Option<i64>,
         nodes: &[ForwardNode],
     ) -> DomainResult<String> {
-        let res_id = format!("sandbox_fwd_{}", rand::random::<u32>());
+        self.ensure_online()?;
+        while self.forwards.len() >= MAX_FORWARD_ENTRIES {
+            let Some(evict_key) = self.forwards.iter().next().map(|e| e.key().clone()) else {
+                break;
+            };
+            self.forwards.remove(&evict_key);
+        }
+        let fwd_seq = self.forward_seq.fetch_add(1, Ordering::Relaxed);
+        let res_id = format!("sandbox_fwd_{fwd_seq}_{}", rand::random::<u32>());
         self.forwards.insert(res_id.clone(), nodes.to_vec());
         Ok(res_id)
     }
@@ -343,10 +371,12 @@ impl ProtocolSession for SandboxSession {
     }
 
     async fn send_like(&self, _user_id: i64, _times: u32) -> DomainResult<()> {
+        self.ensure_online()?;
         Ok(())
     }
 
     async fn send_poke(&self, user_id: i64, group_id: Option<i64>) -> DomainResult<()> {
+        self.ensure_online()?;
         let _ = self.event_tx.send(DomainEvent::PokeNotice {
             group_id,
             sender_id: self.bot_id,
@@ -365,6 +395,7 @@ impl ProtocolSession for SandboxSession {
         emoji_id: &str,
         is_add: bool,
     ) -> DomainResult<()> {
+        self.ensure_online()?;
         let _ = self.event_tx.send(DomainEvent::GroupReactionUpdated {
             group_id,
             operator_id: self.bot_id,
@@ -382,7 +413,19 @@ impl ProtocolSession for SandboxSession {
         user_id: i64,
         _reject_add_request: bool,
     ) -> DomainResult<()> {
-        self.members.remove(&(group_id, user_id));
+        self.ensure_online()?;
+        if self.members.remove(&(group_id, user_id)).is_some() {
+            if let Some(mut g) = self.groups.get_mut(&group_id) {
+                g.member_count = g.member_count.saturating_sub(1);
+            }
+            let _ = self.event_tx.send(DomainEvent::GroupMemberDecrease {
+                group_id,
+                user_id,
+                operator_id: self.bot_id,
+                sub_type: "kick".to_string(),
+                time: now_secs(),
+            });
+        }
         Ok(())
     }
 
@@ -392,17 +435,27 @@ impl ProtocolSession for SandboxSession {
         user_id: i64,
         duration_secs: u32,
     ) -> DomainResult<()> {
+        self.ensure_online()?;
+        let now = now_secs();
         if let Some(mut m) = self.members.get_mut(&(group_id, user_id)) {
             m.shut_up_timestamp = if duration_secs == 0 {
                 0
             } else {
-                now_secs() + duration_secs as i64
+                now + duration_secs as i64
             };
         }
+        let _ = self.event_tx.send(DomainEvent::GroupBanChanged {
+            group_id,
+            operator_id: self.bot_id,
+            user_id,
+            duration: duration_secs,
+            time: now,
+        });
         Ok(())
     }
 
     async fn set_group_whole_ban(&self, group_id: i64, enable: bool) -> DomainResult<()> {
+        self.ensure_online()?;
         if let Some(mut g) = self.groups.get_mut(&group_id) {
             g.all_shut_up = enable;
         }
@@ -410,6 +463,7 @@ impl ProtocolSession for SandboxSession {
     }
 
     async fn set_group_admin(&self, group_id: i64, user_id: i64, enable: bool) -> DomainResult<()> {
+        self.ensure_online()?;
         if let Some(mut m) = self.members.get_mut(&(group_id, user_id)) {
             m.role = if enable {
                 GroupRole::Admin
@@ -417,10 +471,17 @@ impl ProtocolSession for SandboxSession {
                 GroupRole::Member
             };
         }
+        let _ = self.event_tx.send(DomainEvent::GroupAdminChanged {
+            group_id,
+            user_id,
+            is_admin: enable,
+            time: now_secs(),
+        });
         Ok(())
     }
 
     async fn set_group_card(&self, group_id: i64, user_id: i64, card: &str) -> DomainResult<()> {
+        self.ensure_online()?;
         if let Some(mut m) = self.members.get_mut(&(group_id, user_id)) {
             m.card = card.to_string();
         }
@@ -428,6 +489,7 @@ impl ProtocolSession for SandboxSession {
     }
 
     async fn set_group_name(&self, group_id: i64, group_name: &str) -> DomainResult<()> {
+        self.ensure_online()?;
         if let Some(mut g) = self.groups.get_mut(&group_id) {
             g.group_name = group_name.to_string();
         }
@@ -440,6 +502,7 @@ impl ProtocolSession for SandboxSession {
         user_id: i64,
         title: &str,
     ) -> DomainResult<()> {
+        self.ensure_online()?;
         if let Some(mut m) = self.members.get_mut(&(group_id, user_id)) {
             m.special_title = title.to_string();
         }
@@ -447,11 +510,21 @@ impl ProtocolSession for SandboxSession {
     }
 
     async fn set_group_leave(&self, group_id: i64) -> DomainResult<()> {
+        self.ensure_online()?;
+        self.members.retain(|&(gid, _), _| gid != group_id);
         self.groups.remove(&group_id);
+        let _ = self.event_tx.send(DomainEvent::GroupMemberDecrease {
+            group_id,
+            user_id: self.bot_id,
+            operator_id: self.bot_id,
+            sub_type: "leave".to_string(),
+            time: now_secs(),
+        });
         Ok(())
     }
 
     async fn handle_friend_request(&self, _flag: &str, _approve: bool) -> DomainResult<()> {
+        self.ensure_online()?;
         Ok(())
     }
 
@@ -462,6 +535,7 @@ impl ProtocolSession for SandboxSession {
         _approve: bool,
         _reason: &str,
     ) -> DomainResult<()> {
+        self.ensure_online()?;
         Ok(())
     }
 }

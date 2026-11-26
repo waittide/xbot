@@ -4,8 +4,15 @@
 //! leaving internal QQ wire/SDK implementation uncoupled inside this adapter boundary.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -85,23 +92,19 @@ pub struct QqProtocolSession {
     nickname: RwLock<String>,
     settings: QqAdapterSettings,
     online: AtomicBool,
-    started_at: i64,
+    connected_at: AtomicI64,
     event_tx: broadcast::Sender<DomainEvent>,
 }
 
 impl QqProtocolSession {
     pub fn new(bot_id: i64, nickname: String, settings: QqAdapterSettings) -> Arc<Self> {
         let (event_tx, _) = broadcast::channel(256);
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
         Arc::new(Self {
             bot_id,
             nickname: RwLock::new(nickname),
             settings,
             online: AtomicBool::new(false),
-            started_at: now,
+            connected_at: AtomicI64::new(0),
             event_tx,
         })
     }
@@ -126,15 +129,18 @@ impl ProtocolSession for QqProtocolSession {
     }
 
     fn is_online(&self) -> bool {
-        self.online.load(Ordering::Relaxed)
+        self.online.load(Ordering::SeqCst)
     }
 
     fn uptime_secs(&self) -> i64 {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        (now - self.started_at).max(0)
+        if !self.is_online() {
+            return 0;
+        }
+        let connected_at = self.connected_at.load(Ordering::SeqCst);
+        if connected_at == 0 {
+            return 0;
+        }
+        (now_secs() - connected_at).max(0)
     }
 
     async fn connect(&self) -> DomainResult<()> {
@@ -145,7 +151,8 @@ impl ProtocolSession for QqProtocolSession {
     }
 
     async fn disconnect(&self) -> DomainResult<()> {
-        self.online.store(false, Ordering::Relaxed);
+        self.online.store(false, Ordering::SeqCst);
+        self.connected_at.store(0, Ordering::SeqCst);
         Ok(())
     }
 
