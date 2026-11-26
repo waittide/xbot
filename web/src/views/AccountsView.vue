@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import {
   AlertCircle,
   Bot,
@@ -10,6 +10,7 @@ import {
   Play,
   Plus,
   PowerOff,
+  QrCode,
   RefreshCw,
   TerminalSquare,
   Trash2,
@@ -17,12 +18,14 @@ import {
 } from 'lucide-vue-next'
 import { apiFetch } from '../api/client'
 import type { AccountSummary, ProtocolDescriptor } from '../api/types'
+import QqLoginDialog from '../components/QqLoginDialog.vue'
 import {
   appStore,
   pushToast,
   refreshAccountsAndConnections,
 } from '../stores/app'
 
+const route = useRoute()
 const router = useRouter()
 
 const filterProtocol = ref<string>('all')
@@ -37,6 +40,8 @@ const createForm = reactive({
   autoConnect: true,
 })
 const formSettings = reactive<Record<string, string>>({})
+
+const qqReloginTarget = ref<AccountSummary | null>(null)
 
 const deleteTarget = ref<AccountSummary | null>(null)
 const deleting = ref(false)
@@ -83,6 +88,20 @@ function openCreateDialog(protocolId?: string) {
   createForm.nickname = ''
   syncProtocolDefaults(targetProto)
   createOpen.value = true
+}
+
+function openQqRelogin(acc: AccountSummary) {
+  qqReloginTarget.value = acc
+}
+
+function consumeCreateQuery() {
+  const target = route.query.create
+  if (typeof target === 'string' && target.trim()) {
+    openCreateDialog(target.trim())
+    const nextQuery = { ...route.query }
+    delete nextQuery.create
+    void router.replace({ path: route.path, query: nextQuery })
+  }
 }
 
 async function submitCreateAccount() {
@@ -162,8 +181,18 @@ async function confirmDelete() {
   }
 }
 
+watch(
+  () => route.query.create,
+  (val) => {
+    if (val) {
+      consumeCreateQuery()
+    }
+  },
+)
+
 onMounted(async () => {
   await refreshAccountsAndConnections()
+  consumeCreateQuery()
 })
 </script>
 
@@ -271,10 +300,14 @@ onMounted(async () => {
       <Bot class="w-10 h-10 text-md-primary mx-auto opacity-80" />
       <div class="md-title-medium">当前筛选条件下暂无机器人实例</div>
       <p class="md-body-small text-md-on-surface-variant max-w-md mx-auto">
-        点击右上角「新建机器人实例」选择南向协议（如本地 Sandbox 仿真器或 QQ 适配器骨架），每个实例都会自动挂载独立的 OneBot v11 北向网关与 SQLite 消息存储。
+        点击右上角「新建机器人实例」选择南向协议（如本地 Sandbox 仿真器或 QQ NTQQ Linux/PC 协议），每个实例都会自动挂载独立的 OneBot v11 北向网关与 SQLite 消息存储。
       </p>
-      <div>
-        <button type="button" class="md-btn-filled" @click="openCreateDialog('sandbox')">
+      <div class="flex flex-wrap items-center justify-center gap-2.5">
+        <button type="button" class="md-btn-filled" @click="openCreateDialog('qq')">
+          <QrCode class="w-4 h-4" />
+          <span>接入 QQ 实例</span>
+        </button>
+        <button type="button" class="md-btn-tonal" @click="openCreateDialog('sandbox')">
           <Plus class="w-4 h-4" />
           <span>立即创建 Sandbox 实例</span>
         </button>
@@ -308,18 +341,23 @@ onMounted(async () => {
               :class="
                 acc.status === 'online'
                   ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                  : 'bg-md-surface-container-highest text-md-on-surface-variant'
+                  : acc.status === 'error'
+                    ? 'bg-md-error-container text-md-on-error-container'
+                    : 'bg-md-surface-container-highest text-md-on-surface-variant'
               "
             >
               <CheckCircle2 v-if="acc.status === 'online'" class="w-3.5 h-3.5" />
+              <AlertCircle v-else-if="acc.status === 'error'" class="w-3.5 h-3.5" />
               <Wrench v-else-if="!acc.protocolImplemented" class="w-3.5 h-3.5" />
               <span>
                 {{
                   acc.status === 'online'
                     ? '在线'
-                    : acc.protocolImplemented
-                      ? '离线'
-                      : '待接入实现'
+                    : acc.status === 'error'
+                      ? '异常'
+                      : acc.protocolImplemented
+                        ? '离线'
+                        : '待接入实现'
                 }}
               </span>
             </span>
@@ -349,16 +387,33 @@ onMounted(async () => {
         </div>
 
         <div class="pt-2 border-t border-md-outline-variant/50 flex flex-wrap items-center justify-between gap-2">
-          <button
-            type="button"
-            :class="acc.status === 'online' ? 'md-btn-outlined !h-9 !px-3.5' : 'md-btn-tonal !h-9 !px-3.5'"
-            :disabled="busyBotId === acc.botId"
-            @click="toggleConnect(acc)"
-          >
-            <PowerOff v-if="acc.status === 'online'" class="w-4 h-4" />
-            <Play v-else class="w-4 h-4" />
-            <span>{{ acc.status === 'online' ? '断开会话' : '连接上线' }}</span>
-          </button>
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              :class="acc.status === 'online' ? 'md-btn-outlined !h-9 !px-3.5' : 'md-btn-tonal !h-9 !px-3.5'"
+              :disabled="busyBotId === acc.botId"
+              :title="
+                acc.protocol === 'qq' && acc.status !== 'online'
+                  ? '使用已保存的 Keystore / EasyLogin 快速重连'
+                  : undefined
+              "
+              @click="toggleConnect(acc)"
+            >
+              <PowerOff v-if="acc.status === 'online'" class="w-4 h-4" />
+              <Play v-else class="w-4 h-4" />
+              <span>{{ acc.status === 'online' ? '断开会话' : '连接上线' }}</span>
+            </button>
+
+            <button
+              v-if="acc.protocol === 'qq' && acc.status !== 'online'"
+              type="button"
+              class="md-btn-filled !h-9 !px-3.5"
+              @click="openQqRelogin(acc)"
+            >
+              <QrCode class="w-4 h-4" />
+              <span>扫码 / 重新登录</span>
+            </button>
+          </div>
 
           <div class="flex items-center gap-1">
             <button
@@ -392,10 +447,9 @@ onMounted(async () => {
 
     <!-- MD3 28px Create Instance Dialog -->
     <div v-if="createOpen" class="md-dialog-scrim" @click="createOpen = false">
-      <form
-        class="md-dialog !max-w-xl max-h-[90dvh] overflow-y-auto space-y-5"
+      <div
+        class="md-dialog !max-w-2xl max-h-[92dvh] overflow-y-auto space-y-5"
         @click.stop
-        @submit.prevent="submitCreateAccount"
       >
         <div class="space-y-1">
           <h3 class="md-headline-small">新建多协议机器人实例</h3>
@@ -433,84 +487,109 @@ onMounted(async () => {
           </div>
         </div>
 
-        <!-- Common Instance Fields -->
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div class="space-y-1">
-            <label class="md-label-medium text-md-on-surface-variant">
-              实例数字 ID（可选，留空自动生成）
-            </label>
-            <input
-              v-model="createForm.botIdInput"
-              type="text"
-              inputmode="numeric"
-              placeholder="例如 10001"
-              class="md-input font-mono"
-            />
-          </div>
-          <div class="space-y-1">
-            <label class="md-label-medium text-md-on-surface-variant">
-              显示昵称（可选）
-            </label>
-            <input
-              v-model="createForm.nickname"
-              type="text"
-              placeholder="例如 XBot-主号"
-              class="md-input"
-            />
-          </div>
-        </div>
+        <!-- Dedicated QQ (NTQQ Linux/PC) Login Wizard -->
+        <QqLoginDialog
+          v-if="createForm.protocol === 'qq'"
+          embedded
+          @close="createOpen = false"
+          @completed="createOpen = false"
+        />
 
-        <!-- Dynamic Southbound Protocol Fields -->
-        <div
-          v-if="selectedProtocol && selectedProtocol.fields.length > 0"
-          class="md-card-outlined p-4 space-y-3"
+        <!-- Generic Southbound Protocol Creation Form (e.g. Sandbox) -->
+        <form
+          v-else
+          class="space-y-5"
+          @submit.prevent="submitCreateAccount"
         >
-          <div class="md-label-large">
-            {{ selectedProtocol.displayName }} 专属参数
-          </div>
-          <div
-            v-for="field in selectedProtocol.fields"
-            :key="field.key"
-            class="space-y-1"
-          >
-            <label class="md-label-medium flex items-center gap-1">
-              <span>{{ field.label }}</span>
-              <span v-if="field.required" class="text-md-error">*</span>
-            </label>
-            <input
-              v-model="formSettings[field.key]"
-              :type="field.fieldType === 'password' ? 'password' : 'text'"
-              :placeholder="field.placeholder"
-              class="md-input font-mono !text-xs"
-            />
-            <p v-if="field.help" class="md-body-small text-md-on-surface-variant">
-              {{ field.help }}
-            </p>
-          </div>
-        </div>
-
-        <label
-          class="flex items-center justify-between gap-3 p-3.5 rounded-2xl bg-md-surface-container"
-        >
-          <div>
-            <div class="md-title-small">创建后自动连接上线</div>
-            <div class="md-body-small text-md-on-surface-variant">
-              进程重启时也将自动恢复该实例的南向协议连接
+          <!-- Common Instance Fields -->
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div class="space-y-1">
+              <label class="md-label-medium text-md-on-surface-variant">
+                实例数字 ID（可选，留空自动生成）
+              </label>
+              <input
+                v-model="createForm.botIdInput"
+                type="text"
+                inputmode="numeric"
+                placeholder="例如 10001"
+                class="md-input font-mono"
+              />
+            </div>
+            <div class="space-y-1">
+              <label class="md-label-medium text-md-on-surface-variant">
+                显示昵称（可选）
+              </label>
+              <input
+                v-model="createForm.nickname"
+                type="text"
+                placeholder="例如 XBot-主号"
+                class="md-input"
+              />
             </div>
           </div>
-          <input v-model="createForm.autoConnect" type="checkbox" class="md-switch" />
-        </label>
 
-        <div class="flex items-center justify-end gap-2 pt-1">
-          <button type="button" class="md-btn-text" @click="createOpen = false">
-            取消
-          </button>
-          <button type="submit" class="md-btn-filled" :disabled="creating">
-            {{ creating ? '创建中...' : '确认创建' }}
-          </button>
-        </div>
-      </form>
+          <!-- Dynamic Southbound Protocol Fields -->
+          <div
+            v-if="selectedProtocol && selectedProtocol.fields.length > 0"
+            class="md-card-outlined p-4 space-y-3"
+          >
+            <div class="md-label-large">
+              {{ selectedProtocol.displayName }} 专属参数
+            </div>
+            <div
+              v-for="field in selectedProtocol.fields"
+              :key="field.key"
+              class="space-y-1"
+            >
+              <label class="md-label-medium flex items-center gap-1">
+                <span>{{ field.label }}</span>
+                <span v-if="field.required" class="text-md-error">*</span>
+              </label>
+              <input
+                v-model="formSettings[field.key]"
+                :type="field.fieldType === 'password' ? 'password' : 'text'"
+                :placeholder="field.placeholder"
+                class="md-input font-mono !text-xs"
+              />
+              <p v-if="field.help" class="md-body-small text-md-on-surface-variant">
+                {{ field.help }}
+              </p>
+            </div>
+          </div>
+
+          <label
+            class="flex items-center justify-between gap-3 p-3.5 rounded-2xl bg-md-surface-container"
+          >
+            <div>
+              <div class="md-title-small">创建后自动连接上线</div>
+              <div class="md-body-small text-md-on-surface-variant">
+                进程重启时也将自动恢复该实例的南向协议连接
+              </div>
+            </div>
+            <input v-model="createForm.autoConnect" type="checkbox" class="md-switch" />
+          </label>
+
+          <div class="flex items-center justify-end gap-2 pt-1">
+            <button type="button" class="md-btn-text" @click="createOpen = false">
+              取消
+            </button>
+            <button type="submit" class="md-btn-filled" :disabled="creating">
+              {{ creating ? '创建中...' : '确认创建' }}
+            </button>
+          </div>
+        </form>
+      </div>
     </div>
+
+    <!-- Standalone QQ Re-Login / Scan Dialog for Existing Offline/Error QQ Bot -->
+    <QqLoginDialog
+      v-if="qqReloginTarget"
+      :open="true"
+      :preset-bot-id="Number(qqReloginTarget.botId)"
+      :preset-nickname="qqReloginTarget.nickname"
+      @close="qqReloginTarget = null"
+      @completed="qqReloginTarget = null"
+    />
 
     <!-- Confirm Delete Dialog -->
     <div v-if="deleteTarget" class="md-dialog-scrim" @click="deleteTarget = null">
