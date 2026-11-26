@@ -9,6 +9,7 @@ import {
   dismissToast,
   loadPublicAppearance,
   refreshAccountsAndConnections,
+  refreshAuthState,
   setAuthSession,
   startRealtimeStateStream,
 } from './stores/app'
@@ -27,7 +28,8 @@ onMounted(async () => {
   await loadPublicAppearance()
   if (appStore.token) {
     startRealtimeStateStream()
-    void refreshAccountsAndConnections()
+    void refreshAuthState().catch(() => {})
+    void refreshAccountsAndConnections().catch(() => {})
   }
 })
 </script>

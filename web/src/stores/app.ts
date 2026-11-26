@@ -3,6 +3,7 @@ import { apiFetch, getStoredToken, setStoredToken } from '../api/client'
 import { connectSse, type SseStatus, type SseSubscription } from '../api/sse'
 import type {
   AccountSummary,
+  AuthState,
   ConnectionSummary,
   ProtocolDescriptor,
   UiAppearance,
@@ -226,6 +227,13 @@ export async function saveAppearance(next: Partial<UiAppearance>): Promise<void>
   } catch (e) {
     pushToast(e instanceof Error ? e.message : '保存外观配置失败', 'error')
   }
+}
+
+export async function refreshAuthState(): Promise<AuthState | null> {
+  if (!appStore.token) return null
+  const res = await apiFetch<AuthState>('/api/auth/state')
+  appStore.mustChangePassword = Boolean(res.mustChangePassword)
+  return res
 }
 
 export async function refreshAccountsAndConnections(): Promise<void> {

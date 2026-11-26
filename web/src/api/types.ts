@@ -5,6 +5,17 @@ export interface UiAppearance {
   sidebarPinned: boolean
 }
 
+export interface AuthState {
+  mustChangePassword: boolean
+  totpEnabled: boolean
+}
+
+export interface PasswordRuleCheck {
+  id: string
+  label: string
+  passed: boolean
+}
+
 export interface ProtocolFieldSpec {
   key: string
   label: string

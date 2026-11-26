@@ -11,13 +11,16 @@ import {
   Trash2,
 } from 'lucide-vue-next'
 import { apiFetch } from '../api/client'
-import type { StorageSnapshot } from '../api/types'
+import type { PasswordRuleCheck, StorageSnapshot } from '../api/types'
 import {
   appStore,
   pushToast,
   refreshAccountsAndConnections,
+  refreshAuthState,
   saveAppearance,
 } from '../stores/app'
+
+type AccountCleanupCategory = 'all' | 'messages' | 'media' | 'reactions'
 
 const seedPresets = [
   { name: 'Google Blue', hex: '#0b57d0' },
@@ -31,7 +34,7 @@ const seedPresets = [
 // Password & TOTP state
 const oldPassword = ref('')
 const newPassword = ref('')
-const strengthRules = ref<Array<{ label: string; ok: boolean }>>([])
+const strengthRules = ref<PasswordRuleCheck[]>([])
 const strengthValid = ref(false)
 const changingPwd = ref(false)
 
@@ -39,6 +42,10 @@ const totpEnabled = ref(false)
 const totpSetup = ref<{ secret: string; otpauthUrl: string; qrSvg: string } | null>(null)
 const totpCode = ref('')
 const recoveryCodes = ref<string[]>([])
+const showDisableTotpPrompt = ref(false)
+const disableTotpPassword = ref('')
+const disableTotpCode = ref('')
+const disablingTotp = ref(false)
 
 // Storage state
 const storage = ref<StorageSnapshot | null>(null)
@@ -65,7 +72,7 @@ async function checkStrength() {
   try {
     const res = await apiFetch<{
       valid: boolean
-      rules: Array<{ label: string; ok: boolean }>
+      rules: PasswordRuleCheck[]
     }>('/api/auth/check-strength', {
       method: 'POST',
       body: JSON.stringify({ password: newPassword.value }),
@@ -95,6 +102,7 @@ async function submitPasswordChange() {
     oldPassword.value = ''
     newPassword.value = ''
     strengthRules.value = []
+    strengthValid.value = false
     pushToast('管理员密码已更新', 'success')
   } catch (e) {
     pushToast(e instanceof Error ? e.message : '修改密码失败', 'error')
@@ -107,12 +115,13 @@ async function loadAuthAndStorage() {
   loadingStorage.value = true
   try {
     const [authRes, storeRes] = await Promise.all([
-      apiFetch<{ mustChangePassword: boolean; totpEnabled: boolean }>('/api/auth/state'),
+      refreshAuthState(),
       apiFetch<StorageSnapshot>('/api/system/storage'),
       refreshAccountsAndConnections(),
     ])
-    appStore.mustChangePassword = authRes.mustChangePassword
-    totpEnabled.value = authRes.totpEnabled
+    if (authRes) {
+      totpEnabled.value = authRes.totpEnabled
+    }
     storage.value = storeRes
   } catch {
     // ignore
@@ -151,26 +160,52 @@ async function confirmTotpSetup() {
   }
 }
 
+function cancelDisableTotpPrompt() {
+  showDisableTotpPrompt.value = false
+  disableTotpPassword.value = ''
+  disableTotpCode.value = ''
+}
+
 async function disableTotp() {
+  const password = disableTotpPassword.value
+  const code = disableTotpCode.value.trim()
+  if (!password && !code) {
+    pushToast('请输入当前管理员密码或 6 位动态验证码以确认停用', 'error')
+    return
+  }
+  disablingTotp.value = true
   try {
-    await apiFetch('/api/auth/totp/disable', { method: 'POST' })
+    await apiFetch('/api/auth/totp/disable', {
+      method: 'POST',
+      body: JSON.stringify({
+        password: password || undefined,
+        code: code || undefined,
+      }),
+    })
     totpEnabled.value = false
     totpSetup.value = null
     recoveryCodes.value = []
+    cancelDisableTotpPrompt()
     pushToast('已关闭 TOTP 双因素认证', 'info')
   } catch (e) {
     pushToast(e instanceof Error ? e.message : '关闭 TOTP 失败', 'error')
+  } finally {
+    disablingTotp.value = false
   }
 }
 
-async function cleanupStorage(scope: 'logs' | 'temporary' | 'account', botId?: string) {
+async function cleanupStorage(
+  scope: 'logs' | 'temporary' | 'account',
+  botId?: string,
+  category: AccountCleanupCategory = 'all',
+) {
   try {
     await apiFetch('/api/system/storage/cleanup', {
       method: 'POST',
       body: JSON.stringify({
         scope,
         botId,
-        category: scope === 'account' ? 'all' : undefined,
+        category: scope === 'account' ? category : undefined,
       }),
     })
     await loadAuthAndStorage()
@@ -359,15 +394,15 @@ onMounted(async () => {
         <div v-if="strengthRules.length > 0" class="flex flex-wrap gap-2">
           <span
             v-for="r in strengthRules"
-            :key="r.label"
+            :key="r.id"
             class="px-2.5 py-0.5 rounded-full md-label-small"
             :class="
-              r.ok
+              r.passed
                 ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
                 : 'bg-md-surface-container-highest text-md-on-surface-variant'
             "
           >
-            {{ r.ok ? '✓' : '·' }} {{ r.label }}
+            {{ r.passed ? '✓' : '·' }} {{ r.label }}
           </span>
         </div>
 
@@ -412,10 +447,13 @@ onMounted(async () => {
 
         <div v-if="totpSetup" class="space-y-3">
           <div class="flex flex-col sm:flex-row items-center gap-4 p-3 rounded-2xl bg-md-surface-container">
-            <div
-              class="w-36 h-36 bg-white p-2 rounded-xl shrink-0 [&>svg]:w-full [&>svg]:h-full"
-              v-html="totpSetup.qrSvg"
-            />
+            <div class="w-36 h-36 bg-white p-2 rounded-xl shrink-0">
+              <img
+                :src="'data:image/svg+xml;utf8,' + encodeURIComponent(totpSetup.qrSvg)"
+                alt="TOTP QR"
+                class="w-full h-full"
+              />
+            </div>
             <div class="space-y-2 min-w-0">
               <div class="md-body-small text-md-on-surface-variant">
                 扫描二维码或手动输入密钥：
@@ -452,17 +490,66 @@ onMounted(async () => {
           </div>
         </div>
 
-        <div v-if="totpEnabled">
-          <button type="button" class="md-btn-error-tonal" @click="disableTotp">
+        <div v-if="totpEnabled" class="space-y-3">
+          <button
+            v-if="!showDisableTotpPrompt"
+            type="button"
+            class="md-btn-error-tonal"
+            @click="showDisableTotpPrompt = true"
+          >
             停用双因素认证
           </button>
+
+          <form
+            v-else
+            class="p-4 rounded-2xl bg-md-surface-container space-y-3"
+            @submit.prevent="disableTotp"
+          >
+            <div class="md-body-small text-md-on-surface-variant">
+              请输入当前管理员密码或 6 位动态验证码以确认停用双因素认证：
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <input
+                v-model="disableTotpPassword"
+                type="password"
+                autocomplete="current-password"
+                placeholder="当前管理员密码"
+                class="md-input"
+              />
+              <input
+                v-model="disableTotpCode"
+                type="text"
+                inputmode="numeric"
+                maxlength="6"
+                placeholder="或 6 位 TOTP 验证码"
+                class="md-input font-mono text-center"
+              />
+            </div>
+            <div class="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                class="md-btn-text !h-9"
+                :disabled="disablingTotp"
+                @click="cancelDisableTotpPrompt"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                class="md-btn-error-tonal !h-9"
+                :disabled="disablingTotp"
+              >
+                {{ disablingTotp ? '停用中...' : '确认停用' }}
+              </button>
+            </div>
+          </form>
         </div>
       </div>
     </section>
 
     <!-- 4. SQLite Storage & Cleanup -->
     <section class="md-card-outlined p-6 space-y-4">
-      <div class="flex items-center justify-between">
+      <div class="flex flex-wrap items-center justify-between gap-3">
         <div class="flex items-center gap-2.5">
           <Database class="w-5 h-5 text-md-primary" />
           <div>
@@ -473,7 +560,7 @@ onMounted(async () => {
           </div>
         </div>
 
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
           <button
             type="button"
             class="md-btn-outlined !h-9 !px-3.5"
@@ -499,24 +586,51 @@ onMounted(async () => {
         <div
           v-for="row in storage.accounts"
           :key="row.botId"
-          class="p-4 rounded-2xl bg-md-surface-container-low flex items-center justify-between gap-3"
+          class="p-4 rounded-2xl bg-md-surface-container-low space-y-3"
         >
           <div>
             <div class="md-title-small">
               {{ row.nickname }} (#{{ row.botId }} · {{ row.protocol }})
             </div>
             <div class="md-body-small text-md-on-surface-variant tabular-nums">
-              已索引 {{ row.messageCount }} 条消息 · 占用 {{ formatBytes(row.totalBytes) }}
+              已索引 {{ row.messageCount }} 条消息 · 总占用 {{ formatBytes(row.totalBytes) }}
+            </div>
+            <div class="md-body-small text-md-on-surface-variant tabular-nums">
+              消息 {{ formatBytes(row.messagesBytes) }} · 媒体 {{ formatBytes(row.mediaBytes) }} · 回应 {{ formatBytes(row.reactionsBytes) }}
             </div>
           </div>
-          <button
-            type="button"
-            class="md-btn-error-tonal"
-            @click="cleanupStorage('account', row.botId)"
-          >
-            <Trash2 class="w-3.5 h-3.5" />
-            <span>清空历史</span>
-          </button>
+
+          <div class="flex flex-wrap items-center justify-end gap-1.5">
+            <button
+              type="button"
+              class="md-chip !h-8 !px-2.5 !text-xs"
+              @click="cleanupStorage('account', row.botId, 'messages')"
+            >
+              清理消息
+            </button>
+            <button
+              type="button"
+              class="md-chip !h-8 !px-2.5 !text-xs"
+              @click="cleanupStorage('account', row.botId, 'media')"
+            >
+              清理媒体
+            </button>
+            <button
+              type="button"
+              class="md-chip !h-8 !px-2.5 !text-xs"
+              @click="cleanupStorage('account', row.botId, 'reactions')"
+            >
+              清理回应
+            </button>
+            <button
+              type="button"
+              class="md-btn-error-tonal !h-8 !px-3"
+              @click="cleanupStorage('account', row.botId, 'all')"
+            >
+              <Trash2 class="w-3.5 h-3.5" />
+              <span>清空全部</span>
+            </button>
+          </div>
         </div>
       </div>
     </section>
