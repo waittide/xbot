@@ -473,70 +473,6 @@ pub struct C2cRecallSettings {
 }
 
 #[derive(Clone, PartialEq, Message)]
-pub struct SsoGetGroupMsgReq {
-    #[prost(message, optional, tag = "1")]
-    pub inner: Option<SsoGetGroupMsgInner>,
-    #[prost(uint32, tag = "2")]
-    pub filter: u32,
-}
-
-#[derive(Clone, PartialEq, Message)]
-pub struct SsoGetGroupMsgInner {
-    #[prost(int64, tag = "1")]
-    pub group_uin: i64,
-    #[prost(uint64, tag = "2")]
-    pub start_seq: u64,
-    #[prost(uint64, tag = "3")]
-    pub end_seq: u64,
-}
-
-#[derive(Clone, PartialEq, Message)]
-pub struct SsoGetGroupMsgRsp {
-    #[prost(int32, tag = "1")]
-    pub ret_code: i32,
-    #[prost(string, tag = "2")]
-    pub err_msg: String,
-    #[prost(message, optional, tag = "3")]
-    pub body: Option<SsoGetGroupMsgBody>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-pub struct SsoGetGroupMsgBody {
-    #[prost(uint32, tag = "1")]
-    pub retcode: u32,
-    #[prost(int64, tag = "3")]
-    pub group_uin: i64,
-    #[prost(uint64, tag = "4")]
-    pub start_seq: u64,
-    #[prost(uint64, tag = "5")]
-    pub end_seq: u64,
-    #[prost(message, repeated, tag = "6")]
-    pub messages: Vec<CommonMessage>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-pub struct SsoGetC2cMsgReq {
-    #[prost(int64, optional, tag = "1")]
-    pub peer_uin: Option<i64>,
-    #[prost(string, tag = "2")]
-    pub peer_uid: String,
-    #[prost(uint64, tag = "3")]
-    pub start_seq: u64,
-    #[prost(uint64, tag = "4")]
-    pub end_seq: u64,
-}
-
-#[derive(Clone, PartialEq, Message)]
-pub struct SsoGetC2cMsgRsp {
-    #[prost(uint32, tag = "1")]
-    pub retcode: u32,
-    #[prost(string, tag = "2")]
-    pub msg: String,
-    #[prost(message, repeated, tag = "7")]
-    pub messages: Vec<CommonMessage>,
-}
-
-#[derive(Clone, PartialEq, Message)]
 pub struct LongMsgInterfaceReq {
     #[prost(message, optional, tag = "1")]
     pub recv_req: Option<LongMsgRecvReq>,
@@ -632,8 +568,8 @@ pub struct PbMultiMsgNew {
 
 #[derive(Clone, PartialEq, Message)]
 pub struct GroupChange {
-    #[prost(uint32, tag = "1")]
-    pub group_uin: u32,
+    #[prost(uint64, tag = "1")]
+    pub group_uin: u64,
     #[prost(uint32, tag = "2")]
     pub flag: u32,
     #[prost(string, tag = "3")]
@@ -658,8 +594,8 @@ pub struct OperatorInner {
 
 #[derive(Clone, PartialEq, Message)]
 pub struct GroupAdmin {
-    #[prost(uint32, tag = "1")]
-    pub group_uin: u32,
+    #[prost(uint64, tag = "1")]
+    pub group_uin: u64,
     #[prost(uint32, tag = "2")]
     pub flag: u32,
     #[prost(bool, tag = "3")]

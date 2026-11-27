@@ -1,64 +1,56 @@
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
 use prost::Message;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
-use tokio::sync::{Mutex, RwLock, broadcast, mpsc, oneshot};
+use tokio::sync::{Mutex, Notify, RwLock, broadcast, mpsc};
 use xbot_domain::{
-    DomainEvent, ForwardNode, FriendProfile, GroupMemberProfile, GroupProfile, GroupRole,
-    GroupSystemNotification, MessageElement, MessageReceipt, StrangerProfile,
+    DomainEvent, ForwardNode, FriendProfile, GroupMemberProfile, GroupNotice, GroupProfile,
+    GroupRole, MessageElement, MessageReceipt, StrangerProfile,
 };
 
 use crate::app_info::{BotAppInfo, BotConfig, Protocols};
-use crate::crypto::hash::gtk_csrf;
-use crate::error::{NtqqError, Result};
-use crate::frame::oidb::oidb_command_name;
-use crate::frame::service::{
-    EncryptType, build_service_protocol12, build_service_protocol13, parse_service_frame,
+use crate::auth::{
+    AuthDecode, AuthDecoded, AuthEncode, BotKeystore, BotSignProvider, CaptchaTicket,
+    DefaultSignProvider, EasyLoginOutcome, NewDevicePollHttpState, NewDeviceQrReq, NtLoginOutcome,
+    OutboundFrame, QrCodeFetchResult, QrCodeQueryResult, QrCodeState, SignRequestContext,
+    build_sso_heartbeat, fetch_new_device_qr, parse_sso_info_sync, poll_new_device_qr_http,
 };
-use crate::frame::sso::{SsoPacket, build_sso_protocol12, build_sso_protocol13, parse_sso_packet};
-use crate::keystore::BotKeystore;
+use crate::error::{NtqqError, Result};
+use crate::frame::{EncryptType, Proto12Spec, SsoPacket, oidb_cmd};
+use crate::highway::{
+    HighwaySession, HighwayUploadContext, MediaKind, build_friend_file_send_msg,
+    build_group_file_highway_ext, build_group_file_send_oidb, build_group_fs_download_oidb,
+    build_group_fs_upload_oidb, build_highway_session_req, build_ntv2_download_by_uuid_oidb,
+    build_ntv2_upload_oidb, build_offline_file_highway_ext, build_offline_file_upload_oidb,
+    load_media_with_policy, parse_group_file_send_oidb, parse_group_fs_download_url,
+    parse_group_fs_upload_oidb, parse_highway_session_rsp, parse_ntv2_download_url,
+    parse_offline_file_upload_oidb, upload_chunks_to_highway, upload_ntv2_via_highway,
+};
 use crate::message::{DecodedPush, decode_common_message, decode_msg_push, pack_elements};
+use crate::ops::{
+    build_c2c_recall, build_fetch_friends_oidb, build_fetch_group_members_oidb,
+    build_fetch_group_notifs_oidb, build_fetch_groups_oidb, build_fetch_stranger_by_uin_oidb,
+    build_group_reaction_oidb, build_group_recall, build_handle_friend_req_oidb,
+    build_handle_group_notif_oidb, build_kick_member_oidb, build_leave_group_oidb,
+    build_long_msg_recv, build_long_msg_send, build_mute_member_oidb, build_pb_send_msg,
+    build_send_like_oidb, build_send_nudge_oidb, build_set_group_admin_oidb,
+    build_set_group_name_oidb, build_set_member_card_oidb, build_set_special_title_oidb,
+    build_whole_mute_oidb, parse_fetch_friends_oidb, parse_fetch_group_members_oidb,
+    parse_fetch_group_notifs_oidb, parse_fetch_groups_oidb, parse_fetch_stranger_oidb,
+    parse_long_msg_recv, parse_long_msg_send, parse_pb_send_msg,
+};
 use crate::proto::login::KickNtReq;
 use crate::proto::message::{CommonElem, Elem};
-use crate::services::{
-    CaptchaTicket, EasyLoginOutcome, HighwaySession, HighwayUploadContext, MediaKind,
-    NtLoginOutcome, build_alive_body, build_c2c_recall, build_easy_login_request,
-    build_fetch_friends_oidb, build_fetch_group_members_oidb, build_fetch_group_notifs_oidb,
-    build_fetch_groups_oidb, build_fetch_stranger_by_uin_oidb, build_friend_file_send_msg,
-    build_group_file_highway_ext, build_group_file_send_oidb, build_group_fs_download_oidb,
-    build_group_fs_upload_oidb, build_group_reaction_oidb, build_group_recall,
-    build_handle_friend_req_oidb, build_handle_group_notif_oidb, build_highway_session_req,
-    build_key_exchange_request, build_kick_member_oidb, build_leave_group_oidb,
-    build_long_msg_recv, build_long_msg_send, build_mute_member_oidb,
-    build_new_device_login_request, build_ntv2_download_by_uuid_oidb, build_ntv2_upload_oidb,
-    build_offline_file_highway_ext, build_offline_file_upload_oidb, build_password_login_request,
-    build_pb_send_msg, build_send_like_oidb, build_send_nudge_oidb, build_set_group_admin_oidb,
-    build_set_group_name_oidb, build_set_member_card_oidb, build_set_special_title_oidb,
-    build_sso_heartbeat, build_sso_info_sync, build_unregister, build_whole_mute_oidb,
-    parse_easy_login_response, parse_fetch_friends_oidb, parse_fetch_group_members_oidb,
-    parse_fetch_group_notifs_oidb, parse_fetch_groups_oidb, parse_fetch_stranger_oidb,
-    parse_group_file_send_oidb, parse_group_fs_download_url, parse_group_fs_upload_oidb,
-    parse_highway_session_rsp, parse_key_exchange_response, parse_long_msg_recv,
-    parse_long_msg_send, parse_new_device_login_response, parse_ntv2_download_url,
-    parse_offline_file_upload_oidb, parse_password_login_response, parse_pb_send_msg,
-    parse_sso_info_sync, resolve_media_input, upload_chunks_to_highway, upload_ntv2_via_highway,
-};
-use crate::sign::{BotSignProvider, DefaultSignProvider, SignRequestContext};
-use crate::wtlogin::{
-    QrCodeFetchResult, QrCodeQueryResult, QrCodeState, build_trans_emp_12, build_trans_emp_31,
-    build_wtlogin_0810_qrcode, parse_trans_emp_12, parse_trans_emp_31, parse_wtlogin_0810,
-};
+use crate::transport::{MSF_HOST_IPV4, MSF_HOST_IPV6, MsfTransport, TransportEvent};
 
-pub const MSF_HOST_IPV4: &str = "msfwifi.3g.qq.com:8080";
-pub const MSF_HOST_IPV6: &str = "msfwifiv6.3g.qq.com:14000";
 const MAX_FORWARD_CACHE: usize = 1_024;
 const MAX_MEDIA_UUID_CACHE: usize = 4_096;
+const HIGHWAY_SESSION_TTL: Duration = Duration::from_secs(30 * 60);
+const AUTO_RECONNECT_BACKOFF_SECS: [u64; 5] = [2, 5, 10, 20, 30];
 
 fn now_secs() -> i64 {
     SystemTime::now()
@@ -68,36 +60,36 @@ fn now_secs() -> i64 {
 }
 
 pub struct NtqqClient {
-    pub config: BotConfig,
-    pub app_info: RwLock<BotAppInfo>,
+    config: BotConfig,
+    app_info: RwLock<BotAppInfo>,
     app_info_synced: AtomicBool,
     app_info_sync_lock: Mutex<()>,
-    pub keystore: RwLock<BotKeystore>,
+    keystore: RwLock<BotKeystore>,
     sign_provider: Arc<dyn BotSignProvider>,
     http_client: reqwest::Client,
-    seq_counter: AtomicI32,
     online: AtomicBool,
     connected_at: AtomicI64,
-    outbound_tx: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
-    shutdown_tx: Mutex<Option<broadcast::Sender<()>>>,
-    pending_requests: Arc<DashMap<i32, oneshot::Sender<SsoPacket>>>,
+    transport_lock: Mutex<()>,
+    transport: Mutex<Option<Arc<MsfTransport>>>,
+    push_tx: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
+    data_dir: RwLock<Option<PathBuf>>,
+    manual_stop: AtomicBool,
+    reconnecting: AtomicBool,
+    reconnect_cancel: Notify,
     event_tx: broadcast::Sender<DomainEvent>,
-    pub uid_by_uin: DashMap<i64, String>,
-    pub uin_by_uid: DashMap<String, i64>,
-    pub friends: DashMap<i64, FriendProfile>,
-    pub groups: DashMap<i64, GroupProfile>,
-    pub group_members: DashMap<(i64, i64), GroupMemberProfile>,
-    pub forward_cache: DashMap<String, Vec<ForwardNode>>,
-    pub media_uuid_by_file: DashMap<String, String>,
+    uid_by_uin: DashMap<i64, String>,
+    uin_by_uid: DashMap<String, i64>,
+    friends: DashMap<i64, FriendProfile>,
+    groups: DashMap<i64, GroupProfile>,
+    group_members: DashMap<(i64, i64), GroupMemberProfile>,
+    forward_cache: DashMap<String, Vec<ForwardNode>>,
+    media_uuid_by_file: DashMap<String, String>,
     highway_session: Mutex<Option<HighwaySession>>,
 }
 
 impl std::fmt::Debug for NtqqClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NtqqClient")
-            .field("protocol", &self.config.protocol)
-            .field("online", &self.is_online())
-            .finish()
+        self.fmt_debug(f)
     }
 }
 
@@ -125,12 +117,15 @@ impl NtqqClient {
                 .timeout(Duration::from_secs(30))
                 .build()
                 .unwrap_or_default(),
-            seq_counter: AtomicI32::new(5_000_000),
             online: AtomicBool::new(false),
             connected_at: AtomicI64::new(0),
-            outbound_tx: Mutex::new(None),
-            shutdown_tx: Mutex::new(None),
-            pending_requests: Arc::new(DashMap::new()),
+            transport_lock: Mutex::new(()),
+            transport: Mutex::new(None),
+            push_tx: Mutex::new(None),
+            data_dir: RwLock::new(None),
+            manual_stop: AtomicBool::new(false),
+            reconnecting: AtomicBool::new(false),
+            reconnect_cancel: Notify::new(),
             event_tx,
             uid_by_uin: DashMap::new(),
             uin_by_uid: DashMap::new(),
@@ -143,8 +138,73 @@ impl NtqqClient {
         })
     }
 
-    pub fn http_client(&self) -> &reqwest::Client {
-        &self.http_client
+    fn fmt_debug(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NtqqClient")
+            .field("protocol", &self.config.protocol)
+            .field("online", &self.is_online())
+            .finish()
+    }
+
+    pub async fn set_data_dir(&self, dir: &Path) {
+        self.manual_stop.store(false, Ordering::SeqCst);
+        *self.data_dir.write().await = Some(dir.to_path_buf());
+    }
+
+    pub async fn persist_for_account(
+        &self,
+        data_dir: &Path,
+        bot_id: i64,
+        uin: i64,
+    ) -> Result<Option<String>> {
+        self.set_data_dir(data_dir).await;
+        let ks = self.keystore.read().await;
+        if bot_id != uin {
+            ks.save(data_dir, Some(bot_id))?;
+        }
+        Ok(ks.snapshot().nickname)
+    }
+
+    pub async fn profile_nickname(&self) -> Option<String> {
+        self.keystore.read().await.snapshot().nickname
+    }
+
+    pub async fn fetch_new_device_qr(
+        &self,
+        base_url: Option<&str>,
+        uin: i64,
+        dev_auth_token: &str,
+        uin_token: &str,
+        dev_name: &str,
+    ) -> Result<(String, String, String)> {
+        let app_os = self.app_info_snapshot().await.os;
+        fetch_new_device_qr(
+            &self.http_client,
+            NewDeviceQrReq {
+                base_url,
+                uin,
+                dev_auth_token,
+                uin_token,
+                dev_type: &app_os,
+                dev_name,
+            },
+        )
+        .await
+    }
+
+    pub async fn poll_new_device_qr(
+        &self,
+        interface_url: &str,
+        poll_token: &str,
+    ) -> Result<NewDevicePollHttpState> {
+        poll_new_device_qr_http(&self.http_client, interface_url, poll_token).await
+    }
+
+    async fn allowed_upload_dir(&self) -> Option<PathBuf> {
+        self.data_dir
+            .read()
+            .await
+            .as_ref()
+            .map(|d| d.join("tmp_uploads"))
     }
 
     pub async fn app_info_snapshot(&self) -> BotAppInfo {
@@ -194,16 +254,7 @@ impl NtqqClient {
     }
 
     pub async fn uin(&self) -> i64 {
-        self.keystore.read().await.uin
-    }
-
-    pub async fn nickname(&self) -> String {
-        let ks = self.keystore.read().await;
-        ks.info
-            .as_ref()
-            .map(|i| i.name.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| ks.uin.to_string())
+        self.keystore.read().await.snapshot().uin
     }
 
     pub fn register_identity(&self, uin: i64, uid: &str) {
@@ -254,17 +305,9 @@ impl NtqqClient {
         self.resolve_uid(uin).await
     }
 
-    fn next_sequence(&self) -> i32 {
-        self.seq_counter
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                let next = if cur >= 9_900_000 { 5_000_000 } else { cur + 1 };
-                Some(next)
-            })
-            .unwrap_or(5_000_000)
-    }
-
     pub async fn connect_transport(self: &Arc<Self>) -> Result<()> {
-        if self.outbound_tx.lock().await.is_some() {
+        let _transport_guard = self.transport_lock.lock().await;
+        if self.transport.lock().await.is_some() {
             return Ok(());
         }
 
@@ -279,28 +322,46 @@ impl NtqqClient {
                 MSF_HOST_IPV4
             });
 
-        let stream = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr))
-            .await
-            .map_err(|_| NtqqError::Timeout(format!("TCP connect to {addr}")))??;
-        let _ = stream.set_nodelay(true);
-        let (mut reader, mut writer) = stream.into_split();
+        let (tr, mut ev_rx) = MsfTransport::connect(addr).await?;
+        let (msg_push_tx, mut msg_push_rx) = mpsc::channel::<Vec<u8>>(256);
 
-        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
-        let (shut_tx, _) = broadcast::channel::<()>(4);
-        *self.outbound_tx.lock().await = Some(tx);
-        *self.shutdown_tx.lock().await = Some(shut_tx.clone());
+        let mut shut_push = tr.subscribe_shutdown();
+        let mut shut_disp = tr.subscribe_shutdown();
+        let mut shut_alive = tr.subscribe_shutdown();
 
-        let mut shut_writer = shut_tx.subscribe();
+        *self.transport.lock().await = Some(Arc::clone(&tr));
+        *self.push_tx.lock().await = Some(msg_push_tx);
+
+        // Ordered single-worker queue for inbound MsgPush so media URL resolution never reorders messages
+        let ctx_push = Arc::clone(self);
         tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    _ = shut_writer.recv() => break,
-                    maybe_pkt = rx.recv() => {
-                        match maybe_pkt {
-                            Some(pkt) => {
-                                if writer.write_all(&pkt).await.is_err() {
-                                    break;
-                                }
+                    _ = shut_push.recv() => break,
+                    maybe_push = msg_push_rx.recv() => {
+                        match maybe_push {
+                            Some(push_data) => ctx_push.process_msg_push(&push_data).await,
+                            None => break,
+                        }
+                    }
+                }
+            }
+        });
+
+        let ctx_disp = Arc::clone(self);
+        let tr_disp = Arc::clone(&tr);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shut_disp.recv() => break,
+                    maybe_ev = ev_rx.recv() => {
+                        match maybe_ev {
+                            Some(TransportEvent::Frame(frame)) => {
+                                ctx_disp.handle_inbound_frame(&tr_disp, &frame).await;
+                            }
+                            Some(TransportEvent::Closed(reason)) => {
+                                ctx_disp.handle_disconnect(reason, true).await;
+                                break;
                             }
                             None => break,
                         }
@@ -309,38 +370,8 @@ impl NtqqClient {
             }
         });
 
-        let ctx_reader = Arc::clone(self);
-        let mut shut_reader = shut_tx.subscribe();
-        tokio::spawn(async move {
-            let mut len_buf = [0u8; 4];
-            loop {
-                tokio::select! {
-                    _ = shut_reader.recv() => break,
-                    res = reader.read_exact(&mut len_buf) => {
-                        if res.is_err() {
-                            ctx_reader.handle_disconnect("TCP stream closed").await;
-                            break;
-                        }
-                        let total_len = u32::from_be_bytes(len_buf) as usize;
-                        if !(14..=64 * 1024 * 1024).contains(&total_len) {
-                            ctx_reader.handle_disconnect("invalid TCP frame length").await;
-                            break;
-                        }
-                        let mut frame = vec![0u8; total_len];
-                        frame[..4].copy_from_slice(&len_buf);
-                        if reader.read_exact(&mut frame[4..]).await.is_err() {
-                            ctx_reader.handle_disconnect("EOF reading frame body").await;
-                            break;
-                        }
-                        ctx_reader.handle_inbound_frame(&frame).await;
-                    }
-                }
-            }
-        });
-
         // Start 2-second TCP Alive heartbeat
         let ctx_alive = Arc::clone(self);
-        let mut shut_alive = shut_tx.subscribe();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(2));
             loop {
@@ -358,51 +389,129 @@ impl NtqqClient {
         Ok(())
     }
 
-    async fn handle_disconnect(&self, reason: &str) {
+    async fn handle_disconnect(self: &Arc<Self>, reason: &str, allow_auto_reconnect: bool) {
+        if let Some(tr) = self.transport.lock().await.take() {
+            tr.close();
+        }
         let was_online = self.online.swap(false, Ordering::SeqCst);
         self.connected_at.store(0, Ordering::SeqCst);
-        *self.outbound_tx.lock().await = None;
-        self.pending_requests.clear();
+        *self.push_tx.lock().await = None;
+        *self.highway_session.lock().await = None;
         if was_online {
             let bot_id = self.uin().await;
             self.emit_event(DomainEvent::Offline {
                 bot_id,
                 reason: reason.to_string(),
             });
+            if allow_auto_reconnect
+                && self.config.auto_reconnect
+                && !self.manual_stop.load(Ordering::SeqCst)
+            {
+                self.spawn_auto_reconnect();
+            }
         }
     }
 
-    async fn handle_inbound_frame(self: &Arc<Self>, frame: &[u8]) {
-        let d2_key = self.keystore.read().await.sigs.d2_key.clone();
-        let svc = match parse_service_frame(frame, &d2_key) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::debug!("failed to parse outer service frame: {}", e);
-                return;
-            }
-        };
-        let sso = match parse_sso_packet(&svc.sso_payload) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::debug!("failed to parse inner SSO packet: {}", e);
-                return;
-            }
-        };
-
-        if let Some((_, waiter)) = self.pending_requests.remove(&sso.sequence) {
-            let _ = waiter.send(sso);
+    fn spawn_auto_reconnect(self: &Arc<Self>) {
+        if self
+            .reconnecting
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
             return;
         }
 
+        let client = Arc::clone(self);
+        tokio::spawn(async move {
+            for (attempt, &delay_secs) in AUTO_RECONNECT_BACKOFF_SECS.iter().enumerate() {
+                tokio::select! {
+                    _ = client.reconnect_cancel.notified() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(delay_secs)) => {}
+                }
+                if client.manual_stop.load(Ordering::SeqCst) || client.is_online() {
+                    break;
+                }
+
+                let res = client.try_reconnect_once().await;
+                let uin = client.uin().await;
+                match res {
+                    Ok(()) => {
+                        tracing::info!(
+                            uin,
+                            attempt = attempt + 1,
+                            "NTQQ session automatically reconnected"
+                        );
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            uin,
+                            attempt = attempt + 1,
+                            error = %e,
+                            "NTQQ auto-reconnect attempt failed"
+                        );
+                    }
+                }
+            }
+            client.reconnecting.store(false, Ordering::SeqCst);
+        });
+    }
+
+    async fn try_reconnect_once(self: &Arc<Self>) -> Result<()> {
+        if self.config.auto_relogin {
+            let dir = self
+                .data_dir
+                .read()
+                .await
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("data"));
+            self.session_or_easy_login(&dir).await
+        } else {
+            let has_d2 = self.keystore.read().await.snapshot().has_d2;
+            if !has_d2 {
+                return Err(NtqqError::Auth(
+                    "missing D2 session for reconnect with auto_relogin=false".to_string(),
+                ));
+            }
+            self.ensure_app_info_synced().await;
+            self.connect_transport().await?;
+            if let Err(e) = self.register_online(true).await {
+                self.handle_disconnect("D2 reconnect failed", false).await;
+                return Err(e);
+            }
+            Ok(())
+        }
+    }
+
+    async fn handle_inbound_frame(self: &Arc<Self>, tr: &MsfTransport, frame: &[u8]) {
+        let sso = match self.keystore.read().await.unpack_inbound(frame) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::debug!("failed to unpack inbound SSO frame: {}", e);
+                return;
+            }
+        };
+
+        let Some(sso) = tr.dispatch_packet(sso) else {
+            return;
+        };
+
         match sso.command.as_str() {
             "trpc.msg.olpush.OlPushService.MsgPush" => {
-                let this = Arc::clone(self);
-                let push_data = sso.data;
-                tokio::spawn(async move {
-                    this.process_msg_push(&push_data).await;
-                });
+                let maybe_tx = self.push_tx.lock().await.clone();
+                if let Some(tx) = maybe_tx {
+                    let _ = tx.send(sso.data).await;
+                } else {
+                    let this = Arc::clone(self);
+                    let push_data = sso.data;
+                    tokio::spawn(async move {
+                        this.process_msg_push(&push_data).await;
+                    });
+                }
             }
             "trpc.qq_new_tech.status_svc.StatusService.KickNT" => {
+                self.manual_stop.store(true, Ordering::SeqCst);
+                self.reconnect_cancel.notify_waiters();
                 let reason = KickNtReq::decode(sso.data.as_slice())
                     .map(|k| {
                         if k.tips_title.is_empty() {
@@ -412,10 +521,7 @@ impl NtqqClient {
                         }
                     })
                     .unwrap_or_else(|_| "Kicked by server".to_string());
-                if let Some(shut) = self.shutdown_tx.lock().await.take() {
-                    let _ = shut.send(());
-                }
-                self.handle_disconnect(&reason).await;
+                self.handle_disconnect(&reason, false).await;
             }
             _ => {}
         }
@@ -438,7 +544,6 @@ impl NtqqClient {
                     self.media_uuid_by_file
                         .insert(meta.file_name.clone(), meta.file_uuid.clone());
                 }
-                // Best-effort resolve fresh CDN URLs for media elements
                 for el in &mut boxed.message.elements {
                     match el {
                         MessageElement::Image { file, url, .. }
@@ -465,26 +570,19 @@ impl NtqqClient {
     }
 
     async fn send_alive_once(&self) -> Result<()> {
-        let tx = self
-            .outbound_tx
+        let tr = self
+            .transport
             .lock()
             .await
             .clone()
             .ok_or_else(|| NtqqError::Closed("not connected".to_string()))?;
-        let seq = self.next_sequence();
-        let ks = self.keystore.read().await;
-        let sso = build_sso_protocol13(
-            self.config.protocol,
-            &ks,
-            "Heartbeat.Alive",
-            &build_alive_body(),
-        );
-        let frame =
-            build_service_protocol13(EncryptType::NoEncrypt, ks.uin, seq, &ks.sigs.d2_key, &sso)?;
-        drop(ks);
-        tx.send(frame)
+        let seq = tr.next_seq();
+        let frame = self
+            .keystore
+            .read()
             .await
-            .map_err(|_| NtqqError::Closed("writer task closed".to_string()))
+            .seal_outbound(self.config.protocol, OutboundFrame::Alive { seq })?;
+        tr.send_raw(frame).await
     }
 
     pub async fn send_packet(
@@ -493,18 +591,16 @@ impl NtqqClient {
         body: Vec<u8>,
         encrypt_type: EncryptType,
     ) -> Result<SsoPacket> {
-        let tx = self
-            .outbound_tx
+        let tr = self
+            .transport
             .lock()
             .await
             .clone()
             .ok_or_else(|| NtqqError::Closed("TCP transport not connected".to_string()))?;
 
-        let seq = self.next_sequence();
-        let (uin, guid) = {
-            let ks = self.keystore.read().await;
-            (ks.uin, ks.guid.clone())
-        };
+        let seq = tr.next_seq();
+        let snap = self.keystore.read().await.snapshot();
+        let (uin, guid) = (snap.uin, snap.guid);
         let app_info = self.app_info_snapshot().await;
         let sec_info = self
             .sign_provider
@@ -518,57 +614,29 @@ impl NtqqClient {
             })
             .await?;
 
-        let frame = {
-            let ks = self.keystore.read().await;
-            let sso = build_sso_protocol12(
-                self.config.protocol,
-                &app_info,
-                &ks,
+        let frame = self.keystore.read().await.seal_outbound(
+            self.config.protocol,
+            OutboundFrame::Proto12(Proto12Spec {
+                app_info: &app_info,
                 seq,
                 command,
-                &body,
+                body: &body,
                 sec_info,
-            );
-            build_service_protocol12(encrypt_type, ks.uin, &ks.sigs.d2, &ks.sigs.d2_key, &sso)?
-        };
+                encrypt: encrypt_type,
+            }),
+        )?;
 
-        let (wait_tx, wait_rx) = oneshot::channel();
-        self.pending_requests.insert(seq, wait_tx);
-
-        if let Err(e) = tx.send(frame).await {
-            self.pending_requests.remove(&seq);
-            return Err(NtqqError::Closed(format!("send failed: {e}")));
-        }
-
-        let pkt = match tokio::time::timeout(Duration::from_secs(15), wait_rx).await {
-            Ok(Ok(pkt)) => pkt,
-            Ok(Err(_)) => {
-                return Err(NtqqError::Closed(format!(
-                    "connection closed waiting for {command}"
-                )));
-            }
-            Err(_) => {
-                self.pending_requests.remove(&seq);
-                return Err(NtqqError::Timeout(command.to_string()));
-            }
-        };
-
-        if pkt.ret_code != 0 {
-            return Err(NtqqError::Sso {
-                code: pkt.ret_code,
-                command: command.to_string(),
-                extra: pkt.extra,
-            });
-        }
-
-        Ok(pkt)
+        tr.request(seq, command, frame, Duration::from_secs(15))
+            .await
     }
 
     pub async fn key_exchange(&self) -> Result<()> {
-        let req = {
-            let ks = self.keystore.read().await;
-            build_key_exchange_request(&ks)?
-        };
+        let app_info = self.app_info_snapshot().await;
+        let req = self.keystore.read().await.encode_auth(
+            self.config.protocol,
+            &app_info,
+            AuthEncode::KeyExchange,
+        )?;
         let rsp = self
             .send_packet(
                 "trpc.login.ecdh.EcdhService.SsoKeyExchange",
@@ -576,57 +644,74 @@ impl NtqqClient {
                 EncryptType::EncryptEmpty,
             )
             .await?;
-        let mut ks = self.keystore.write().await;
-        parse_key_exchange_response(&mut ks, &rsp.data)
+        self.keystore
+            .write()
+            .await
+            .decode_auth(AuthDecode::KeyExchange, &rsp.data)?;
+        Ok(())
     }
 
     pub async fn fetch_qrcode(self: &Arc<Self>) -> Result<QrCodeFetchResult> {
+        self.manual_stop.store(false, Ordering::SeqCst);
         self.ensure_app_info_synced().await;
         self.connect_transport().await?;
         let app_info = self.app_info_snapshot().await;
-        let req = {
-            let ks = self.keystore.read().await;
-            build_trans_emp_31(&app_info, &ks, None)?
-        };
+        let req = self.keystore.read().await.encode_auth(
+            self.config.protocol,
+            &app_info,
+            AuthEncode::QrFetch,
+        )?;
         let rsp = self
             .send_packet("wtlogin.trans_emp", req, EncryptType::EncryptEmpty)
             .await?;
-        let mut ks = self.keystore.write().await;
-        parse_trans_emp_31(&mut ks, &rsp.data)
+        match self
+            .keystore
+            .write()
+            .await
+            .decode_auth(AuthDecode::QrFetch, &rsp.data)?
+        {
+            AuthDecoded::QrFetch(qr) => Ok(qr),
+            _ => Err(NtqqError::Other("unexpected QrFetch decode variant".into())),
+        }
     }
 
     pub async fn poll_qrcode_and_finalize(
         self: &Arc<Self>,
         data_dir: &Path,
     ) -> Result<QrCodeQueryResult> {
+        self.set_data_dir(data_dir).await;
         let app_info = self.app_info_snapshot().await;
-        let req = {
-            let ks = self.keystore.read().await;
-            build_trans_emp_12(&app_info, &ks)?
-        };
+        let req = self.keystore.read().await.encode_auth(
+            self.config.protocol,
+            &app_info,
+            AuthEncode::QrPoll,
+        )?;
         let rsp = self
             .send_packet("wtlogin.trans_emp", req, EncryptType::EncryptEmpty)
             .await?;
-        let query = {
-            let mut ks = self.keystore.write().await;
-            parse_trans_emp_12(&mut ks, &rsp.data)?
+        let AuthDecoded::QrPoll(query) = self
+            .keystore
+            .write()
+            .await
+            .decode_auth(AuthDecode::QrPoll, &rsp.data)?
+        else {
+            return Err(NtqqError::Other("unexpected QrPoll decode variant".into()));
         };
 
         if query.state == QrCodeState::Confirmed {
-            let login_req = {
-                let ks = self.keystore.read().await;
-                build_wtlogin_0810_qrcode(&app_info, &ks)?
-            };
+            let login_req = self.keystore.read().await.encode_auth(
+                self.config.protocol,
+                &app_info,
+                AuthEncode::QrLogin0810,
+            )?;
             let login_rsp = self
                 .send_packet("wtlogin.login", login_req, EncryptType::EncryptEmpty)
                 .await?;
-            let uin = {
+            {
                 let mut ks = self.keystore.write().await;
-                parse_wtlogin_0810(&mut ks, &login_rsp.data)?;
-                ks.save_to_dir(data_dir, ks.uin)?;
-                ks.uin
-            };
-            let _ = uin;
+                ks.decode_auth(AuthDecode::QrLogin0810, &login_rsp.data)?;
+                ks.save(data_dir, None)?;
+            }
             self.register_online(false).await?;
         }
 
@@ -639,30 +724,23 @@ impl NtqqClient {
         captcha: Option<&CaptchaTicket>,
         data_dir: &Path,
     ) -> Result<NtLoginOutcome> {
+        self.manual_stop.store(false, Ordering::SeqCst);
+        self.set_data_dir(data_dir).await;
         self.ensure_app_info_synced().await;
         self.connect_transport().await?;
-        let has_kx = self
-            .keystore
-            .read()
-            .await
-            .state
-            .key_exchange_session
-            .is_some();
-        if !has_kx {
+        if !self.keystore.read().await.snapshot().has_kx {
             self.key_exchange().await?;
         }
 
         let app_info = self.app_info_snapshot().await;
-        let req = {
-            let ks = self.keystore.read().await;
-            build_password_login_request(
-                self.config.protocol,
-                &app_info,
-                &ks,
+        let req = self.keystore.read().await.encode_auth(
+            self.config.protocol,
+            &app_info,
+            AuthEncode::PasswordLogin {
                 password_md5,
                 captcha,
-            )?
-        };
+            },
+        )?;
         let rsp = self
             .send_packet(
                 "trpc.login.ecdh.EcdhService.SsoNTLoginPasswordLogin",
@@ -672,9 +750,14 @@ impl NtqqClient {
             .await?;
         let outcome = {
             let mut ks = self.keystore.write().await;
-            let out = parse_password_login_response(&mut ks, &rsp.data)?;
+            let AuthDecoded::NtLogin(out) = ks.decode_auth(AuthDecode::PasswordLogin, &rsp.data)?
+            else {
+                return Err(NtqqError::Other(
+                    "unexpected PasswordLogin decode variant".into(),
+                ));
+            };
             if matches!(out, NtLoginOutcome::Success) {
-                ks.save_to_dir(data_dir, ks.uin)?;
+                ks.save(data_dir, None)?;
             }
             out
         };
@@ -690,12 +773,14 @@ impl NtqqClient {
         succ_sig: &[u8],
         data_dir: &Path,
     ) -> Result<NtLoginOutcome> {
+        self.set_data_dir(data_dir).await;
         self.ensure_app_info_synced().await;
         let app_info = self.app_info_snapshot().await;
-        let req = {
-            let ks = self.keystore.read().await;
-            build_new_device_login_request(self.config.protocol, &app_info, &ks, succ_sig)?
-        };
+        let req = self.keystore.read().await.encode_auth(
+            self.config.protocol,
+            &app_info,
+            AuthEncode::NewDeviceLogin { succ_sig },
+        )?;
         let rsp = self
             .send_packet(
                 "trpc.login.ecdh.EcdhService.SsoNTLoginPasswordLoginNewDevice",
@@ -705,9 +790,15 @@ impl NtqqClient {
             .await?;
         let outcome = {
             let mut ks = self.keystore.write().await;
-            let out = parse_new_device_login_response(&mut ks, &rsp.data)?;
+            let AuthDecoded::NtLogin(out) =
+                ks.decode_auth(AuthDecode::NewDeviceLogin, &rsp.data)?
+            else {
+                return Err(NtqqError::Other(
+                    "unexpected NewDeviceLogin decode variant".into(),
+                ));
+            };
             if matches!(out, NtLoginOutcome::Success) {
-                ks.save_to_dir(data_dir, ks.uin)?;
+                ks.save(data_dir, None)?;
             }
             out
         };
@@ -718,12 +809,11 @@ impl NtqqClient {
         Ok(outcome)
     }
 
-    /// Reconnects using persisted `D2+A2` (`InfoSync`) or PC `A1` (`KeyExchange` -> `EasyLogin` -> `InfoSync`).
     pub async fn session_or_easy_login(self: &Arc<Self>, data_dir: &Path) -> Result<()> {
-        let (has_d2, has_a1, bot_id) = {
-            let ks = self.keystore.read().await;
-            (ks.has_d2_session(), ks.has_easy_login_token(), ks.uin)
-        };
+        self.manual_stop.store(false, Ordering::SeqCst);
+        self.set_data_dir(data_dir).await;
+        let snap = self.keystore.read().await.snapshot();
+        let (has_d2, has_a1, bot_id) = (snap.has_d2, snap.has_a1, snap.uin);
 
         if !has_d2 && !has_a1 {
             return Err(NtqqError::Auth(
@@ -741,20 +831,21 @@ impl NtqqClient {
 
         if has_a1 {
             if let Err(e) = self.key_exchange().await {
-                self.shutdown().await;
+                self.handle_disconnect("key exchange failed", false).await;
                 return Err(e);
             }
 
             let app_info = self.app_info_snapshot().await;
-            let easy_req = {
-                let ks = self.keystore.read().await;
-                match build_easy_login_request(self.config.protocol, &app_info, &ks) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        drop(ks);
-                        self.shutdown().await;
-                        return Err(e);
-                    }
+            let easy_req = match self.keystore.read().await.encode_auth(
+                self.config.protocol,
+                &app_info,
+                AuthEncode::EasyLogin,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.handle_disconnect("build easy login failed", false)
+                        .await;
+                    return Err(e);
                 }
             };
 
@@ -768,23 +859,33 @@ impl NtqqClient {
             {
                 Ok(r) => r,
                 Err(e) => {
-                    self.shutdown().await;
+                    self.handle_disconnect("easy login packet failed", false)
+                        .await;
                     return Err(e);
                 }
             };
 
             let outcome = {
                 let mut ks = self.keystore.write().await;
-                match parse_easy_login_response(&mut ks, &easy_rsp.data) {
-                    Ok(out) => {
+                match ks.decode_auth(AuthDecode::EasyLogin, &easy_rsp.data) {
+                    Ok(AuthDecoded::Easy(out)) => {
                         if matches!(out, EasyLoginOutcome::Success) {
-                            let _ = ks.save_to_dir(data_dir, bot_id);
+                            let _ = ks.save(data_dir, Some(bot_id));
                         }
                         out
                     }
+                    Ok(_) => {
+                        drop(ks);
+                        self.handle_disconnect("unexpected easy login variant", false)
+                            .await;
+                        return Err(NtqqError::Other(
+                            "unexpected EasyLogin decode variant".into(),
+                        ));
+                    }
                     Err(e) => {
                         drop(ks);
-                        self.shutdown().await;
+                        self.handle_disconnect("parse easy login failed", false)
+                            .await;
                         return Err(e);
                     }
                 }
@@ -793,13 +894,14 @@ impl NtqqClient {
             match outcome {
                 EasyLoginOutcome::Success => {
                     if let Err(e) = self.register_online(true).await {
-                        self.shutdown().await;
+                        self.handle_disconnect("register online failed", false)
+                            .await;
                         return Err(e);
                     }
                     return Ok(());
                 }
-                EasyLoginOutcome::UnusualDevice { .. } => {
-                    self.shutdown().await;
+                EasyLoginOutcome::UnusualDevice => {
+                    self.handle_disconnect("unusual device check", false).await;
                     return Err(NtqqError::Auth(
                         "QQ 触发非常用设备安全校验 (LOGIN_ERROR_UNUSUAL_DEVICE)，请在控制台通过扫码或密码验证重新登录"
                             .to_string(),
@@ -808,7 +910,7 @@ impl NtqqClient {
             }
         }
 
-        self.shutdown().await;
+        self.handle_disconnect("session expired", false).await;
         Err(NtqqError::Auth(
             "QQ 会话凭据已过期且快捷登录失败，请在控制台使用扫码或密码验证重新登录".to_string(),
         ))
@@ -816,10 +918,11 @@ impl NtqqClient {
 
     pub async fn register_online(self: &Arc<Self>, emit_online_event: bool) -> Result<()> {
         let app_info = self.app_info_snapshot().await;
-        let req = {
-            let ks = self.keystore.read().await;
-            build_sso_info_sync(self.config.protocol, &app_info, &ks)
-        };
+        let req = self.keystore.read().await.encode_auth(
+            self.config.protocol,
+            &app_info,
+            AuthEncode::InfoSync,
+        )?;
         let rsp = self
             .send_packet(
                 "trpc.msg.register_proxy.RegisterProxy.SsoInfoSync",
@@ -829,26 +932,19 @@ impl NtqqClient {
             .await?;
         parse_sso_info_sync(&rsp.data)?;
 
-        let (uin, uid, nickname) = {
-            let ks = self.keystore.read().await;
-            let nick = ks
-                .info
-                .as_ref()
-                .map(|i| i.name.clone())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| ks.uin.to_string());
-            (ks.uin, ks.uid.clone(), nick)
-        };
+        let snap = self.keystore.read().await.snapshot();
+        let (uin, uid, maybe_nick) = (snap.uin, snap.uid, snap.nickname);
+        let nickname = maybe_nick.unwrap_or_else(|| uin.to_string());
         self.register_identity(uin, &uid);
         self.connected_at.store(now_secs(), Ordering::SeqCst);
         let already_online = self.online.swap(true, Ordering::SeqCst);
 
-        // Start 270s SsoHeartBeat loop once per online transition
-        if !already_online && let Some(shut_tx) = self.shutdown_tx.lock().await.clone() {
+        if !already_online && let Some(tr) = self.transport.lock().await.clone() {
             let ctx_hb = Arc::clone(self);
-            let mut shut_hb = shut_tx.subscribe();
+            let mut shut_hb = tr.subscribe_shutdown();
             tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_secs(270));
+
                 ticker.tick().await;
                 loop {
                     tokio::select! {
@@ -870,7 +966,6 @@ impl NtqqClient {
             });
         }
 
-        // Warm friend & group caches in background without blocking login completion
         let bg = Arc::clone(self);
         tokio::spawn(async move {
             let _ = bg.fetch_friends(true).await;
@@ -886,13 +981,17 @@ impl NtqqClient {
         Ok(())
     }
 
-    pub async fn shutdown(&self) {
+    pub async fn shutdown(self: &Arc<Self>) {
+        self.manual_stop.store(true, Ordering::SeqCst);
+        self.reconnect_cancel.notify_waiters();
         if self.is_online() {
             let app_info = self.app_info_snapshot().await;
-            let req = {
-                let ks = self.keystore.read().await;
-                build_unregister(&app_info, &ks)
-            };
+            let req = self
+                .keystore
+                .read()
+                .await
+                .encode_auth(self.config.protocol, &app_info, AuthEncode::Unregister)
+                .unwrap_or_default();
             let _ = tokio::time::timeout(
                 Duration::from_secs(2),
                 self.send_packet(
@@ -903,13 +1002,8 @@ impl NtqqClient {
             )
             .await;
         }
-        if let Some(shut) = self.shutdown_tx.lock().await.take() {
-            let _ = shut.send(());
-        }
-        self.handle_disconnect("manual shutdown").await;
+        self.handle_disconnect("manual shutdown", false).await;
     }
-
-    // Contacts / Groups / Messaging / Operations
 
     pub async fn fetch_friends(&self, force_refresh: bool) -> Result<Vec<FriendProfile>> {
         if !force_refresh && !self.friends.is_empty() {
@@ -918,8 +1012,9 @@ impl NtqqClient {
 
         let mut cookie = None;
         let mut all = Vec::new();
+        let mut seen_ids = HashSet::new();
         loop {
-            let cmd = oidb_command_name(0xfd4, 1);
+            let cmd = oidb_cmd(0xfd4, 1);
             let rsp = self
                 .send_packet(
                     &cmd,
@@ -929,6 +1024,7 @@ impl NtqqClient {
                 .await?;
             let (batch, next) = parse_fetch_friends_oidb(&rsp.data)?;
             for rec in batch {
+                seen_ids.insert(rec.profile.user_id);
                 self.register_identity(rec.profile.user_id, &rec.uid);
                 self.friends
                     .insert(rec.profile.user_id, rec.profile.clone());
@@ -939,6 +1035,7 @@ impl NtqqClient {
             }
             cookie = next;
         }
+        self.friends.retain(|uid, _| seen_ids.contains(uid));
         Ok(all)
     }
 
@@ -947,16 +1044,18 @@ impl NtqqClient {
             return Ok(self.groups.iter().map(|e| e.value().clone()).collect());
         }
 
-        let cmd = oidb_command_name(0xfe5, 2);
+        let cmd = oidb_cmd(0xfe5, 2);
         let rsp = self
             .send_packet(&cmd, build_fetch_groups_oidb(), EncryptType::EncryptD2Key)
             .await?;
         let list = parse_fetch_groups_oidb(&rsp.data)?;
-        let mut out = Vec::with_capacity(list.len());
-        for g in list {
-            self.groups.insert(g.profile.group_id, g.profile.clone());
-            out.push(g.profile);
+        let mut seen_ids = HashSet::with_capacity(list.len());
+        for g in &list {
+            seen_ids.insert(g.group_id);
+            self.groups.insert(g.group_id, g.clone());
         }
+        let out = list;
+        self.groups.retain(|gid, _| seen_ids.contains(gid));
         Ok(out)
     }
 
@@ -979,8 +1078,9 @@ impl NtqqClient {
 
         let mut cookie = None;
         let mut all = Vec::new();
+        let mut seen_uids = HashSet::new();
         loop {
-            let cmd = oidb_command_name(0xfe7, 3);
+            let cmd = oidb_cmd(0xfe7, 3);
             let rsp = self
                 .send_packet(
                     &cmd,
@@ -990,6 +1090,7 @@ impl NtqqClient {
                 .await?;
             let (batch, next) = parse_fetch_group_members_oidb(group_id, &rsp.data)?;
             for rec in batch {
+                seen_uids.insert(rec.profile.user_id);
                 self.register_identity(rec.profile.user_id, &rec.uid);
                 self.group_members
                     .insert((group_id, rec.profile.user_id), rec.profile.clone());
@@ -1000,6 +1101,8 @@ impl NtqqClient {
             }
             cookie = next;
         }
+        self.group_members
+            .retain(|&(gid, uid), _| gid != group_id || seen_uids.contains(&uid));
         Ok(all)
     }
 
@@ -1009,7 +1112,7 @@ impl NtqqClient {
             .get(&uin)
             .map(|v| v.clone())
             .unwrap_or_default();
-        let cmd = oidb_command_name(0xfe1, 2);
+        let cmd = oidb_cmd(0xfe1, 2);
         let rsp = self
             .send_packet(
                 &cmd,
@@ -1023,19 +1126,28 @@ impl NtqqClient {
     }
 
     async fn ensure_highway_session(&self) -> Result<HighwaySession> {
-        if let Some(s) = self.highway_session.lock().await.clone() {
+        if let Some(s) = self.highway_session.lock().await.clone()
+            && s.fetched_at.elapsed() < HIGHWAY_SESSION_TTL
+        {
             return Ok(s);
         }
-        let req = {
-            let ks = self.keystore.read().await;
-            build_highway_session_req(&ks)
-        };
+        self.refresh_highway_session().await
+    }
+
+    async fn refresh_highway_session(&self) -> Result<HighwaySession> {
+        let snap = self.keystore.read().await.snapshot();
+        let (uin, a2) = (snap.uin, snap.a2);
+        let req = build_highway_session_req(&a2);
         let rsp = self
             .send_packet("HttpConn.0x6ff_501", req, EncryptType::EncryptD2Key)
             .await?;
-        let sess = parse_highway_session_rsp(self.uin().await, &rsp.data)?;
+        let sess = parse_highway_session_rsp(uin, &rsp.data)?;
         *self.highway_session.lock().await = Some(sess.clone());
         Ok(sess)
+    }
+
+    async fn invalidate_highway_session(&self) {
+        *self.highway_session.lock().await = None;
     }
 
     pub async fn upload_media_elem(
@@ -1047,29 +1159,53 @@ impl NtqqClient {
         ext: &str,
     ) -> Result<Elem> {
         let is_group = group_id.is_some();
-        let (oidb_cmd, oidb_svc, req) =
-            build_ntv2_upload_oidb(kind, group_id, target_uid, bytes, ext);
-        let sso_cmd = oidb_command_name(oidb_cmd, oidb_svc);
+        let (cmd, svc, req) = build_ntv2_upload_oidb(kind, group_id, target_uid, bytes, ext);
+        let sso_cmd = oidb_cmd(cmd, svc);
         let upload_rsp = self
             .send_packet(&sso_cmd, req, EncryptType::EncryptD2Key)
             .await?;
 
-        let hw = self.ensure_highway_session().await?;
-        let ks = self.keystore.read().await.clone();
+        let snap = self.keystore.read().await.snapshot();
+        let (uin, a2) = (snap.uin, snap.a2);
         let app_info = self.app_info_snapshot().await;
-        let msg_info_pb = upload_ntv2_via_highway(
-            &self.http_client,
-            &app_info,
-            &ks,
-            &hw,
-            (
-                kind.highway_command_id(is_group),
-                self.config.highway_chunk_size,
-            ),
+        let hw = self.ensure_highway_session().await?;
+        let chunk_params = (
+            kind.highway_command_id(is_group),
+            self.config.highway_chunk_size,
+        );
+        let msg_info_pb = match upload_ntv2_via_highway(
+            &HighwayUploadContext {
+                http: &self.http_client,
+                app_info: &app_info,
+                uin,
+                a2: &a2,
+                hw_session: &hw,
+            },
+            chunk_params,
             &upload_rsp.data,
             bytes,
         )
-        .await?;
+        .await
+        {
+            Ok(pb) => pb,
+            Err(_) => {
+                self.invalidate_highway_session().await;
+                let fresh_hw = self.refresh_highway_session().await?;
+                upload_ntv2_via_highway(
+                    &HighwayUploadContext {
+                        http: &self.http_client,
+                        app_info: &app_info,
+                        uin,
+                        a2: &a2,
+                        hw_session: &fresh_hw,
+                    },
+                    chunk_params,
+                    &upload_rsp.data,
+                    bytes,
+                )
+                .await?
+            }
+        };
 
         Ok(Elem {
             common_elem: Some(CommonElem {
@@ -1089,7 +1225,7 @@ impl NtqqClient {
     ) -> Result<MessageReceipt> {
         let rsp = self
             .send_packet(
-                &oidb_command_name(0x6d6, 0),
+                &oidb_cmd(0x6d6, 0),
                 build_group_fs_upload_oidb(group_id, file_name, file_bytes),
                 EncryptType::EncryptD2Key,
             )
@@ -1097,49 +1233,66 @@ impl NtqqClient {
         let ticket = parse_group_fs_upload_oidb(&rsp.data)?;
 
         if !ticket.file_exist {
-            let hw = self.ensure_highway_session().await?;
-            let ks = self.keystore.read().await.clone();
-            let endpoint = hw
-                .endpoints
-                .first()
-                .cloned()
-                .or_else(|| {
-                    if !ticket.upload_ip.is_empty() && ticket.upload_port > 0 {
-                        Some(format!(
-                            "http://{}:{}/cgi-bin/httpconn?htcmd=0x6FF0087&uin={}",
-                            ticket.upload_ip, ticket.upload_port, ks.uin
-                        ))
-                    } else {
-                        None
-                    }
-                })
-                .ok_or_else(|| {
-                    NtqqError::Other("no Highway endpoint for group file upload".to_string())
-                })?;
-
-            let ext =
-                build_group_file_highway_ext(ks.uin, group_id, file_name, file_bytes, &ticket);
+            let snap = self.keystore.read().await.snapshot();
+            let (uin, a2) = (snap.uin, snap.a2);
+            let ext = build_group_file_highway_ext(uin, group_id, file_name, file_bytes, &ticket);
             let app_info = self.app_info_snapshot().await;
-            let hw_ctx = HighwayUploadContext {
-                http: &self.http_client,
-                app_info: &app_info,
-                keystore: &ks,
-                hw_session: &hw,
+
+            let try_upload = |hw: HighwaySession| {
+                let a2_ref = &a2;
+                let app_ref = &app_info;
+                let ext_ref = &ext;
+                let ticket_ref = &ticket;
+                async move {
+                    let endpoint = hw
+                        .endpoints
+                        .first()
+                        .cloned()
+                        .or_else(|| {
+                            (!ticket_ref.upload_ip.is_empty() && ticket_ref.upload_port > 0).then(
+                                || {
+                                    format!(
+                                        "http://{}:{}/cgi-bin/httpconn?htcmd=0x6FF0087&uin={uin}",
+                                        ticket_ref.upload_ip, ticket_ref.upload_port
+                                    )
+                                },
+                            )
+                        })
+                        .ok_or_else(|| {
+                            NtqqError::Other(
+                                "no Highway endpoint for group file upload".to_string(),
+                            )
+                        })?;
+                    let hw_ctx = HighwayUploadContext {
+                        http: &self.http_client,
+                        app_info: app_ref,
+                        uin,
+                        a2: a2_ref,
+                        hw_session: &hw,
+                    };
+                    upload_chunks_to_highway(
+                        &hw_ctx,
+                        &endpoint,
+                        (71, self.config.highway_chunk_size),
+                        ext_ref,
+                        file_bytes,
+                    )
+                    .await
+                }
             };
-            upload_chunks_to_highway(
-                &hw_ctx,
-                &endpoint,
-                (71, self.config.highway_chunk_size),
-                &ext,
-                file_bytes,
-            )
-            .await?;
+
+            let hw = self.ensure_highway_session().await?;
+            if try_upload(hw).await.is_err() {
+                self.invalidate_highway_session().await;
+                let fresh_hw = self.refresh_highway_session().await?;
+                try_upload(fresh_hw).await?;
+            }
         }
 
         let random: u32 = rand::random();
         let feed_rsp = self
             .send_packet(
-                &oidb_command_name(0x6d9, 4),
+                &oidb_cmd(0x6d9, 4),
                 build_group_file_send_oidb(group_id, &ticket.file_id, random),
                 EncryptType::EncryptD2Key,
             )
@@ -1162,10 +1315,10 @@ impl NtqqClient {
         file_name: &str,
         file_bytes: &[u8],
     ) -> Result<MessageReceipt> {
-        let sender_uid = self.keystore.read().await.uid.clone();
+        let sender_uid = self.keystore.read().await.snapshot().uid;
         let rsp = self
             .send_packet(
-                &oidb_command_name(0xe37, 1700),
+                &oidb_cmd(0xe37, 1700),
                 build_offline_file_upload_oidb(&sender_uid, peer_uid, file_name, file_bytes),
                 EncryptType::EncryptD2Key,
             )
@@ -1173,40 +1326,55 @@ impl NtqqClient {
         let ticket = parse_offline_file_upload_oidb(&rsp.data)?;
 
         if !ticket.file_exist {
-            let hw = self.ensure_highway_session().await?;
-            let ks = self.keystore.read().await.clone();
-            let endpoint = hw
-                .endpoints
-                .first()
-                .cloned()
-                .or_else(|| {
-                    ticket.hosts.first().map(|(h, p)| {
-                        format!(
-                            "http://{h}:{p}/cgi-bin/httpconn?htcmd=0x6FF0087&uin={}",
-                            ks.uin
-                        )
-                    })
-                })
-                .ok_or_else(|| {
-                    NtqqError::Other("no Highway endpoint for private file upload".to_string())
-                })?;
-
-            let ext = build_offline_file_highway_ext(ks.uin, file_name, file_bytes, &ticket);
+            let snap = self.keystore.read().await.snapshot();
+            let (uin, a2) = (snap.uin, snap.a2);
+            let ext = build_offline_file_highway_ext(uin, file_name, file_bytes, &ticket);
             let app_info = self.app_info_snapshot().await;
-            let hw_ctx = HighwayUploadContext {
-                http: &self.http_client,
-                app_info: &app_info,
-                keystore: &ks,
-                hw_session: &hw,
+
+            let try_upload = |hw: HighwaySession| {
+                let a2_ref = &a2;
+                let app_ref = &app_info;
+                let ext_ref = &ext;
+                let ticket_ref = &ticket;
+                async move {
+                    let endpoint = hw
+                        .endpoints
+                        .first()
+                        .cloned()
+                        .or_else(|| {
+                            ticket_ref.hosts.first().map(|(h, p)| {
+                                format!("http://{h}:{p}/cgi-bin/httpconn?htcmd=0x6FF0087&uin={uin}")
+                            })
+                        })
+                        .ok_or_else(|| {
+                            NtqqError::Other(
+                                "no Highway endpoint for private file upload".to_string(),
+                            )
+                        })?;
+                    let hw_ctx = HighwayUploadContext {
+                        http: &self.http_client,
+                        app_info: app_ref,
+                        uin,
+                        a2: a2_ref,
+                        hw_session: &hw,
+                    };
+                    upload_chunks_to_highway(
+                        &hw_ctx,
+                        &endpoint,
+                        (95, self.config.highway_chunk_size),
+                        ext_ref,
+                        file_bytes,
+                    )
+                    .await
+                }
             };
-            upload_chunks_to_highway(
-                &hw_ctx,
-                &endpoint,
-                (95, self.config.highway_chunk_size),
-                &ext,
-                file_bytes,
-            )
-            .await?;
+
+            let hw = self.ensure_highway_session().await?;
+            if try_upload(hw).await.is_err() {
+                self.invalidate_highway_session().await;
+                let fresh_hw = self.refresh_highway_session().await?;
+                try_upload(fresh_hw).await?;
+            }
         }
 
         let (req, client_sequence, random) =
@@ -1229,7 +1397,7 @@ impl NtqqClient {
         {
             let rsp = self
                 .send_packet(
-                    &oidb_command_name(0x6d6, 2),
+                    &oidb_cmd(0x6d6, 2),
                     build_group_fs_download_oidb(group_id, file_id),
                     EncryptType::EncryptD2Key,
                 )
@@ -1245,7 +1413,7 @@ impl NtqqClient {
 
         let (cmd, svc, req) = build_ntv2_download_by_uuid_oidb(&uuid)?;
         let rsp = self
-            .send_packet(&oidb_command_name(cmd, svc), req, EncryptType::EncryptD2Key)
+            .send_packet(&oidb_cmd(cmd, svc), req, EncryptType::EncryptD2Key)
             .await?;
         parse_ntv2_download_url(&rsp.data)
     }
@@ -1267,7 +1435,6 @@ impl NtqqClient {
             None
         };
 
-        // Pre-warm group member UIDs if there are @mentions in group chat
         if let Some(gid) = group_id {
             for el in elements {
                 if let MessageElement::At { target_id, .. } = el
@@ -1278,17 +1445,19 @@ impl NtqqClient {
             }
         }
 
+        let allowed_dir = self.allowed_upload_dir().await;
         let mut pb_elems = Vec::new();
         let mut last_receipt: Option<MessageReceipt> = None;
 
         for el in elements {
             match el {
                 MessageElement::Image { file, url, .. } => {
-                    let (bytes, _, ext) = resolve_media_input(
+                    let (bytes, _, ext) = load_media_with_policy(
                         &self.http_client,
                         file,
                         url,
                         MediaKind::Image.default_ext(),
+                        allowed_dir.as_deref(),
                     )
                     .await?;
                     pb_elems.push(
@@ -1303,11 +1472,12 @@ impl NtqqClient {
                     );
                 }
                 MessageElement::Record { file, url } => {
-                    let (bytes, _, ext) = resolve_media_input(
+                    let (bytes, _, ext) = load_media_with_policy(
                         &self.http_client,
                         file,
                         url,
                         MediaKind::Record.default_ext(),
+                        allowed_dir.as_deref(),
                     )
                     .await?;
                     pb_elems.push(
@@ -1322,11 +1492,12 @@ impl NtqqClient {
                     );
                 }
                 MessageElement::Video { file, url } => {
-                    let (bytes, _, ext) = resolve_media_input(
+                    let (bytes, _, ext) = load_media_with_policy(
                         &self.http_client,
                         file,
                         url,
                         MediaKind::Video.default_ext(),
+                        allowed_dir.as_deref(),
                     )
                     .await?;
                     pb_elems.push(
@@ -1351,8 +1522,14 @@ impl NtqqClient {
                     } else {
                         file_name.as_str()
                     };
-                    let (bytes, resolved_name, _) =
-                        resolve_media_input(&self.http_client, src, url, "bin").await?;
+                    let (bytes, resolved_name, _) = load_media_with_policy(
+                        &self.http_client,
+                        src,
+                        url,
+                        "bin",
+                        allowed_dir.as_deref(),
+                    )
+                    .await?;
                     let final_name = if !file_name.trim().is_empty() {
                         file_name.trim().to_string()
                     } else {
@@ -1371,17 +1548,20 @@ impl NtqqClient {
                     };
                     last_receipt = Some(receipt);
                 }
-                MessageElement::Poke { .. } => {
-                    if let Some(target) = user_id {
-                        self.send_poke(target, group_id).await?;
-                        let r: u32 = rand::random();
-                        last_receipt = Some(MessageReceipt {
-                            sequence: r as u64,
-                            client_sequence: r as u64,
-                            random: r,
-                            timestamp: now,
-                        });
-                    }
+                MessageElement::Poke { target_id, .. } => {
+                    let target = target_id.or(user_id).ok_or_else(|| {
+                        NtqqError::Other(
+                            "group poke message segment requires `qq` target user_id".to_string(),
+                        )
+                    })?;
+                    self.send_poke(target, group_id).await?;
+                    let r: u32 = rand::random();
+                    last_receipt = Some(MessageReceipt {
+                        sequence: r as u64,
+                        client_sequence: r as u64,
+                        random: r,
+                        timestamp: now,
+                    });
                 }
                 other => {
                     let mut single = pack_elements(std::slice::from_ref(other), |uin| {
@@ -1465,7 +1645,7 @@ impl NtqqClient {
         let peer_uid = if let Some(u) = user_id {
             self.resolve_uid(u).await.unwrap_or_default()
         } else {
-            self.keystore.read().await.uid.clone()
+            self.keystore.read().await.snapshot().uid
         };
         let req = build_long_msg_send(self.config.protocol, group_id, &peer_uid, nodes, |uin| {
             self.uid_by_uin.get(&uin).map(|v| v.clone())
@@ -1490,7 +1670,7 @@ impl NtqqClient {
             return Ok(cached.clone());
         }
 
-        let self_uid = self.keystore.read().await.uid.clone();
+        let self_uid = self.keystore.read().await.snapshot().uid;
         let req = build_long_msg_recv(self.config.protocol, &self_uid, res_id);
         let rsp = self
             .send_packet(
@@ -1531,7 +1711,7 @@ impl NtqqClient {
     ) -> Result<()> {
         let uid = self.resolve_group_member_uid(group_id, user_id).await?;
         self.send_packet(
-            &oidb_command_name(0x8a0, 1),
+            &oidb_cmd(0x8a0, 1),
             build_kick_member_oidb(group_id, &uid, reject_add_request),
             EncryptType::EncryptD2Key,
         )
@@ -1543,7 +1723,7 @@ impl NtqqClient {
     pub async fn set_group_ban(&self, group_id: i64, user_id: i64, duration: u32) -> Result<()> {
         let uid = self.resolve_group_member_uid(group_id, user_id).await?;
         self.send_packet(
-            &oidb_command_name(0x1253, 1),
+            &oidb_cmd(0x1253, 1),
             build_mute_member_oidb(group_id, &uid, duration),
             EncryptType::EncryptD2Key,
         )
@@ -1560,7 +1740,7 @@ impl NtqqClient {
 
     pub async fn set_group_whole_ban(&self, group_id: i64, enable: bool) -> Result<()> {
         self.send_packet(
-            &oidb_command_name(0x89a, 0),
+            &oidb_cmd(0x89a, 0),
             build_whole_mute_oidb(group_id, enable),
             EncryptType::EncryptD2Key,
         )
@@ -1573,7 +1753,7 @@ impl NtqqClient {
 
     pub async fn set_group_name(&self, group_id: i64, group_name: &str) -> Result<()> {
         self.send_packet(
-            &oidb_command_name(0x89a, 15),
+            &oidb_cmd(0x89a, 15),
             build_set_group_name_oidb(group_id, group_name),
             EncryptType::EncryptD2Key,
         )
@@ -1587,7 +1767,7 @@ impl NtqqClient {
     pub async fn set_group_card(&self, group_id: i64, user_id: i64, card: &str) -> Result<()> {
         let uid = self.resolve_group_member_uid(group_id, user_id).await?;
         self.send_packet(
-            &oidb_command_name(0x8fc, 3),
+            &oidb_cmd(0x8fc, 3),
             build_set_member_card_oidb(group_id, &uid, card),
             EncryptType::EncryptD2Key,
         )
@@ -1606,7 +1786,7 @@ impl NtqqClient {
     ) -> Result<()> {
         let uid = self.resolve_group_member_uid(group_id, user_id).await?;
         self.send_packet(
-            &oidb_command_name(0x8fc, 2),
+            &oidb_cmd(0x8fc, 2),
             build_set_special_title_oidb(group_id, &uid, title),
             EncryptType::EncryptD2Key,
         )
@@ -1620,7 +1800,7 @@ impl NtqqClient {
     pub async fn set_group_admin(&self, group_id: i64, user_id: i64, enable: bool) -> Result<()> {
         let uid = self.resolve_group_member_uid(group_id, user_id).await?;
         self.send_packet(
-            &oidb_command_name(0x1096, 1),
+            &oidb_cmd(0x1096, 1),
             build_set_group_admin_oidb(group_id, &uid, enable),
             EncryptType::EncryptD2Key,
         )
@@ -1637,7 +1817,7 @@ impl NtqqClient {
 
     pub async fn set_group_leave(&self, group_id: i64) -> Result<()> {
         self.send_packet(
-            &oidb_command_name(0x1097, 1),
+            &oidb_cmd(0x1097, 1),
             build_leave_group_oidb(group_id),
             EncryptType::EncryptD2Key,
         )
@@ -1655,18 +1835,14 @@ impl NtqqClient {
         is_add: bool,
     ) -> Result<()> {
         let (svc, req) = build_group_reaction_oidb(group_id, msg_seq, code, is_add);
-        self.send_packet(
-            &oidb_command_name(0x9082, svc),
-            req,
-            EncryptType::EncryptD2Key,
-        )
-        .await?;
+        self.send_packet(&oidb_cmd(0x9082, svc), req, EncryptType::EncryptD2Key)
+            .await?;
         Ok(())
     }
 
     pub async fn send_poke(&self, target_uin: i64, group_id: Option<i64>) -> Result<()> {
         self.send_packet(
-            &oidb_command_name(0xed3, 1),
+            &oidb_cmd(0xed3, 1),
             build_send_nudge_oidb(target_uin, group_id),
             EncryptType::EncryptD2Key,
         )
@@ -1677,7 +1853,7 @@ impl NtqqClient {
     pub async fn send_like(&self, target_uin: i64, times: u32) -> Result<()> {
         let uid = self.resolve_uid(target_uin).await?;
         self.send_packet(
-            &oidb_command_name(0x7e5, 104),
+            &oidb_cmd(0x7e5, 104),
             build_send_like_oidb(&uid, times),
             EncryptType::EncryptD2Key,
         )
@@ -1685,13 +1861,10 @@ impl NtqqClient {
         Ok(())
     }
 
-    pub async fn get_group_notifications(
-        &self,
-        count: u64,
-    ) -> Result<Vec<GroupSystemNotification>> {
+    pub async fn get_group_notifications(&self, count: u64) -> Result<Vec<GroupNotice>> {
         let rsp = self
             .send_packet(
-                &oidb_command_name(0x10c0, 1),
+                &oidb_cmd(0x10c0, 1),
                 build_fetch_group_notifs_oidb(count),
                 EncryptType::EncryptD2Key,
             )
@@ -1724,7 +1897,7 @@ impl NtqqClient {
         let is_invite = sub == "invite";
 
         self.send_packet(
-            &oidb_command_name(0x10c8, 1),
+            &oidb_cmd(0x10c8, 1),
             build_handle_group_notif_oidb(group_id, seq, is_invite, approve, reason),
             EncryptType::EncryptD2Key,
         )
@@ -1742,7 +1915,7 @@ impl NtqqClient {
         };
 
         self.send_packet(
-            &oidb_command_name(0xb5d, 44),
+            &oidb_cmd(0xb5d, 44),
             build_handle_friend_req_oidb(&uid, approve),
             EncryptType::EncryptD2Key,
         )
@@ -1751,26 +1924,6 @@ impl NtqqClient {
     }
 
     pub async fn get_platform_credentials(&self) -> HashMap<String, String> {
-        let ks = self.keystore.read().await;
-        let uin = ks.uin;
-        let skey = String::from_utf8_lossy(&ks.sigs.skey).into_owned();
-        let pskey = ks
-            .sigs
-            .pskey
-            .get("qun.qq.com")
-            .or_else(|| ks.sigs.pskey.values().next())
-            .cloned()
-            .unwrap_or_default();
-        let bkn = gtk_csrf(&skey);
-        let cookies = if pskey.is_empty() {
-            format!("uin=o{uin}; skey={skey}")
-        } else {
-            format!("uin=o{uin}; skey={skey}; p_uin=o{uin}; p_skey={pskey}")
-        };
-
-        let mut map = HashMap::with_capacity(2);
-        map.insert("cookies".to_string(), cookies);
-        map.insert("csrf_token".to_string(), bkn.to_string());
-        map
+        self.keystore.read().await.snapshot().credentials
     }
 }

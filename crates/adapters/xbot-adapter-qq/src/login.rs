@@ -10,15 +10,13 @@ use tokio::sync::{Mutex, broadcast};
 use xbot_domain::{DomainError, DomainResult, ProtocolSession};
 
 use crate::app_info::{BotConfig, Protocols};
+use crate::auth::{
+    BotKeystore, CaptchaTicket, KeystoreInit, NewDevicePollHttpState, NtLoginOutcome, QrCodeState,
+    render_qr_svg,
+};
 use crate::client::NtqqClient;
 use crate::crypto::hash::md5_bytes;
-use crate::keystore::BotKeystore;
-use crate::services::{
-    CaptchaTicket, NewDevicePollHttpState, NtLoginOutcome, fetch_new_device_qr,
-    poll_new_device_qr_http,
-};
-use crate::wtlogin::{QrCodeState, render_qr_svg};
-use crate::{QqAdapterSettings, QqProtocolSession, ntqq_to_domain_err};
+use crate::{QqAdapterSettings, QqSession};
 
 pub const LOGIN_SESSION_TTL: Duration = Duration::from_secs(300);
 pub const MAX_PENDING_LOGIN_SESSIONS: usize = 32;
@@ -76,7 +74,7 @@ pub struct ReadyQqAccount {
     pub nickname: String,
     pub auto_connect: bool,
     pub settings: Value,
-    pub session: Arc<QqProtocolSession>,
+    pub session: Arc<QqSession>,
 }
 
 impl ReadyQqAccount {
@@ -216,13 +214,18 @@ fn invalid_input(field: &str, reason: impl Into<String>) -> DomainError {
     }
 }
 
+struct SessionSlot {
+    created_at: Instant,
+    entry: Arc<Mutex<Option<PendingLoginSession>>>,
+}
+
 pub struct QqLoginManager {
     data_dir: PathBuf,
     ttl: Duration,
     max_sessions: usize,
     msf_endpoint_override: Option<String>,
     new_device_qr_base_override: Option<String>,
-    sessions: Mutex<HashMap<String, PendingLoginSession>>,
+    sessions: Mutex<HashMap<String, SessionSlot>>,
 }
 
 impl QqLoginManager {
@@ -260,36 +263,61 @@ impl QqLoginManager {
 
     /// Evicts expired sessions (older than `ttl`) and closes their MSF TCP sockets cleanly.
     pub async fn evict_expired(&self) -> usize {
-        let expired_clients = {
+        let expired_entries = {
             let mut map = self.sessions.lock().await;
             let ttl = self.ttl;
             let expired_keys: Vec<String> = map
                 .iter()
-                .filter(|(_, entry)| entry.created_at.elapsed() >= ttl)
+                .filter(|(_, slot)| slot.created_at.elapsed() >= ttl)
                 .map(|(k, _)| k.clone())
                 .collect();
-            let mut clients = Vec::with_capacity(expired_keys.len());
+            let mut entries = Vec::with_capacity(expired_keys.len());
             for key in expired_keys {
                 if let Some(removed) = map.remove(&key) {
-                    clients.push(removed.client);
+                    entries.push(removed.entry);
                 }
             }
-            clients
+            entries
         };
 
-        let count = expired_clients.len();
-        for client in expired_clients {
-            client.shutdown().await;
+        let count = expired_entries.len();
+        for entry_arc in expired_entries {
+            if let Some(pending) = entry_arc.lock().await.take() {
+                pending.client.shutdown().await;
+            }
         }
         count
+    }
+
+    async fn remove_slot_if_same(
+        &self,
+        session_id: &str,
+        expected: &Arc<Mutex<Option<PendingLoginSession>>>,
+    ) {
+        let mut map = self.sessions.lock().await;
+        if map
+            .get(session_id)
+            .is_some_and(|slot| Arc::ptr_eq(&slot.entry, expected))
+        {
+            map.remove(session_id);
+        }
     }
 
     async fn insert_pending_session(&self, session_id: String, session: PendingLoginSession) {
         self.evict_expired().await;
 
+        let created_at = session.created_at;
+        let slot = SessionSlot {
+            created_at,
+            entry: Arc::new(Mutex::new(Some(session))),
+        };
+
         let evicted = {
             let mut map = self.sessions.lock().await;
             let mut to_close = Vec::new();
+            if let Some(replaced) = map.remove(&session_id) {
+                to_close.push(replaced.entry);
+            }
             while map.len() >= self.max_sessions {
                 let oldest_key = map
                     .iter()
@@ -297,18 +325,20 @@ impl QqLoginManager {
                     .map(|(k, _)| k.clone());
                 if let Some(key) = oldest_key {
                     if let Some(old) = map.remove(&key) {
-                        to_close.push(old.client);
+                        to_close.push(old.entry);
                     }
                 } else {
                     break;
                 }
             }
-            map.insert(session_id, session);
+            map.insert(session_id, slot);
             to_close
         };
 
-        for client in evicted {
-            client.shutdown().await;
+        for entry_arc in evicted {
+            if let Some(old) = entry_arc.lock().await.take() {
+                old.client.shutdown().await;
+            }
         }
     }
 
@@ -367,20 +397,9 @@ impl QqLoginManager {
         client: Arc<NtqqClient>,
         event_tx: broadcast::Sender<xbot_domain::DomainEvent>,
     ) -> DomainResult<ReadyQqAccount> {
-        if bot_id != uin {
-            let ks = client.keystore.read().await;
-            ks.save_to_dir(&self.data_dir, bot_id)
-                .map_err(ntqq_to_domain_err)?;
-        }
-
         let ks_nickname = client
-            .keystore
-            .read()
-            .await
-            .info
-            .as_ref()
-            .map(|i| i.name.trim().to_string())
-            .filter(|s| !s.is_empty());
+            .persist_for_account(&self.data_dir, bot_id, uin)
+            .await?;
 
         let final_nickname = requested_nickname
             .map(str::trim)
@@ -391,7 +410,7 @@ impl QqLoginManager {
 
         let settings_value =
             serde_json::to_value(&settings).unwrap_or_else(|_| serde_json::json!({}));
-        let session = QqProtocolSession::from_authenticated(
+        let session = QqSession::from_authenticated(
             bot_id,
             final_nickname.clone(),
             settings,
@@ -422,17 +441,11 @@ impl QqLoginManager {
         );
         let config = self.build_bot_config(&settings);
 
-        let mut keystore = if let Some(bid) = req.bot_id.filter(|&id| id > 0) {
-            BotKeystore::load_from_dir(&self.data_dir, bid)
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| BotKeystore::with_device_name(Some(&settings.device_name)))
-        } else {
-            BotKeystore::with_device_name(Some(&settings.device_name))
-        };
-        keystore.device_name = settings.device_name.clone();
-        keystore.clear_session();
-        keystore.uin = 0;
+        let keystore = BotKeystore::open(KeystoreInit::Qr {
+            data_dir: &self.data_dir,
+            bot_id: req.bot_id,
+            device_name: &settings.device_name,
+        })?;
 
         let (event_tx, _) = broadcast::channel(256);
         let client = NtqqClient::new(config, keystore, event_tx.clone());
@@ -441,7 +454,7 @@ impl QqLoginManager {
             Ok(q) => q,
             Err(e) => {
                 client.shutdown().await;
-                return Err(ntqq_to_domain_err(e));
+                return Err(e.into());
             }
         };
 
@@ -477,18 +490,28 @@ impl QqLoginManager {
             return Err(invalid_input("sessionId", "sessionId 不能为空"));
         }
 
-        let taken = {
-            let mut map = self.sessions.lock().await;
-            map.remove(&sid)
+        let slot_entry = {
+            let map = self.sessions.lock().await;
+            map.get(&sid).map(|s| Arc::clone(&s.entry))
         };
 
-        let Some(mut pending) = taken else {
+        let Some(slot_entry) = slot_entry else {
             return Err(DomainError::NotFound(format!(
                 "二维码登录会话 `{sid}` 不存在或已过期"
             )));
         };
 
-        if pending.created_at.elapsed() >= self.ttl {
+        let mut slot_guard = slot_entry.lock().await;
+        let Some(pending_ref) = slot_guard.as_mut() else {
+            return Err(DomainError::NotFound(format!(
+                "二维码登录会话 `{sid}` 不存在或已过期"
+            )));
+        };
+
+        if pending_ref.created_at.elapsed() >= self.ttl {
+            let pending = slot_guard.take().expect("checked Some");
+            drop(slot_guard);
+            self.remove_slot_if_same(&sid, &slot_entry).await;
             pending.client.shutdown().await;
             return Ok(QrPollResult {
                 session_id: sid,
@@ -503,24 +526,26 @@ impl QqLoginManager {
         let PendingKind::Qr {
             requested_bot_id,
             mut last_scanned_uin,
-        } = pending.kind
+        } = pending_ref.kind
         else {
-            self.sessions.lock().await.insert(sid.clone(), pending);
             return Err(invalid_input(
                 "sessionId",
                 format!("登录会话 `{sid}` 不是二维码登录会话"),
             ));
         };
 
-        let query = match pending
+        let query = match pending_ref
             .client
             .poll_qrcode_and_finalize(&self.data_dir)
             .await
         {
             Ok(q) => q,
             Err(e) => {
+                let pending = slot_guard.take().expect("checked Some");
+                drop(slot_guard);
+                self.remove_slot_if_same(&sid, &slot_entry).await;
                 pending.client.shutdown().await;
-                return Err(ntqq_to_domain_err(e));
+                return Err(e.into());
             }
         };
 
@@ -530,11 +555,10 @@ impl QqLoginManager {
 
         match query.state {
             QrCodeState::WaitingForScan => {
-                pending.kind = PendingKind::Qr {
+                pending_ref.kind = PendingKind::Qr {
                     requested_bot_id,
                     last_scanned_uin,
                 };
-                self.sessions.lock().await.insert(sid.clone(), pending);
                 Ok(QrPollResult {
                     session_id: sid,
                     state: "waitingForScan".to_string(),
@@ -545,11 +569,10 @@ impl QqLoginManager {
                 })
             }
             QrCodeState::WaitingForConfirm => {
-                pending.kind = PendingKind::Qr {
+                pending_ref.kind = PendingKind::Qr {
                     requested_bot_id,
                     last_scanned_uin,
                 };
-                self.sessions.lock().await.insert(sid.clone(), pending);
                 Ok(QrPollResult {
                     session_id: sid,
                     state: "waitingForConfirm".to_string(),
@@ -560,6 +583,10 @@ impl QqLoginManager {
                 })
             }
             QrCodeState::Confirmed => {
+                let pending = slot_guard.take().expect("checked Some");
+                drop(slot_guard);
+                self.remove_slot_if_same(&sid, &slot_entry).await;
+
                 let uin = pending.client.uin().await;
                 let bot_id = requested_bot_id.unwrap_or(uin);
                 let ready = match self
@@ -590,6 +617,9 @@ impl QqLoginManager {
                 })
             }
             QrCodeState::Expired | QrCodeState::Invalid => {
+                let pending = slot_guard.take().expect("checked Some");
+                drop(slot_guard);
+                self.remove_slot_if_same(&sid, &slot_entry).await;
                 pending.client.shutdown().await;
                 Ok(QrPollResult {
                     session_id: sid,
@@ -601,6 +631,9 @@ impl QqLoginManager {
                 })
             }
             QrCodeState::Canceled => {
+                let pending = slot_guard.take().expect("checked Some");
+                drop(slot_guard);
+                self.remove_slot_if_same(&sid, &slot_entry).await;
                 pending.client.shutdown().await;
                 Ok(QrPollResult {
                     session_id: sid,
@@ -612,6 +645,9 @@ impl QqLoginManager {
                 })
             }
             QrCodeState::Unknown(code) => {
+                let pending = slot_guard.take().expect("checked Some");
+                drop(slot_guard);
+                self.remove_slot_if_same(&sid, &slot_entry).await;
                 pending.client.shutdown().await;
                 Ok(QrPollResult {
                     session_id: sid,
@@ -652,12 +688,11 @@ impl QqLoginManager {
         );
         let config = self.build_bot_config(&settings);
 
-        let mut keystore = BotKeystore::load_from_dir(&self.data_dir, uin)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| BotKeystore::with_device_name(Some(&settings.device_name)));
-        keystore.uin = uin;
-        keystore.device_name = settings.device_name.clone();
+        let keystore = BotKeystore::open(KeystoreInit::Password {
+            data_dir: &self.data_dir,
+            uin,
+            device_name: &settings.device_name,
+        })?;
 
         let (event_tx, _) = broadcast::channel(256);
         let client = NtqqClient::new(config, keystore, event_tx.clone());
@@ -670,7 +705,7 @@ impl QqLoginManager {
             Ok(out) => out,
             Err(e) => {
                 client.shutdown().await;
-                return Err(ntqq_to_domain_err(e));
+                return Err(e.into());
             }
         };
 
@@ -705,18 +740,28 @@ impl QqLoginManager {
             return Err(invalid_input("ticket", "滑块验证 ticket 不能为空"));
         }
 
-        let taken = {
-            let mut map = self.sessions.lock().await;
-            map.remove(&sid)
+        let slot_entry = {
+            let map = self.sessions.lock().await;
+            map.get(&sid).map(|s| Arc::clone(&s.entry))
         };
 
-        let Some(pending) = taken else {
+        let Some(slot_entry) = slot_entry else {
             return Err(DomainError::NotFound(format!(
                 "密码验证会话 `{sid}` 不存在或已过期"
             )));
         };
 
-        if pending.created_at.elapsed() >= self.ttl {
+        let mut slot_guard = slot_entry.lock().await;
+        let Some(pending_ref) = slot_guard.as_ref() else {
+            return Err(DomainError::NotFound(format!(
+                "密码验证会话 `{sid}` 不存在或已过期"
+            )));
+        };
+
+        if pending_ref.created_at.elapsed() >= self.ttl {
+            let pending = slot_guard.take().expect("checked Some");
+            drop(slot_guard);
+            self.remove_slot_if_same(&sid, &slot_entry).await;
             pending.client.shutdown().await;
             return Ok(PasswordStepResult {
                 session_id: Some(sid),
@@ -731,17 +776,24 @@ impl QqLoginManager {
             });
         }
 
+        if !matches!(pending_ref.kind, PendingKind::PasswordCaptcha { .. }) {
+            return Err(invalid_input(
+                "sessionId",
+                format!("登录会话 `{sid}` 当前不处于等待验证码状态"),
+            ));
+        }
+
+        let pending = slot_guard.take().expect("checked Some");
+        drop(slot_guard);
+        self.remove_slot_if_same(&sid, &slot_entry).await;
+
         let PendingKind::PasswordCaptcha {
             uin,
             password_md5,
             captcha_sid,
         } = pending.kind
         else {
-            self.sessions.lock().await.insert(sid.clone(), pending);
-            return Err(invalid_input(
-                "sessionId",
-                format!("登录会话 `{sid}` 当前不处于等待验证码状态"),
-            ));
+            unreachable!("checked PasswordCaptcha above");
         };
 
         let captcha = CaptchaTicket {
@@ -758,7 +810,7 @@ impl QqLoginManager {
             Ok(out) => out,
             Err(e) => {
                 pending.client.shutdown().await;
-                return Err(ntqq_to_domain_err(e));
+                return Err(e.into());
             }
         };
 
@@ -785,18 +837,28 @@ impl QqLoginManager {
             return Err(invalid_input("sessionId", "sessionId 不能为空"));
         }
 
-        let taken = {
-            let mut map = self.sessions.lock().await;
-            map.remove(&sid)
+        let slot_entry = {
+            let map = self.sessions.lock().await;
+            map.get(&sid).map(|s| Arc::clone(&s.entry))
         };
 
-        let Some(pending) = taken else {
+        let Some(slot_entry) = slot_entry else {
             return Err(DomainError::NotFound(format!(
                 "新设备验证会话 `{sid}` 不存在或已过期"
             )));
         };
 
-        if pending.created_at.elapsed() >= self.ttl {
+        let mut slot_guard = slot_entry.lock().await;
+        let Some(pending_ref) = slot_guard.as_ref() else {
+            return Err(DomainError::NotFound(format!(
+                "新设备验证会话 `{sid}` 不存在或已过期"
+            )));
+        };
+
+        if pending_ref.created_at.elapsed() >= self.ttl {
+            let pending = slot_guard.take().expect("checked Some");
+            drop(slot_guard);
+            self.remove_slot_if_same(&sid, &slot_entry).await;
             pending.client.shutdown().await;
             return Ok(PasswordStepResult {
                 session_id: Some(sid),
@@ -817,9 +879,8 @@ impl QqLoginManager {
             verify_url,
             qr_svg,
             poll_token,
-        } = &pending.kind
+        } = &pending_ref.kind
         else {
-            self.sessions.lock().await.insert(sid.clone(), pending);
             return Err(invalid_input(
                 "sessionId",
                 format!("登录会话 `{sid}` 当前不处于新设备扫码状态"),
@@ -831,36 +892,37 @@ impl QqLoginManager {
         let qr_svg = qr_svg.clone();
         let poll_token = poll_token.clone();
 
-        let poll_state = match poll_new_device_qr_http(
-            pending.client.http_client(),
-            &interface_url,
-            &poll_token,
-        )
-        .await
+        let poll_state = match pending_ref
+            .client
+            .poll_new_device_qr(&interface_url, &poll_token)
+            .await
         {
             Ok(st) => st,
             Err(e) => {
+                let pending = slot_guard.take().expect("checked Some");
+                drop(slot_guard);
+                self.remove_slot_if_same(&sid, &slot_entry).await;
                 pending.client.shutdown().await;
-                return Err(ntqq_to_domain_err(e));
+                return Err(e.into());
             }
         };
 
         match poll_state {
-            NewDevicePollHttpState::Waiting => {
-                self.sessions.lock().await.insert(sid.clone(), pending);
-                Ok(PasswordStepResult {
-                    session_id: Some(sid),
-                    state: "waitingForConfirm".to_string(),
-                    uin: Some(uin),
-                    nickname: None,
-                    captcha_url: None,
-                    verify_url: Some(verify_url),
-                    qr_svg: Some(qr_svg),
-                    message: Some("等待手机 QQ 扫描新设备安全二维码确认".to_string()),
-                    ready_account: None,
-                })
-            }
+            NewDevicePollHttpState::Waiting => Ok(PasswordStepResult {
+                session_id: Some(sid),
+                state: "waitingForConfirm".to_string(),
+                uin: Some(uin),
+                nickname: None,
+                captcha_url: None,
+                verify_url: Some(verify_url),
+                qr_svg: Some(qr_svg),
+                message: Some("等待手机 QQ 扫描新设备安全二维码确认".to_string()),
+                ready_account: None,
+            }),
             NewDevicePollHttpState::Failed(msg) => {
+                let pending = slot_guard.take().expect("checked Some");
+                drop(slot_guard);
+                self.remove_slot_if_same(&sid, &slot_entry).await;
                 pending.client.shutdown().await;
                 Ok(PasswordStepResult {
                     session_id: Some(sid),
@@ -875,6 +937,10 @@ impl QqLoginManager {
                 })
             }
             NewDevicePollHttpState::Confirmed(succ_sig) => {
+                let pending = slot_guard.take().expect("checked Some");
+                drop(slot_guard);
+                self.remove_slot_if_same(&sid, &slot_entry).await;
+
                 let outcome = match pending
                     .client
                     .new_device_login_step(&succ_sig, &self.data_dir)
@@ -883,7 +949,7 @@ impl QqLoginManager {
                     Ok(out) => out,
                     Err(e) => {
                         pending.client.shutdown().await;
-                        return Err(ntqq_to_domain_err(e));
+                        return Err(e.into());
                     }
                 };
 
@@ -1035,27 +1101,24 @@ impl QqLoginManager {
                 })
             }
             NtLoginOutcome::NeedNewDevice {
-                jump_url: _,
                 dev_auth_token,
                 uin_token,
             } => {
                 drop(password_md5);
-                let app_os = client.app_info_snapshot().await.os;
-                let (interface_url, verify_url, poll_token) = match fetch_new_device_qr(
-                    client.http_client(),
-                    self.new_device_qr_base_override.as_deref(),
-                    uin,
-                    &dev_auth_token,
-                    &uin_token,
-                    &app_os,
-                    &settings.device_name,
-                )
-                .await
+                let (interface_url, verify_url, poll_token) = match client
+                    .fetch_new_device_qr(
+                        self.new_device_qr_base_override.as_deref(),
+                        uin,
+                        &dev_auth_token,
+                        &uin_token,
+                        &settings.device_name,
+                    )
+                    .await
                 {
                     Ok(res) => res,
                     Err(e) => {
                         client.shutdown().await;
-                        return Err(ntqq_to_domain_err(e));
+                        return Err(e.into());
                     }
                 };
 
@@ -1093,7 +1156,7 @@ impl QqLoginManager {
                     ready_account: None,
                 })
             }
-            NtLoginOutcome::UnusualDevice { .. } => {
+            NtLoginOutcome::UnusualDevice => {
                 drop(password_md5);
                 client.shutdown().await;
                 Ok(PasswordStepResult {

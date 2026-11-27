@@ -92,7 +92,7 @@ impl AccountRepository for FileAccountRepository {
         Ok(())
     }
 
-    fn load_gateway_config(&self, bot_id: i64) -> DomainResult<Option<Value>> {
+    fn load_gateway_cfg(&self, bot_id: i64) -> DomainResult<Option<Value>> {
         let path = self.gateway_config_file(bot_id);
         if !path.is_file() {
             return Ok(None);
@@ -104,7 +104,7 @@ impl AccountRepository for FileAccountRepository {
         Ok(Some(val))
     }
 
-    fn save_gateway_config(&self, bot_id: i64, config: &Value) -> DomainResult<()> {
+    fn save_gateway_cfg(&self, bot_id: i64, config: &Value) -> DomainResult<()> {
         let _guard = self.write_lock.lock().unwrap();
         let path = self.gateway_config_file(bot_id);
         let raw = serde_json::to_string_pretty(config)
@@ -113,7 +113,7 @@ impl AccountRepository for FileAccountRepository {
             .map_err(|e| DomainError::Storage(format!("write {}: {e}", path.display())))
     }
 
-    fn open_message_store(&self, bot_id: i64) -> DomainResult<Arc<dyn MessageStorePort>> {
+    fn open_store(&self, bot_id: i64) -> DomainResult<Arc<dyn MessageStorePort>> {
         let store = SqliteMessageStore::open_in_dir(&self.bot_data_dir(bot_id))?;
         Ok(Arc::new(store))
     }
@@ -143,10 +143,10 @@ mod tests {
             settings: json!({}),
         };
         repo.save_account(&acc).unwrap();
-        repo.save_gateway_config(10086, &json!({ "http": true }))
+        repo.save_gateway_cfg(10086, &json!({ "http": true }))
             .unwrap();
 
-        let store = repo.open_message_store(10086).unwrap();
+        let store = repo.open_store(10086).unwrap();
         drop(store);
 
         assert!(cfg_dir.join("accounts.json").is_file());

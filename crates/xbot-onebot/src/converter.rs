@@ -1,12 +1,11 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
 use serde_json::{Value, json};
 use xbot_domain::{
-    DomainEvent, InboundMessage, MediaIndexEntry, MessageElement, MessageId, MessageStorePort,
-    SenderSnapshot, StoredMessage,
+    DomainEvent, InboundMessage, MediaIndexEntry, MessageElement, MessageId, MessageReceipt,
+    MessageStorePort, MsgLookup, SenderSnapshot, StoreWrite, StoredMessage,
 };
 
 use crate::config::MessageFormat;
@@ -16,7 +15,6 @@ use crate::types::OneBotSender;
 pub struct EventConverter {
     store: Arc<dyn MessageStorePort>,
     self_sent_dedup: DashMap<String, Instant>,
-    pub history_sync_enabled: AtomicBool,
 }
 
 impl EventConverter {
@@ -24,12 +22,7 @@ impl EventConverter {
         Self {
             store,
             self_sent_dedup: DashMap::new(),
-            history_sync_enabled: AtomicBool::new(true),
         }
-    }
-
-    pub fn set_history_sync_enabled(&self, enabled: bool) {
-        self.history_sync_enabled.store(enabled, Ordering::Relaxed);
     }
 
     fn prune_dedup(&self) {
@@ -37,65 +30,67 @@ impl EventConverter {
         self.self_sent_dedup.retain(|_, ts| ts.elapsed() < ttl);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_outbound_message(
+    fn find_seq_id(&self, is_group: bool, session_id: i64, sequence: u64) -> Option<i32> {
+        self.store
+            .find_msg(MsgLookup::Seq {
+                is_group,
+                session_id,
+                sequence,
+            })
+            .ok()
+            .flatten()
+            .map(|m| m.message_id)
+    }
+
+    pub fn record_outbound(
         &self,
-        self_id: i64,
-        self_nick: &str,
-        group_id: Option<i64>,
-        target_id: Option<i64>,
-        seq: u64,
-        client_seq: u64,
-        random: u32,
-        timestamp: i64,
+        (self_id, self_nick): (i64, &str),
+        (group_id, target_id): (Option<i64>, Option<i64>),
+        receipt: MessageReceipt,
         elements: &[MessageElement],
+        sync_history: bool,
     ) -> (i32, Value) {
         self.prune_dedup();
         let is_group = group_id.is_some();
         let session_id = group_id.or(target_id).unwrap_or(self_id);
-        let msg_id = MessageId::compute(is_group, session_id, seq, random, timestamp).get();
+        let msg_id = MessageId::compute(
+            is_group,
+            session_id,
+            receipt.sequence,
+            receipt.random,
+            receipt.timestamp,
+        )
+        .0;
 
-        let dedup_key = format!("{is_group}:{session_id}:{seq}:{msg_id}");
+        let dedup_key = format!("{is_group}:{session_id}:{}:{msg_id}", receipt.sequence);
         self.self_sent_dedup.insert(dedup_key, Instant::now());
 
         let segments = elements_to_segments(elements, |orig_seq| {
-            self.store
-                .find_by_sequence(is_group, session_id, orig_seq)
-                .ok()
-                .flatten()
-                .map(|m| m.message_id)
+            self.find_seq_id(is_group, session_id, orig_seq)
         });
         let raw_message = segments_to_cq_string(&segments);
 
         let ob_sender = OneBotSender {
             user_id: self_id,
             nickname: self_nick.to_string(),
-            card: if is_group {
-                Some(self_nick.to_string())
-            } else {
-                None
-            },
+            card: is_group.then(|| self_nick.to_string()),
             sex: "unknown".to_string(),
             age: 0,
             area: None,
             level: None,
-            role: if is_group {
-                Some("member".to_string())
-            } else {
-                None
-            },
+            role: is_group.then(|| "member".to_string()),
             title: None,
         };
 
         let event_json = if let Some(gid) = group_id {
             json!({
-                "time": timestamp,
+                "time": receipt.timestamp,
                 "self_id": self_id,
                 "post_type": "message_sent",
                 "message_type": "group",
                 "sub_type": "normal",
                 "message_id": msg_id,
-                "message_seq": seq,
+                "message_seq": receipt.sequence,
                 "group_id": gid,
                 "user_id": self_id,
                 "anonymous": null,
@@ -106,13 +101,13 @@ impl EventConverter {
             })
         } else {
             json!({
-                "time": timestamp,
+                "time": receipt.timestamp,
                 "self_id": self_id,
                 "post_type": "message_sent",
                 "message_type": "private",
                 "sub_type": "friend",
                 "message_id": msg_id,
-                "message_seq": seq,
+                "message_seq": receipt.sequence,
                 "user_id": self_id,
                 "target_id": session_id,
                 "message": segments,
@@ -122,35 +117,42 @@ impl EventConverter {
             })
         };
 
-        if self.history_sync_enabled.load(Ordering::Relaxed) {
-            let _ = self.store.save_message(&StoredMessage {
-                message_id: msg_id,
-                is_group,
-                session_id,
-                sender_id: self_id,
-                sender: SenderSnapshot {
-                    user_id: self_id,
-                    nickname: self_nick.to_string(),
-                    card: ob_sender.card,
-                    role: ob_sender.role,
-                    level: None,
-                },
-                sequence: seq,
-                client_sequence: client_seq,
-                random,
-                timestamp,
-                elements: elements.to_vec(),
-                event_json: event_json.clone(),
-            });
+        if sync_history {
+            let _ = self
+                .store
+                .write(StoreWrite::Message(Box::new(StoredMessage {
+                    message_id: msg_id,
+                    is_group,
+                    session_id,
+                    sender_id: self_id,
+                    sender: SenderSnapshot {
+                        user_id: self_id,
+                        nickname: self_nick.to_string(),
+                        card: ob_sender.card,
+                        role: ob_sender.role,
+                        level: None,
+                    },
+                    sequence: receipt.sequence,
+                    client_sequence: receipt.client_sequence,
+                    random: receipt.random,
+                    timestamp: receipt.timestamp,
+                    elements: elements.to_vec(),
+                    event_json: event_json.clone(),
+                })));
         }
 
         (msg_id, event_json)
     }
 
-    pub fn convert_domain_event(&self, self_id: i64, ev: &DomainEvent) -> Option<Value> {
+    pub fn convert_event(
+        &self,
+        self_id: i64,
+        ev: &DomainEvent,
+        sync_history: bool,
+    ) -> Option<Value> {
         self.prune_dedup();
         match ev {
-            DomainEvent::MessageReceived(inc) => self.convert_incoming_message(self_id, inc),
+            DomainEvent::MessageReceived(inc) => self.convert_incoming(self_id, inc, sync_history),
             DomainEvent::GroupMessageRecalled {
                 group_id,
                 operator_id,
@@ -159,15 +161,11 @@ impl EventConverter {
                 random,
                 time,
             } => {
-                let message_id = self
-                    .store
-                    .find_by_sequence(true, *group_id, *sequence)
-                    .ok()
-                    .flatten()
-                    .map(|m| m.message_id)
-                    .unwrap_or_else(|| {
-                        MessageId::compute(true, *group_id, *sequence, *random, *time).get()
-                    });
+                let message_id =
+                    self.find_seq_id(true, *group_id, *sequence)
+                        .unwrap_or_else(|| {
+                            MessageId::compute(true, *group_id, *sequence, *random, *time).0
+                        });
                 Some(json!({
                     "time": time,
                     "self_id": self_id,
@@ -185,15 +183,11 @@ impl EventConverter {
                 random,
                 time,
             } => {
-                let message_id = self
-                    .store
-                    .find_by_sequence(false, *user_id, *sequence)
-                    .ok()
-                    .flatten()
-                    .map(|m| m.message_id)
-                    .unwrap_or_else(|| {
-                        MessageId::compute(false, *user_id, *sequence, *random, *time).get()
-                    });
+                let message_id =
+                    self.find_seq_id(false, *user_id, *sequence)
+                        .unwrap_or_else(|| {
+                            MessageId::compute(false, *user_id, *sequence, *random, *time).0
+                        });
                 Some(json!({
                     "time": time,
                     "self_id": self_id,
@@ -274,23 +268,17 @@ impl EventConverter {
                 is_add,
                 time,
             } => {
-                let _ = self.store.update_reaction(
-                    *group_id,
-                    *sequence,
-                    emoji_id,
-                    *operator_id,
-                    *is_add,
-                    *time,
-                );
+                let _ = self.store.write(StoreWrite::Reaction {
+                    group_id: *group_id,
+                    sequence: *sequence,
+                    emoji_id: emoji_id.clone(),
+                    user_id: *operator_id,
+                    is_add: *is_add,
+                    timestamp: *time,
+                });
                 let message_id = self
-                    .store
-                    .find_by_sequence(true, *group_id, *sequence)
-                    .ok()
-                    .flatten()
-                    .map(|m| m.message_id)
-                    .unwrap_or_else(|| {
-                        MessageId::compute(true, *group_id, *sequence, 0, *time).get()
-                    });
+                    .find_seq_id(true, *group_id, *sequence)
+                    .unwrap_or_else(|| MessageId::compute(true, *group_id, *sequence, 0, *time).0);
                 Some(json!({
                     "time": time,
                     "self_id": self_id,
@@ -380,7 +368,12 @@ impl EventConverter {
         }
     }
 
-    fn convert_incoming_message(&self, self_id: i64, inc: &InboundMessage) -> Option<Value> {
+    fn convert_incoming(
+        &self,
+        self_id: i64,
+        inc: &InboundMessage,
+        sync_history: bool,
+    ) -> Option<Value> {
         let is_self = inc.sender_id == self_id;
         let session_id = if inc.is_group {
             inc.group_id.unwrap_or(0)
@@ -395,18 +388,18 @@ impl EventConverter {
         } else {
             inc.client_sequence
         };
-        let msg_id = MessageId::compute(inc.is_group, session_id, seq, inc.random, inc.time).get();
+        let msg_id = MessageId::compute(inc.is_group, session_id, seq, inc.random, inc.time).0;
 
         let dedup_key = format!("{}:{session_id}:{seq}:{msg_id}", inc.is_group);
         if is_self && self.self_sent_dedup.contains_key(&dedup_key) {
             return None;
         }
 
-        if self.history_sync_enabled.load(Ordering::Relaxed) {
+        if sync_history {
             for el in &inc.elements {
                 match el {
                     MessageElement::Image { file, url, .. } => {
-                        let _ = self.store.save_media(&MediaIndexEntry {
+                        let _ = self.store.write(StoreWrite::Media(MediaIndexEntry {
                             media_type: "image".to_string(),
                             file_key: file.clone(),
                             file_uuid: String::new(),
@@ -414,10 +407,10 @@ impl EventConverter {
                             file_size: 0,
                             url: url.clone(),
                             local_path: String::new(),
-                        });
+                        }));
                     }
                     MessageElement::Record { file, url } => {
-                        let _ = self.store.save_media(&MediaIndexEntry {
+                        let _ = self.store.write(StoreWrite::Media(MediaIndexEntry {
                             media_type: "record".to_string(),
                             file_key: file.clone(),
                             file_uuid: String::new(),
@@ -425,7 +418,7 @@ impl EventConverter {
                             file_size: 0,
                             url: url.clone(),
                             local_path: String::new(),
-                        });
+                        }));
                     }
                     _ => {}
                 }
@@ -433,44 +426,20 @@ impl EventConverter {
         }
 
         let segments = elements_to_segments(&inc.elements, |orig_seq| {
-            self.store
-                .find_by_sequence(inc.is_group, session_id, orig_seq)
-                .ok()
-                .flatten()
-                .map(|m| m.message_id)
+            self.find_seq_id(inc.is_group, session_id, orig_seq)
         });
         let raw_message = segments_to_cq_string(&segments);
 
         let ob_sender = OneBotSender {
             user_id: inc.sender_id,
             nickname: inc.sender_name.clone(),
-            card: if inc.is_group {
-                Some(inc.sender_card.clone())
-            } else {
-                None
-            },
+            card: inc.is_group.then(|| inc.sender_card.clone()),
             sex: "unknown".to_string(),
             age: 0,
-            area: if inc.is_group {
-                Some(String::new())
-            } else {
-                None
-            },
-            level: if inc.is_group {
-                Some(inc.sender_level.to_string())
-            } else {
-                None
-            },
-            role: if inc.is_group {
-                Some(inc.sender_role.as_str().to_string())
-            } else {
-                None
-            },
-            title: if inc.is_group {
-                Some(String::new())
-            } else {
-                None
-            },
+            area: inc.is_group.then(String::new),
+            level: inc.is_group.then(|| inc.sender_level.to_string()),
+            role: inc.is_group.then(|| inc.sender_role.to_string()),
+            title: inc.is_group.then(String::new),
         };
 
         let post_type = if is_self { "message_sent" } else { "message" };
@@ -510,26 +479,28 @@ impl EventConverter {
             })
         };
 
-        if self.history_sync_enabled.load(Ordering::Relaxed) {
-            let _ = self.store.save_message(&StoredMessage {
-                message_id: msg_id,
-                is_group: inc.is_group,
-                session_id,
-                sender_id: inc.sender_id,
-                sender: SenderSnapshot {
-                    user_id: inc.sender_id,
-                    nickname: inc.sender_name.clone(),
-                    card: ob_sender.card,
-                    role: ob_sender.role,
-                    level: ob_sender.level,
-                },
-                sequence: seq,
-                client_sequence: inc.client_sequence,
-                random: inc.random,
-                timestamp: inc.time,
-                elements: inc.elements.clone(),
-                event_json: event_json.clone(),
-            });
+        if sync_history {
+            let _ = self
+                .store
+                .write(StoreWrite::Message(Box::new(StoredMessage {
+                    message_id: msg_id,
+                    is_group: inc.is_group,
+                    session_id,
+                    sender_id: inc.sender_id,
+                    sender: SenderSnapshot {
+                        user_id: inc.sender_id,
+                        nickname: inc.sender_name.clone(),
+                        card: ob_sender.card,
+                        role: ob_sender.role,
+                        level: ob_sender.level,
+                    },
+                    sequence: seq,
+                    client_sequence: inc.client_sequence,
+                    random: inc.random,
+                    timestamp: inc.time,
+                    elements: inc.elements.clone(),
+                    event_json: event_json.clone(),
+                })));
         }
 
         Some(event_json)

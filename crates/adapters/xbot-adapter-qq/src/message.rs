@@ -808,7 +808,7 @@ where
                 return None;
             }
             let mut r = BinaryReader::new(content);
-            let group_id = r.read_i32().ok()? as i64;
+            let group_id = r.read_u32().ok()? as i64;
             let _unk = r.read_u8().ok()?;
             let proto_bytes = r.read_bytes_with_prefix(Prefix::U16Len).ok()?;
             let notify = NotifyMessageBody::decode(proto_bytes.as_slice()).ok()?;

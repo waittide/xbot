@@ -66,8 +66,8 @@ pub struct MemberAttrInfo {
 
 #[derive(Clone, PartialEq, Message)]
 pub struct SetGroupAdminReq {
-    #[prost(uint32, tag = "1")]
-    pub group_uin: u32,
+    #[prost(uint64, tag = "1")]
+    pub group_uin: u64,
     #[prost(string, tag = "2")]
     pub target_uid: String,
     #[prost(bool, tag = "3")]

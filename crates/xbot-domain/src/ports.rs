@@ -7,17 +7,16 @@ use serde_json::Value;
 use tokio::sync::broadcast;
 
 use crate::entities::{
-    AccountStorageStats, FriendProfile, GroupMemberProfile, GroupProfile, GroupSystemNotification,
+    AccountStorageStats, FriendProfile, GroupMemberProfile, GroupNotice, GroupProfile,
     MediaIndexEntry, PersistedAccount, ReactionSummary, StoredMessage, StrangerProfile,
 };
 use crate::error::{DomainError, DomainResult};
 use crate::events::DomainEvent;
 use crate::value_objects::{ForwardNode, MessageElement, MessageReceipt};
 
-/// Schema field describing configuration required when instantiating a Southbound protocol adapter.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ProtocolFieldSpec {
+pub struct FieldSpec {
     pub key: &'static str,
     pub label: &'static str,
     pub field_type: &'static str,
@@ -27,234 +26,234 @@ pub struct ProtocolFieldSpec {
     pub help: &'static str,
 }
 
-/// Metadata advertised by a pluggable Southbound protocol adapter (`ProtocolFactory`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ProtocolDescriptor {
+pub struct ProtoSpec {
     pub id: &'static str,
     pub display_name: &'static str,
     pub summary: &'static str,
-    /// Indicates whether southbound network internals are implemented or intentionally a DDD stub.
     pub implemented: bool,
     pub badge: &'static str,
-    pub fields: Vec<ProtocolFieldSpec>,
+    pub fields: Vec<FieldSpec>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionState {
+    pub protocol: &'static str,
+    pub bot_id: i64,
+    pub nickname: String,
+    pub online: bool,
+    pub uptime_secs: i64,
+}
+
+#[derive(Debug, Clone)]
+pub enum RecallTarget {
+    Group {
+        group_id: i64,
+        sequence: u64,
+        random: u32,
+    },
+    Private {
+        user_id: i64,
+        sequence: u64,
+        client_sequence: u64,
+        random: u32,
+        timestamp: i64,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum GroupOp {
+    Kick {
+        user_id: i64,
+        reject_add: bool,
+    },
+    Ban {
+        user_id: i64,
+        duration_secs: u32,
+    },
+    WholeBan {
+        enable: bool,
+    },
+    SetAdmin {
+        user_id: i64,
+        enable: bool,
+    },
+    SetCard {
+        user_id: i64,
+        card: String,
+    },
+    SetName {
+        name: String,
+    },
+    SetTitle {
+        user_id: i64,
+        title: String,
+    },
+    Leave,
+    React {
+        sequence: u64,
+        emoji_id: String,
+        is_add: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum SocialOp {
+    Like { user_id: i64, times: u32 },
+    Poke { user_id: i64, group_id: Option<i64> },
+}
+
+#[derive(Debug, Clone)]
+pub enum ReqDecision {
+    Friend {
+        flag: String,
+        approve: bool,
+    },
+    Group {
+        flag: String,
+        sub_type: Option<String>,
+        approve: bool,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum SessionCmd {
+    SendMsg {
+        group_id: Option<i64>,
+        user_id: Option<i64>,
+        elements: Vec<MessageElement>,
+    },
+    UploadForward {
+        group_id: Option<i64>,
+        user_id: Option<i64>,
+        nodes: Vec<ForwardNode>,
+    },
+    Recall(RecallTarget),
+    Group {
+        group_id: i64,
+        op: GroupOp,
+    },
+    Social(SocialOp),
+    ReviewReq(ReqDecision),
+}
+
+#[derive(Debug, Clone)]
+pub enum CmdResult {
+    Unit,
+    Receipt(MessageReceipt),
+    ForwardId(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum SessionQuery {
+    Friends { no_cache: bool },
+    Stranger { user_id: i64 },
+    Groups { no_cache: bool },
+    GroupMembers { group_id: i64, no_cache: bool },
+    GroupNotices { count: u64 },
+    ForwardNodes { res_id: String },
+    MediaUrl { file_key: String },
+    Credentials,
+}
+
+#[derive(Debug, Clone)]
+pub enum QueryResult {
+    Friends(Vec<FriendProfile>),
+    Stranger(StrangerProfile),
+    Groups(Vec<GroupProfile>),
+    GroupMembers(Vec<GroupMemberProfile>),
+    GroupNotices(Vec<GroupNotice>),
+    ForwardNodes(Vec<ForwardNode>),
+    MediaUrl(String),
+    Credentials(HashMap<String, String>),
+}
+
+#[derive(Debug, Clone)]
+pub enum MsgLookup {
+    Id(i32),
+    Seq {
+        is_group: bool,
+        session_id: i64,
+        sequence: u64,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum StoreWrite {
+    Message(Box<StoredMessage>),
+    Media(MediaIndexEntry),
+    Reaction {
+        group_id: i64,
+        sequence: u64,
+        emoji_id: String,
+        user_id: i64,
+        is_add: bool,
+        timestamp: i64,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum StoreQuery {
+    History {
+        is_group: bool,
+        session_id: i64,
+        count: usize,
+        reverse: bool,
+    },
+    Media {
+        media_type: String,
+        file_key: String,
+    },
+    Reactions {
+        group_id: i64,
+        sequence: u64,
+    },
+    Stats,
+}
+
+#[derive(Debug, Clone)]
+pub enum StoreRead {
+    History(Vec<Value>),
+    Media(Option<MediaIndexEntry>),
+    Reactions(Vec<ReactionSummary>),
+    Stats(AccountStorageStats),
+}
+
+fn default_query(q: SessionQuery) -> DomainResult<QueryResult> {
+    match q {
+        SessionQuery::Friends { .. } => Ok(QueryResult::Friends(Vec::new())),
+        SessionQuery::Groups { .. } => Ok(QueryResult::Groups(Vec::new())),
+        SessionQuery::GroupMembers { .. } => Ok(QueryResult::GroupMembers(Vec::new())),
+        SessionQuery::GroupNotices { .. } => Ok(QueryResult::GroupNotices(Vec::new())),
+        SessionQuery::Credentials => Ok(QueryResult::Credentials(HashMap::new())),
+        SessionQuery::Stranger { .. } => {
+            Err(DomainError::UnsupportedOperation("stranger_info".into()))
+        }
+        SessionQuery::ForwardNodes { .. } => {
+            Err(DomainError::UnsupportedOperation("forward_nodes".into()))
+        }
+        SessionQuery::MediaUrl { .. } => Err(DomainError::UnsupportedOperation("media_url".into())),
+    }
 }
 
 /// Southbound Anti-Corruption Layer (ACL) Session Port.
-///
-/// Northbound OneBot v11 handlers depend exclusively on this trait, keeping the core domain
-/// decoupled from QQ, Telegram, Discord, Feishu, or any specific IM wire protocol.
 #[async_trait]
 pub trait ProtocolSession: Send + Sync {
-    fn protocol_id(&self) -> &str;
-    fn bot_id(&self) -> i64;
-    async fn nickname(&self) -> String;
-    fn is_online(&self) -> bool;
-    fn uptime_secs(&self) -> i64;
-
-    async fn connect(&self) -> DomainResult<()>;
-    async fn disconnect(&self) -> DomainResult<()>;
-
-    fn subscribe_events(&self) -> broadcast::Receiver<DomainEvent>;
-    fn inject_event(&self, event: DomainEvent);
-
-    async fn send_message(
-        &self,
-        group_id: Option<i64>,
-        user_id: Option<i64>,
-        elements: &[MessageElement],
-    ) -> DomainResult<MessageReceipt>;
-
-    async fn recall_group_message(
-        &self,
-        _group_id: i64,
-        _sequence: u64,
-        _random: u32,
-    ) -> DomainResult<()> {
-        Err(DomainError::UnsupportedOperation(
-            "recall_group_message".to_string(),
-        ))
-    }
-
-    async fn recall_private_message(
-        &self,
-        _user_id: i64,
-        _sequence: u64,
-        _client_sequence: u64,
-        _random: u32,
-        _timestamp: i64,
-    ) -> DomainResult<()> {
-        Err(DomainError::UnsupportedOperation(
-            "recall_private_message".to_string(),
-        ))
-    }
-
-    async fn upload_forward_messages(
-        &self,
-        _group_id: Option<i64>,
-        _user_id: Option<i64>,
-        _nodes: &[ForwardNode],
-    ) -> DomainResult<String> {
-        Err(DomainError::UnsupportedOperation(
-            "upload_forward_messages".to_string(),
-        ))
-    }
-
-    async fn download_forward_messages(&self, _res_id: &str) -> DomainResult<Vec<ForwardNode>> {
-        Err(DomainError::UnsupportedOperation(
-            "download_forward_messages".to_string(),
-        ))
-    }
-
-    async fn fetch_friends(&self, _no_cache: bool) -> DomainResult<Vec<FriendProfile>> {
-        Ok(Vec::new())
-    }
-
-    async fn fetch_stranger_info(&self, _user_id: i64) -> DomainResult<StrangerProfile> {
-        Err(DomainError::UnsupportedOperation(
-            "fetch_stranger_info".to_string(),
-        ))
-    }
-
-    async fn fetch_groups(&self, _no_cache: bool) -> DomainResult<Vec<GroupProfile>> {
-        Ok(Vec::new())
-    }
-
-    async fn fetch_group_members(
-        &self,
-        _group_id: i64,
-        _no_cache: bool,
-    ) -> DomainResult<Vec<GroupMemberProfile>> {
-        Ok(Vec::new())
-    }
-
-    async fn get_group_notifications(
-        &self,
-        _count: u64,
-    ) -> DomainResult<Vec<GroupSystemNotification>> {
-        Ok(Vec::new())
-    }
-
-    async fn send_like(&self, _user_id: i64, _times: u32) -> DomainResult<()> {
-        Err(DomainError::UnsupportedOperation("send_like".to_string()))
-    }
-
-    async fn send_poke(&self, _user_id: i64, _group_id: Option<i64>) -> DomainResult<()> {
-        Err(DomainError::UnsupportedOperation("send_poke".to_string()))
-    }
-
-    async fn set_group_reaction(
-        &self,
-        _group_id: i64,
-        _sequence: u64,
-        _emoji_id: &str,
-        _is_add: bool,
-    ) -> DomainResult<()> {
-        Err(DomainError::UnsupportedOperation(
-            "set_group_reaction".to_string(),
-        ))
-    }
-
-    async fn set_group_kick(
-        &self,
-        _group_id: i64,
-        _user_id: i64,
-        _reject_add_request: bool,
-    ) -> DomainResult<()> {
-        Err(DomainError::UnsupportedOperation(
-            "set_group_kick".to_string(),
-        ))
-    }
-
-    async fn set_group_ban(
-        &self,
-        _group_id: i64,
-        _user_id: i64,
-        _duration_secs: u32,
-    ) -> DomainResult<()> {
-        Err(DomainError::UnsupportedOperation(
-            "set_group_ban".to_string(),
-        ))
-    }
-
-    async fn set_group_whole_ban(&self, _group_id: i64, _enable: bool) -> DomainResult<()> {
-        Err(DomainError::UnsupportedOperation(
-            "set_group_whole_ban".to_string(),
-        ))
-    }
-
-    async fn set_group_admin(
-        &self,
-        _group_id: i64,
-        _user_id: i64,
-        _enable: bool,
-    ) -> DomainResult<()> {
-        Err(DomainError::UnsupportedOperation(
-            "set_group_admin".to_string(),
-        ))
-    }
-
-    async fn set_group_card(&self, _group_id: i64, _user_id: i64, _card: &str) -> DomainResult<()> {
-        Err(DomainError::UnsupportedOperation(
-            "set_group_card".to_string(),
-        ))
-    }
-
-    async fn set_group_name(&self, _group_id: i64, _group_name: &str) -> DomainResult<()> {
-        Err(DomainError::UnsupportedOperation(
-            "set_group_name".to_string(),
-        ))
-    }
-
-    async fn set_group_special_title(
-        &self,
-        _group_id: i64,
-        _user_id: i64,
-        _title: &str,
-    ) -> DomainResult<()> {
-        Err(DomainError::UnsupportedOperation(
-            "set_group_special_title".to_string(),
-        ))
-    }
-
-    async fn set_group_leave(&self, _group_id: i64) -> DomainResult<()> {
-        Err(DomainError::UnsupportedOperation(
-            "set_group_leave".to_string(),
-        ))
-    }
-
-    async fn handle_friend_request(&self, _flag: &str, _approve: bool) -> DomainResult<()> {
-        Err(DomainError::UnsupportedOperation(
-            "handle_friend_request".to_string(),
-        ))
-    }
-
-    async fn handle_group_request(
-        &self,
-        _flag: &str,
-        _sub_type: Option<&str>,
-        _approve: bool,
-        _reason: &str,
-    ) -> DomainResult<()> {
-        Err(DomainError::UnsupportedOperation(
-            "handle_group_request".to_string(),
-        ))
-    }
-
-    async fn resolve_media_url(&self, _file_uuid: &str) -> DomainResult<String> {
-        Err(DomainError::UnsupportedOperation(
-            "resolve_media_url".to_string(),
-        ))
-    }
-
-    async fn get_platform_credentials(&self) -> DomainResult<HashMap<String, String>> {
-        Ok(HashMap::new())
+    fn state(&self) -> SessionState;
+    async fn set_online(&self, online: bool) -> DomainResult<()>;
+    fn subscribe(&self) -> broadcast::Receiver<DomainEvent>;
+    fn emit(&self, event: DomainEvent);
+    async fn execute(&self, cmd: SessionCmd) -> DomainResult<CmdResult>;
+    async fn query(&self, q: SessionQuery) -> DomainResult<QueryResult> {
+        default_query(q)
     }
 }
 
 /// Factory Port registered into `ProtocolRegistry` for each supported Southbound IM protocol.
 pub trait ProtocolFactory: Send + Sync {
-    fn descriptor(&self) -> ProtocolDescriptor;
+    fn spec(&self) -> ProtoSpec;
 
     fn create_session(
         &self,
@@ -266,35 +265,10 @@ pub trait ProtocolFactory: Send + Sync {
 
 /// Repository Port for persisting message history, media index, and reactions per bot account.
 pub trait MessageStorePort: Send + Sync {
-    fn save_message(&self, msg: &StoredMessage) -> DomainResult<()>;
-    fn get_message(&self, message_id: i32) -> DomainResult<Option<StoredMessage>>;
-    fn find_by_sequence(
-        &self,
-        is_group: bool,
-        session_id: i64,
-        sequence: u64,
-    ) -> DomainResult<Option<StoredMessage>>;
-    fn query_history(
-        &self,
-        is_group: bool,
-        session_id: i64,
-        count: usize,
-        reverse_order: bool,
-    ) -> DomainResult<Vec<Value>>;
-    fn save_media(&self, entry: &MediaIndexEntry) -> DomainResult<()>;
-    fn get_media(&self, media_type: &str, file_key: &str) -> DomainResult<Option<MediaIndexEntry>>;
-    fn update_reaction(
-        &self,
-        group_id: i64,
-        sequence: u64,
-        emoji_id: &str,
-        user_id: i64,
-        is_add: bool,
-        timestamp: i64,
-    ) -> DomainResult<()>;
-    fn get_reactions(&self, group_id: i64, sequence: u64) -> DomainResult<Vec<ReactionSummary>>;
-    fn storage_stats(&self) -> AccountStorageStats;
-    fn cleanup_category(&self, category: &str) -> DomainResult<()>;
+    fn write(&self, item: StoreWrite) -> DomainResult<()>;
+    fn find_msg(&self, lookup: MsgLookup) -> DomainResult<Option<StoredMessage>>;
+    fn read(&self, query: StoreQuery) -> DomainResult<StoreRead>;
+    fn cleanup(&self, category: &str) -> DomainResult<()>;
 }
 
 /// Repository Port for persisting managed bot accounts and per-account OneBot gateway config.
@@ -302,9 +276,7 @@ pub trait AccountRepository: Send + Sync {
     fn load_accounts(&self) -> DomainResult<Vec<PersistedAccount>>;
     fn save_account(&self, account: &PersistedAccount) -> DomainResult<()>;
     fn delete_account(&self, bot_id: i64) -> DomainResult<()>;
-
-    fn load_gateway_config(&self, bot_id: i64) -> DomainResult<Option<Value>>;
-    fn save_gateway_config(&self, bot_id: i64, config: &Value) -> DomainResult<()>;
-
-    fn open_message_store(&self, bot_id: i64) -> DomainResult<Arc<dyn MessageStorePort>>;
+    fn load_gateway_cfg(&self, bot_id: i64) -> DomainResult<Option<Value>>;
+    fn save_gateway_cfg(&self, bot_id: i64, config: &Value) -> DomainResult<()>;
+    fn open_store(&self, bot_id: i64) -> DomainResult<Arc<dyn MessageStorePort>>;
 }

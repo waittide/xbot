@@ -1,117 +1,16 @@
-use std::collections::HashMap;
-use std::convert::Infallible;
-use std::fs;
-use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
-use axum::extract::rejection::ExtensionRejection;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header};
-use axum::middleware::{self, Next};
-use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
-use axum::{Json, Router};
-use dashmap::DashMap;
-use futures_util::StreamExt;
-use serde::Deserialize;
-use serde_json::{Value, json};
-use tokio_stream::wrappers::BroadcastStream;
+use axum::Router;
+use axum::extract::DefaultBodyLimit;
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::middleware;
+use axum::routing::get;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
-use xbot_adapter_qq::{
-    PasswordStartRequest, PasswordStepResult, QqLoginManager, QrStartRequest, ReadyQqAccount,
-};
-use xbot_app::{AccountSummary, BotOrchestrator, CreateAccountCommand};
-use xbot_domain::DomainError;
-use xbot_infra::{
-    AuthService, LogHub, LoginOutcome, UiAppearance, check_password_strength,
-    collect_system_snapshot, dir_size_bytes,
-};
-use xbot_onebot::{OneBotConfig, action_catalog};
 
-const MAX_AVATAR_CACHE_ENTRIES: usize = 512;
+use crate::{auth_api, bot_api, ops_api};
 
-pub struct WebAppState {
-    pub auth: AuthService,
-    pub orchestrator: Arc<BotOrchestrator>,
-    pub qq_login: Arc<QqLoginManager>,
-    pub logs: Arc<LogHub>,
-    pub work_dir: PathBuf,
-    pub web_dist: PathBuf,
-    pub avatar_cache: DashMap<String, (String, Vec<u8>)>,
-    pub http_client: reqwest::Client,
-}
-
-fn extract_token(headers: &HeaderMap) -> Option<String> {
-    for hdr_name in ["x-xbot-token", "x-snowluma-token"] {
-        if let Some(t) = headers.get(hdr_name).and_then(|v| v.to_str().ok())
-            && !t.trim().is_empty()
-        {
-            return Some(t.trim().to_string());
-        }
-    }
-    if let Some(auth) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        && let Some(stripped) = auth.strip_prefix("Bearer ")
-        && !stripped.trim().is_empty()
-    {
-        return Some(stripped.trim().to_string());
-    }
-    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
-        for part in cookie_hdr.split(';') {
-            if let Some((k, v)) = part.trim().split_once('=')
-                && k.trim() == "xbot_avatar_session"
-                && !v.trim().is_empty()
-            {
-                return Some(v.trim().to_string());
-            }
-        }
-    }
-    None
-}
-
-async fn require_web_auth(
-    State(st): State<Arc<WebAppState>>,
-    req: Request<axum::body::Body>,
-    next: Next,
-) -> Response {
-    let token = extract_token(req.headers()).unwrap_or_default();
-    if !st.auth.validate_session(&token) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "success": false, "message": "未登录或会话已过期" })),
-        )
-            .into_response();
-    }
-
-    if st.auth.must_change_password() {
-        let method = req.method();
-        let path = req.uri().path();
-        let allowed = method == Method::GET
-            || method == Method::HEAD
-            || method == Method::OPTIONS
-            || path.starts_with("/api/auth/")
-            || path == "/api/logout"
-            || path.starts_with("/api/ui");
-        if !allowed {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({
-                    "success": false,
-                    "mustChangePassword": true,
-                    "message": "请先修改初始管理员密码",
-                })),
-            )
-                .into_response();
-        }
-    }
-
-    next.run(req).await
-}
+pub use crate::state::WebAppState;
 
 fn build_cors_layer() -> Option<CorsLayer> {
     let raw = std::env::var("XBOT_CORS_ORIGIN").ok()?;
@@ -145,72 +44,13 @@ fn build_cors_layer() -> Option<CorsLayer> {
 }
 
 pub fn build_web_router(state: Arc<WebAppState>) -> Router {
-    let public_api = Router::new()
-        .route("/api/ui/public", get(get_public_ui))
-        .route("/api/login", post(post_login))
-        .route("/api/status", get(get_status));
-
-    let protected_api = Router::new()
-        .route("/api/logout", post(post_logout))
-        .route("/api/auth/state", get(get_auth_state))
-        .route("/api/auth/check-strength", post(post_check_strength))
-        .route("/api/auth/change-password", post(post_change_password))
-        .route("/api/auth/totp", get(get_totp_status))
-        .route("/api/auth/totp/begin", post(post_totp_begin))
-        .route("/api/auth/totp/confirm", post(post_totp_confirm))
-        .route("/api/auth/totp/disable", post(post_totp_disable))
-        .route("/api/ui", get(get_ui_prefs).post(post_ui_prefs))
-        .route("/api/protocols", get(get_protocols))
-        .route("/api/accounts", get(get_accounts).post(post_create_account))
-        .route("/api/accounts/sandbox", post(post_create_sandbox))
-        .route("/api/accounts/qq/qrcode/start", post(post_qq_qrcode_start))
-        .route(
-            "/api/accounts/qq/qrcode/{session_id}",
-            get(get_qq_qrcode_poll),
-        )
-        .route(
-            "/api/accounts/qq/password/start",
-            post(post_qq_password_start),
-        )
-        .route(
-            "/api/accounts/qq/password/{session_id}/captcha",
-            post(post_qq_password_captcha),
-        )
-        .route(
-            "/api/accounts/qq/password/{session_id}/poll",
-            get(get_qq_password_poll),
-        )
-        .route("/api/accounts/{id}/connect", post(post_connect_account))
-        .route(
-            "/api/accounts/{id}/disconnect",
-            post(post_disconnect_account),
-        )
-        .route("/api/accounts/{id}", delete(delete_account))
-        .route("/api/connections", get(get_connections))
-        .route("/api/state/stream", get(get_state_stream))
-        .route(
-            "/api/config/{id}",
-            get(get_onebot_config).post(post_onebot_config),
-        )
-        .route("/api/logs", get(get_logs))
-        .route("/api/logs/stream", get(get_logs_stream))
-        .route("/api/logs/level", get(get_logs_level).post(post_logs_level))
-        .route("/api/logs/export/trace", get(get_logs_export))
-        .route("/api/debug/actions", get(get_debug_actions))
-        .route("/api/debug/invoke", post(post_debug_invoke))
-        .route("/api/debug/simulate-event", post(post_debug_simulate_event))
-        .route(
-            "/api/debug/upload",
-            post(post_debug_upload).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
-        )
-        .route("/api/debug/stream", get(get_debug_stream))
-        .route("/api/system", get(get_system_info))
-        .route("/api/system/storage", get(get_storage_info))
-        .route("/api/system/storage/cleanup", post(post_storage_cleanup))
-        .route("/avatar/{id}", get(get_avatar))
+    let public_api = auth_api::public_routes();
+    let protected_api = auth_api::protected_routes()
+        .merge(bot_api::routes())
+        .merge(ops_api::routes())
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
-            require_web_auth,
+            auth_api::require_web_auth,
         ));
 
     let index_file = state.web_dist.join("index.html");
@@ -241,1223 +81,20 @@ pub fn build_web_router(state: Arc<WebAppState>) -> Router {
     }
 }
 
-async fn get_public_ui(State(st): State<Arc<WebAppState>>) -> Json<Value> {
-    Json(json!({ "appearance": st.auth.get_appearance() }))
-}
-
-async fn get_status() -> Json<Value> {
-    Json(json!({
-        "name": "xbot",
-        "status": "running",
-        "version": env!("CARGO_PKG_VERSION"),
-    }))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LoginPayload {
-    password: String,
-    totp: Option<String>,
-    recovery_code: Option<String>,
-}
-
-fn extract_client_ip(headers: &HeaderMap, connect_info: Option<ConnectInfo<SocketAddr>>) -> String {
-    let trust_proxy = std::env::var("XBOT_TRUST_PROXY")
-        .map(|v| {
-            let t = v.trim();
-            t == "1" || t.eq_ignore_ascii_case("true")
-        })
-        .unwrap_or(false);
-
-    if trust_proxy
-        && let Some(xff) = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        return xff.to_string();
-    }
-
-    connect_info
-        .map(|ConnectInfo(addr)| addr.ip().to_string())
-        .unwrap_or_else(|| "local".to_string())
-}
-
-async fn post_login(
-    State(st): State<Arc<WebAppState>>,
-    connect_info: Result<ConnectInfo<SocketAddr>, ExtensionRejection>,
-    headers: HeaderMap,
-    Json(body): Json<LoginPayload>,
-) -> Response {
-    let ip_key = extract_client_ip(&headers, connect_info.ok());
-
-    match st
-        .auth
-        .login(
-            &ip_key,
-            &body.password,
-            body.totp.as_deref(),
-            body.recovery_code.as_deref(),
-        )
-        .await
-    {
-        LoginOutcome::Success {
-            token,
-            must_change_password,
-        } => {
-            let cookie =
-                format!("xbot_avatar_session={token}; HttpOnly; SameSite=Strict; Path=/avatar");
-            (
-                StatusCode::OK,
-                [(header::SET_COOKIE, cookie)],
-                Json(json!({
-                    "success": true,
-                    "token": token,
-                    "mustChangePassword": must_change_password,
-                })),
-            )
-                .into_response()
-        }
-        LoginOutcome::NeedsTotp => Json(json!({
-            "success": false,
-            "needsTotp": true,
-            "message": "请输入双因素动态验证码",
-        }))
-        .into_response(),
-        LoginOutcome::RateLimited => (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(json!({
-                "success": false,
-                "message": "登录失败次数过多，请 15 分钟后再试",
-            })),
-        )
-            .into_response(),
-        LoginOutcome::InvalidCredentials(msg) => (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "success": false, "message": msg })),
-        )
-            .into_response(),
-    }
-}
-
-async fn post_logout(State(st): State<Arc<WebAppState>>, headers: HeaderMap) -> Response {
-    if let Some(tok) = extract_token(&headers) {
-        st.auth.logout(&tok);
-    }
-    let clear_cookie = "xbot_avatar_session=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/avatar";
-    (
-        StatusCode::OK,
-        [(header::SET_COOKIE, clear_cookie)],
-        Json(json!({ "success": true })),
-    )
-        .into_response()
-}
-
-async fn get_auth_state(State(st): State<Arc<WebAppState>>) -> Json<Value> {
-    Json(json!({
-        "mustChangePassword": st.auth.must_change_password(),
-        "totpEnabled": st.auth.totp_status(),
-    }))
-}
-
-#[derive(Deserialize)]
-struct StrengthReq {
-    password: String,
-}
-
-async fn post_check_strength(Json(req): Json<StrengthReq>) -> Json<Value> {
-    let (valid, rules) = check_password_strength(&req.password);
-    Json(json!({ "valid": valid, "rules": rules }))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ChangePasswordReq {
-    old_password: String,
-    new_password: String,
-}
-
-async fn post_change_password(
-    State(st): State<Arc<WebAppState>>,
-    headers: HeaderMap,
-    Json(req): Json<ChangePasswordReq>,
-) -> Response {
-    let token = extract_token(&headers).unwrap_or_default();
-    match st
-        .auth
-        .change_password(&token, &req.old_password, &req.new_password)
-        .await
-    {
-        Ok(()) => Json(json!({ "success": true })).into_response(),
-        Err(msg) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "success": false, "message": msg })),
-        )
-            .into_response(),
-    }
-}
-
-async fn get_totp_status(State(st): State<Arc<WebAppState>>) -> Json<Value> {
-    Json(json!({ "enabled": st.auth.totp_status() }))
-}
-
-async fn post_totp_begin(State(st): State<Arc<WebAppState>>) -> Json<Value> {
-    let (secret, otpauth_url, svg) = st.auth.begin_totp();
-    Json(json!({
-        "secret": secret,
-        "otpauthUrl": otpauth_url,
-        "qrSvg": svg,
-    }))
-}
-
-#[derive(Deserialize)]
-struct TotpConfirmReq {
-    code: String,
-}
-
-async fn post_totp_confirm(
-    State(st): State<Arc<WebAppState>>,
-    Json(req): Json<TotpConfirmReq>,
-) -> Response {
-    match st.auth.confirm_totp(&req.code) {
-        Ok(codes) => Json(json!({ "success": true, "recoveryCodes": codes })).into_response(),
-        Err(msg) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "success": false, "message": msg })),
-        )
-            .into_response(),
-    }
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct TotpDisableReq {
-    password: Option<String>,
-    code: Option<String>,
-}
-
-async fn post_totp_disable(
-    State(st): State<Arc<WebAppState>>,
-    payload: Option<Json<TotpDisableReq>>,
-) -> Response {
-    let req = payload.map(|Json(r)| r).unwrap_or_default();
-    match st
-        .auth
-        .disable_totp(req.password.as_deref(), req.code.as_deref())
-        .await
-    {
-        Ok(()) => Json(json!({ "success": true })).into_response(),
-        Err(msg) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "success": false, "message": msg })),
-        )
-            .into_response(),
-    }
-}
-
-async fn get_ui_prefs(State(st): State<Arc<WebAppState>>) -> Json<Value> {
-    Json(json!({ "appearance": st.auth.get_appearance() }))
-}
-
-#[derive(Deserialize)]
-struct UiPrefsUpdate {
-    appearance: UiAppearance,
-}
-
-async fn post_ui_prefs(
-    State(st): State<Arc<WebAppState>>,
-    Json(body): Json<UiPrefsUpdate>,
-) -> Json<Value> {
-    let updated = st.auth.set_appearance(body.appearance);
-    Json(json!({ "success": true, "appearance": updated }))
-}
-
-pub fn redact_account_settings(settings: &Value) -> Value {
-    match settings {
-        Value::Object(map) => {
-            let mut out = serde_json::Map::with_capacity(map.len());
-            for (k, v) in map {
-                let is_secret = matches!(
-                    k.as_str(),
-                    "signServerToken"
-                        | "sign_server_token"
-                        | "signToken"
-                        | "sign_token"
-                        | "secret"
-                        | "token"
-                        | "accessToken"
-                        | "access_token"
-                        | "password"
-                );
-                if is_secret {
-                    match v {
-                        Value::String(s) if s.is_empty() => {
-                            out.insert(k.clone(), Value::String(String::new()));
-                        }
-                        Value::Null => {
-                            out.insert(k.clone(), Value::Null);
-                        }
-                        _ => {
-                            out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
-                        }
-                    }
-                } else {
-                    out.insert(k.clone(), redact_account_settings(v));
-                }
-            }
-            Value::Object(out)
-        }
-        Value::Array(items) => Value::Array(items.iter().map(redact_account_settings).collect()),
-        other => other.clone(),
-    }
-}
-
-fn account_summary_json(orchestrator: &BotOrchestrator, summary: &AccountSummary) -> Value {
-    let mut val = serde_json::to_value(summary).unwrap_or_else(|_| json!({}));
-    if let Value::Object(ref mut map) = val {
-        if let Some(existing_settings) = map.get("settings").cloned() {
-            map.insert(
-                "settings".to_string(),
-                redact_account_settings(&existing_settings),
-            );
-        } else if let Ok(bot_id) = summary.bot_id.parse::<i64>()
-            && let Some(bot) = orchestrator.get_bot(bot_id)
-        {
-            map.insert(
-                "settings".to_string(),
-                redact_account_settings(&bot.settings),
-            );
-        }
-    }
-    val
-}
-
-async fn accounts_list_json(orchestrator: &BotOrchestrator) -> Vec<Value> {
-    let summaries = orchestrator.accounts_list().await;
-    summaries
-        .iter()
-        .map(|s| account_summary_json(orchestrator, s))
-        .collect()
-}
-
-fn redact_state_event_json(orchestrator: &BotOrchestrator, ev: &Value) -> Value {
-    if ev.get("resource").and_then(Value::as_str) != Some("accounts") {
-        return ev.clone();
-    }
-    let Some(arr) = ev.get("data").and_then(Value::as_array) else {
-        return ev.clone();
-    };
-    let redacted_items: Vec<Value> = arr
-        .iter()
-        .map(|item| {
-            let mut cloned = item.clone();
-            if let Value::Object(ref mut map) = cloned {
-                if let Some(existing) = map.get("settings").cloned() {
-                    map.insert("settings".to_string(), redact_account_settings(&existing));
-                } else if let Some(bot_id) = map
-                    .get("botId")
-                    .and_then(Value::as_str)
-                    .and_then(|s| s.parse::<i64>().ok())
-                    && let Some(bot) = orchestrator.get_bot(bot_id)
-                {
-                    map.insert(
-                        "settings".to_string(),
-                        redact_account_settings(&bot.settings),
-                    );
-                }
-            }
-            cloned
-        })
-        .collect();
-    json!({
-        "resource": "accounts",
-        "data": redacted_items,
-    })
-}
-
-async fn get_protocols(State(st): State<Arc<WebAppState>>) -> Json<Value> {
-    Json(json!({ "list": st.orchestrator.protocols() }))
-}
-
-async fn get_accounts(State(st): State<Arc<WebAppState>>) -> Json<Value> {
-    Json(json!({ "list": accounts_list_json(&st.orchestrator).await }))
-}
-
-async fn post_create_account(
-    State(st): State<Arc<WebAppState>>,
-    Json(cmd): Json<CreateAccountCommand>,
-) -> Response {
-    match st.orchestrator.create_account(cmd).await {
-        Ok(acc) => Json(json!({
-            "success": true,
-            "account": account_summary_json(&st.orchestrator, &acc),
-        }))
-        .into_response(),
-        Err(msg) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "success": false, "message": msg })),
-        )
-            .into_response(),
-    }
-}
-
-fn qq_domain_err_status(err: &DomainError) -> StatusCode {
-    match err {
-        DomainError::InvalidInput { .. } => StatusCode::BAD_REQUEST,
-        DomainError::NotFound(_) => StatusCode::NOT_FOUND,
-        DomainError::Protocol(_) | DomainError::Offline(_) | DomainError::Storage(_) => {
-            StatusCode::BAD_GATEWAY
-        }
-        DomainError::NotImplemented(_) | DomainError::UnsupportedOperation(_) => {
-            StatusCode::NOT_IMPLEMENTED
-        }
-    }
-}
-
-async fn mount_ready_qq_account(
-    orchestrator: &Arc<BotOrchestrator>,
-    ready: ReadyQqAccount,
-) -> Result<AccountSummary, String> {
-    let session = ready.as_protocol_session();
-    orchestrator
-        .mount_authenticated_session(
-            ready.bot_id,
-            ready.nickname,
-            "qq".to_string(),
-            ready.auto_connect,
-            ready.settings,
-            session,
-        )
-        .await
-}
-
-async fn post_qq_qrcode_start(
-    State(st): State<Arc<WebAppState>>,
-    Json(req): Json<QrStartRequest>,
-) -> Response {
-    if req.bot_id.is_some_and(|id| id <= 0) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "success": false,
-                "message": "指定实例 ID 必须为正整数",
-            })),
-        )
-            .into_response();
-    }
-
-    match st.qq_login.start_qr_login(req).await {
-        Ok(res) => Json(json!({
-            "success": true,
-            "sessionId": res.session_id,
-            "qrSvg": res.qr_svg,
-            "qrUrl": res.qr_url,
-            "expiresIn": res.expires_in,
-        }))
-        .into_response(),
-        Err(err) => (
-            qq_domain_err_status(&err),
-            Json(json!({
-                "success": false,
-                "message": err.to_string(),
-            })),
-        )
-            .into_response(),
-    }
-}
-
-async fn get_qq_qrcode_poll(
-    State(st): State<Arc<WebAppState>>,
-    Path(session_id): Path<String>,
-) -> Response {
-    match st.qq_login.poll_qr_login(&session_id).await {
-        Ok(mut poll) => {
-            if let Some(ready) = poll.ready_account.take() {
-                match mount_ready_qq_account(&st.orchestrator, ready).await {
-                    Ok(summary) => {
-                        let mut body = json!({
-                            "success": true,
-                            "sessionId": poll.session_id,
-                            "state": "confirmed",
-                            "account": account_summary_json(&st.orchestrator, &summary),
-                        });
-                        if let Some(uin) = poll.uin {
-                            body["uin"] = json!(uin);
-                        }
-                        if let Some(nick) = poll.nickname {
-                            body["nickname"] = json!(nick);
-                        }
-                        if let Some(msg) = poll.message {
-                            body["message"] = json!(msg);
-                        }
-                        Json(body).into_response()
-                    }
-                    Err(msg) => (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({
-                            "success": false,
-                            "sessionId": poll.session_id,
-                            "state": "error",
-                            "message": msg,
-                        })),
-                    )
-                        .into_response(),
-                }
-            } else {
-                let mut body = json!({
-                    "success": poll.state != "error",
-                    "sessionId": poll.session_id,
-                    "state": poll.state,
-                });
-                if let Some(uin) = poll.uin {
-                    body["uin"] = json!(uin);
-                }
-                if let Some(nick) = poll.nickname {
-                    body["nickname"] = json!(nick);
-                }
-                if let Some(msg) = poll.message {
-                    body["message"] = json!(msg);
-                }
-                Json(body).into_response()
-            }
-        }
-        Err(err) => (
-            qq_domain_err_status(&err),
-            Json(json!({
-                "success": false,
-                "sessionId": session_id,
-                "state": "error",
-                "message": err.to_string(),
-            })),
-        )
-            .into_response(),
-    }
-}
-
-async fn finalize_password_step_response(
-    st: &Arc<WebAppState>,
-    mut step: PasswordStepResult,
-) -> Response {
-    if let Some(ready) = step.ready_account.take() {
-        return match mount_ready_qq_account(&st.orchestrator, ready).await {
-            Ok(summary) => {
-                let mut body = json!({
-                    "success": true,
-                    "state": "online",
-                    "account": account_summary_json(&st.orchestrator, &summary),
-                });
-                if let Some(sid) = step.session_id {
-                    body["sessionId"] = json!(sid);
-                }
-                if let Some(uin) = step.uin {
-                    body["uin"] = json!(uin);
-                }
-                if let Some(nick) = step.nickname {
-                    body["nickname"] = json!(nick);
-                }
-                if let Some(msg) = step.message {
-                    body["message"] = json!(msg);
-                }
-                Json(body).into_response()
-            }
-            Err(msg) => {
-                let mut body = json!({
-                    "success": false,
-                    "state": "failed",
-                    "message": msg,
-                });
-                if let Some(sid) = step.session_id {
-                    body["sessionId"] = json!(sid);
-                }
-                (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response()
-            }
-        };
-    }
-
-    let mut body = json!({
-        "success": true,
-        "state": step.state,
-    });
-    if let Some(sid) = step.session_id {
-        body["sessionId"] = json!(sid);
-    }
-    if let Some(uin) = step.uin {
-        body["uin"] = json!(uin);
-    }
-    if let Some(nick) = step.nickname {
-        body["nickname"] = json!(nick);
-    }
-    if let Some(captcha_url) = step.captcha_url {
-        body["captchaUrl"] = json!(captcha_url);
-    }
-    if let Some(verify_url) = step.verify_url {
-        body["verifyUrl"] = json!(verify_url);
-    }
-    if let Some(qr_svg) = step.qr_svg {
-        body["qrSvg"] = json!(qr_svg);
-    }
-    if let Some(msg) = step.message {
-        body["message"] = json!(msg);
-    }
-    Json(body).into_response()
-}
-
-async fn post_qq_password_start(
-    State(st): State<Arc<WebAppState>>,
-    Json(req): Json<PasswordStartRequest>,
-) -> Response {
-    match st.qq_login.start_password_login(req).await {
-        Ok(step) => finalize_password_step_response(&st, step).await,
-        Err(err) => (
-            qq_domain_err_status(&err),
-            Json(json!({
-                "success": false,
-                "state": "failed",
-                "message": err.to_string(),
-            })),
-        )
-            .into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PasswordCaptchaRequest {
-    ticket: String,
-    #[serde(default, alias = "randstr")]
-    rand_str: String,
-}
-
-async fn post_qq_password_captcha(
-    State(st): State<Arc<WebAppState>>,
-    Path(session_id): Path<String>,
-    Json(req): Json<PasswordCaptchaRequest>,
-) -> Response {
-    match st
-        .qq_login
-        .submit_captcha(&session_id, &req.ticket, &req.rand_str)
-        .await
-    {
-        Ok(step) => finalize_password_step_response(&st, step).await,
-        Err(err) => (
-            qq_domain_err_status(&err),
-            Json(json!({
-                "success": false,
-                "sessionId": session_id,
-                "state": "failed",
-                "message": err.to_string(),
-            })),
-        )
-            .into_response(),
-    }
-}
-
-async fn get_qq_password_poll(
-    State(st): State<Arc<WebAppState>>,
-    Path(session_id): Path<String>,
-) -> Response {
-    match st.qq_login.poll_new_device(&session_id).await {
-        Ok(step) => finalize_password_step_response(&st, step).await,
-        Err(err) => (
-            qq_domain_err_status(&err),
-            Json(json!({
-                "success": false,
-                "sessionId": session_id,
-                "state": "failed",
-                "message": err.to_string(),
-            })),
-        )
-            .into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-struct LegacySandboxReq {
-    #[serde(alias = "uin")]
-    bot_id: Option<i64>,
-    nickname: Option<String>,
-}
-
-async fn post_create_sandbox(
-    State(st): State<Arc<WebAppState>>,
-    Json(req): Json<LegacySandboxReq>,
-) -> Response {
-    let cmd = CreateAccountCommand {
-        protocol: "sandbox".to_string(),
-        bot_id: req.bot_id,
-        nickname: req.nickname,
-        auto_connect: true,
-        settings: json!({}),
-    };
-    match st.orchestrator.create_account(cmd).await {
-        Ok(acc) => Json(json!({
-            "success": true,
-            "account": account_summary_json(&st.orchestrator, &acc),
-        }))
-        .into_response(),
-        Err(msg) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "success": false, "message": msg })),
-        )
-            .into_response(),
-    }
-}
-
-async fn post_connect_account(State(st): State<Arc<WebAppState>>, Path(id): Path<i64>) -> Response {
-    match st.orchestrator.connect_account(id).await {
-        Ok(()) => Json(json!({ "success": true })).into_response(),
-        Err(msg) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "success": false, "message": msg })),
-        )
-            .into_response(),
-    }
-}
-
-async fn post_disconnect_account(
-    State(st): State<Arc<WebAppState>>,
-    Path(id): Path<i64>,
-) -> Response {
-    match st.orchestrator.disconnect_account(id).await {
-        Ok(()) => Json(json!({ "success": true })).into_response(),
-        Err(msg) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "success": false, "message": msg })),
-        )
-            .into_response(),
-    }
-}
-
-async fn delete_account(State(st): State<Arc<WebAppState>>, Path(id): Path<i64>) -> Response {
-    match st.orchestrator.remove_account(id).await {
-        Ok(()) => Json(json!({ "success": true })).into_response(),
-        Err(msg) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "success": false, "message": msg })),
-        )
-            .into_response(),
-    }
-}
-
-async fn get_connections(State(st): State<Arc<WebAppState>>) -> Json<Value> {
-    Json(json!({ "list": st.orchestrator.connections_list().await }))
-}
-
-async fn get_state_stream(State(st): State<Arc<WebAppState>>) -> Response {
-    let accounts = accounts_list_json(&st.orchestrator).await;
-    let conns = st.orchestrator.connections_list().await;
-
-    let boot = vec![
-        Ok::<Event, Infallible>(Event::default().data(json!({ "kind": "ready" }).to_string())),
-        Ok::<Event, Infallible>(
-            Event::default().data(json!({ "resource": "accounts", "data": accounts }).to_string()),
-        ),
-        Ok::<Event, Infallible>(
-            Event::default().data(json!({ "resource": "connections", "data": conns }).to_string()),
-        ),
-    ];
-
-    let rx = st.orchestrator.subscribe_state();
-    let orch = Arc::clone(&st.orchestrator);
-    let live = BroadcastStream::new(rx).filter_map(move |res| {
-        let orch = Arc::clone(&orch);
-        async move {
-            let ev = res.ok()?;
-            let redacted = redact_state_event_json(&orch, &ev);
-            Some(Ok::<Event, Infallible>(
-                Event::default().data(redacted.to_string()),
-            ))
-        }
-    });
-
-    Sse::new(futures_util::stream::iter(boot).chain(live))
-        .keep_alive(
-            KeepAlive::new()
-                .interval(Duration::from_secs(15))
-                .text("ping"),
-        )
-        .into_response()
-}
-
-async fn get_onebot_config(State(st): State<Arc<WebAppState>>, Path(id): Path<i64>) -> Response {
-    let Some(bot) = st.orchestrator.get_bot(id) else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "success": false, "message": "实例不存在" })),
-        )
-            .into_response();
-    };
-    let cfg = bot.onebot.get_config().await;
-    Json(json!({ "config": cfg })).into_response()
-}
-
-async fn post_onebot_config(
-    State(st): State<Arc<WebAppState>>,
-    Path(id): Path<i64>,
-    Json(cfg): Json<OneBotConfig>,
-) -> Response {
-    match st.orchestrator.update_gateway_config(id, cfg.clone()).await {
-        Ok((errors, adapters)) => Json(json!({
-            "success": errors.is_empty(),
-            "saved": true,
-            "applied": errors.is_empty(),
-            "reloaded": true,
-            "message": if errors.is_empty() { "配置已保存并热重载生效" } else { "配置已保存，部分监听器绑定失败" },
-            "errors": errors,
-            "adapters": adapters,
-            "config": cfg,
-        }))
-        .into_response(),
-        Err(msg) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "success": false, "message": msg })),
-        )
-            .into_response(),
-    }
-}
-
-async fn get_logs(
-    State(st): State<Arc<WebAppState>>,
-    Query(query): Query<HashMap<String, String>>,
-) -> Json<Value> {
-    let limit = query
-        .get("limit")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(500);
-    Json(json!({ "list": st.logs.recent(limit) }))
-}
-
-async fn get_logs_stream(State(st): State<Arc<WebAppState>>) -> Response {
-    let boot = vec![Ok::<Event, Infallible>(
-        Event::default().data(json!({ "type": "ready" }).to_string()),
-    )];
-    let rx = st.logs.subscribe();
-    let live = BroadcastStream::new(rx).filter_map(|res| async move {
-        let entry = res.ok()?;
-        let s = serde_json::to_string(&entry).ok()?;
-        Some(Ok::<Event, Infallible>(Event::default().data(s)))
-    });
-    Sse::new(futures_util::stream::iter(boot).chain(live))
-        .keep_alive(
-            KeepAlive::new()
-                .interval(Duration::from_secs(15))
-                .text("ping"),
-        )
-        .into_response()
-}
-
-async fn get_logs_level(State(st): State<Arc<WebAppState>>) -> Json<Value> {
-    Json(json!({
-        "level": st.logs.get_level(),
-        "levels": ["trace", "debug", "info", "warn", "error"],
-    }))
-}
-
-#[derive(Deserialize)]
-struct SetLogLevelReq {
-    level: String,
-}
-
-async fn post_logs_level(
-    State(st): State<Arc<WebAppState>>,
-    Json(req): Json<SetLogLevelReq>,
-) -> Response {
-    match st.logs.set_level(&req.level) {
-        Ok(()) => Json(json!({ "success": true, "level": st.logs.get_level() })).into_response(),
-        Err(msg) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "success": false, "message": msg })),
-        )
-            .into_response(),
-    }
-}
-
-async fn get_logs_export(State(st): State<Arc<WebAppState>>) -> Response {
-    let content = st.logs.export_text();
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
-            (
-                header::CONTENT_DISPOSITION,
-                "attachment; filename=\"xbot.log\"",
-            ),
-        ],
-        content,
-    )
-        .into_response()
-}
-
-async fn get_debug_actions() -> Json<Value> {
-    let actions = action_catalog();
-    let mut counts: HashMap<&'static str, usize> = HashMap::new();
-    let mut order: Vec<&'static str> = Vec::new();
-    for a in &actions {
-        if !counts.contains_key(a.category) {
-            order.push(a.category);
-        }
-        *counts.entry(a.category).or_insert(0) += 1;
-    }
-    let categories: Vec<Value> = order
-        .into_iter()
-        .map(|cat| json!({ "category": cat, "count": counts[cat] }))
-        .collect();
-
-    Json(json!({
-        "categories": categories,
-        "actions": actions,
-    }))
-}
-
-#[derive(Deserialize)]
-struct DebugInvokeReq {
-    #[serde(alias = "uin")]
-    bot_id: String,
-    action: String,
-    #[serde(default)]
-    params: Value,
-}
-
-async fn post_debug_invoke(
-    State(st): State<Arc<WebAppState>>,
-    Json(req): Json<DebugInvokeReq>,
-) -> Response {
-    let Ok(id) = req.bot_id.parse::<i64>() else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "status": "failed", "retcode": 1400, "message": "无效机器人实例 ID" })),
-        )
-            .into_response();
-    };
-    let Some(bot) = st.orchestrator.get_bot(id) else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "status": "failed", "retcode": 1404, "message": "所选实例未加载" })),
-        )
-            .into_response();
-    };
-    let resp = bot
-        .onebot
-        .invoke_action(&req.action, req.params, None)
-        .await;
-    Json(resp).into_response()
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SimulateEventReq {
-    #[serde(alias = "uin")]
-    bot_id: String,
-    message_type: String,
-    group_id: Option<i64>,
-    sender_id: i64,
-    sender_name: Option<String>,
-    text: String,
-}
-
-async fn post_debug_simulate_event(
-    State(st): State<Arc<WebAppState>>,
-    Json(req): Json<SimulateEventReq>,
-) -> Response {
-    let Ok(id) = req.bot_id.parse::<i64>() else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "success": false, "message": "无效实例 ID" })),
-        )
-            .into_response();
-    };
-    match st.orchestrator.simulate_inbound_message(
-        id,
-        req.message_type == "group",
-        req.group_id,
-        req.sender_id,
-        req.sender_name,
-        req.text,
-    ) {
-        Ok(()) => Json(json!({ "success": true })).into_response(),
-        Err(msg) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "success": false, "message": msg })),
-        )
-            .into_response(),
-    }
-}
-
-async fn post_debug_upload(
-    State(st): State<Arc<WebAppState>>,
-    Query(query): Query<HashMap<String, String>>,
-    body: axum::body::Bytes,
-) -> Response {
-    let raw_name = query
-        .get("filename")
-        .cloned()
-        .unwrap_or_else(|| "upload.bin".to_string());
-    let safe_name: String = raw_name
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '_' || *c == '-')
-        .collect();
-    let final_name = if safe_name.is_empty() {
-        "upload.bin".to_string()
-    } else {
-        safe_name
-    };
-
-    let tmp_dir = st.work_dir.join("data").join("tmp_uploads");
-    if let Err(e) = fs::create_dir_all(&tmp_dir) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "status": "failed", "message": e.to_string() })),
-        )
-            .into_response();
-    }
-    let path = tmp_dir.join(format!("{}_{}", rand::random::<u32>(), final_name));
-    if let Err(e) = fs::write(&path, &body) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "status": "failed", "message": e.to_string() })),
-        )
-            .into_response();
-    }
-
-    Json(json!({
-        "status": "ok",
-        "path": path.to_string_lossy(),
-        "size": body.len(),
-    }))
-    .into_response()
-}
-
-async fn get_debug_stream(State(st): State<Arc<WebAppState>>) -> Response {
-    let boot = vec![Ok::<Event, Infallible>(
-        Event::default().data(json!({ "kind": "ready" }).to_string()),
-    )];
-    let rx = st.orchestrator.subscribe_debug();
-    let live = BroadcastStream::new(rx).filter_map(|res| async move {
-        let frame = res.ok()?;
-        let s = serde_json::to_string(&frame).ok()?;
-        Some(Ok::<Event, Infallible>(Event::default().data(s)))
-    });
-    Sse::new(futures_util::stream::iter(boot).chain(live))
-        .keep_alive(
-            KeepAlive::new()
-                .interval(Duration::from_secs(15))
-                .text("ping"),
-        )
-        .into_response()
-}
-
-async fn get_system_info() -> Json<Value> {
-    Json(serde_json::to_value(collect_system_snapshot()).unwrap_or_else(|_| json!({})))
-}
-
-async fn get_storage_info(State(st): State<Arc<WebAppState>>) -> Json<Value> {
-    let tmp_dir = st.work_dir.join("data").join("tmp_uploads");
-    let temp_bytes = dir_size_bytes(&tmp_dir);
-    let logs_bytes = st.logs.export_text().len() as u64;
-
-    let mut account_rows = Vec::new();
-    let mut account_total = 0u64;
-    for bot in st.orchestrator.all_bots() {
-        let stats = bot.store.storage_stats();
-        account_total += stats.total_bytes;
-        let nick = bot.session.nickname().await;
-        account_rows.push(json!({
-            "botId": bot.bot_id.to_string(),
-            "nickname": nick,
-            "protocol": bot.protocol,
-            "online": bot.session.is_online(),
-            "totalBytes": stats.total_bytes,
-            "messagesBytes": stats.messages_bytes,
-            "mediaBytes": stats.media_bytes,
-            "reactionsBytes": stats.reactions_bytes,
-            "messageCount": stats.message_count,
-        }));
-    }
-
-    Json(json!({
-        "totals": {
-            "managedBytes": account_total + temp_bytes + logs_bytes,
-            "accountDataBytes": account_total,
-            "temporaryBytes": temp_bytes,
-            "logsBytes": logs_bytes,
-        },
-        "accounts": account_rows,
-    }))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct StorageCleanupReq {
-    scope: String,
-    #[serde(alias = "uin")]
-    bot_id: Option<String>,
-    category: Option<String>,
-}
-
-async fn post_storage_cleanup(
-    State(st): State<Arc<WebAppState>>,
-    Json(req): Json<StorageCleanupReq>,
-) -> Response {
-    match req.scope.as_str() {
-        "logs" => {
-            st.logs.clear();
-            Json(json!({ "success": true })).into_response()
-        }
-        "temporary" => {
-            let tmp_dir = st.work_dir.join("data").join("tmp_uploads");
-            if tmp_dir.exists() {
-                let _ = fs::remove_dir_all(&tmp_dir);
-            }
-            Json(json!({ "success": true })).into_response()
-        }
-        "account" => {
-            let id: i64 = req
-                .bot_id
-                .as_deref()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            let cat = req.category.as_deref().unwrap_or("messages");
-            let Some(bot) = st.orchestrator.get_bot(id) else {
-                return (
-                    StatusCode::NOT_FOUND,
-                    Json(json!({ "success": false, "message": "实例不存在" })),
-                )
-                    .into_response();
-            };
-            match bot.store.cleanup_category(cat) {
-                Ok(()) => Json(json!({ "success": true })).into_response(),
-                Err(e) => (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "success": false, "message": e.to_string() })),
-                )
-                    .into_response(),
-            }
-        }
-        _ => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "success": false, "message": "不支持的清理范围" })),
-        )
-            .into_response(),
-    }
-}
-
-fn escape_svg_text(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-async fn get_avatar(State(st): State<Arc<WebAppState>>, Path(id): Path<String>) -> Response {
-    if let Some(cached) = st.avatar_cache.get(&id) {
-        let (ct, bytes) = cached.value().clone();
-        if ct.contains("svg") {
-            return (
-                StatusCode::OK,
-                [
-                    (header::CONTENT_TYPE, ct),
-                    (
-                        header::CONTENT_SECURITY_POLICY,
-                        "default-src 'none'; style-src 'unsafe-inline'".to_string(),
-                    ),
-                ],
-                bytes,
-            )
-                .into_response();
-        }
-        return (StatusCode::OK, [(header::CONTENT_TYPE, ct)], bytes).into_response();
-    }
-
-    if let Ok(id_i64) = id.parse::<i64>()
-        && id_i64 > 0
-        && st
-            .orchestrator
-            .get_bot(id_i64)
-            .is_some_and(|bot| bot.protocol == "qq")
-        && st.avatar_cache.len() < MAX_AVATAR_CACHE_ENTRIES
-    {
-        let qlogo_url = format!("https://q1.qlogo.cn/g?b=qq&nk={id_i64}&s=640");
-        if let Ok(resp) = st
-            .http_client
-            .get(&qlogo_url)
-            .timeout(Duration::from_secs(3))
-            .send()
-            .await
-            && resp.status().is_success()
-        {
-            let ct = resp
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|s| s.starts_with("image/") && !s.contains("svg"))
-                .unwrap_or("image/jpeg")
-                .to_string();
-            if let Ok(bytes) = resp.bytes().await
-                && !bytes.is_empty()
-                && bytes.len() <= 2 * 1024 * 1024
-            {
-                let vec_bytes = bytes.to_vec();
-                if st.avatar_cache.len() < MAX_AVATAR_CACHE_ENTRIES {
-                    st.avatar_cache
-                        .insert(id.clone(), (ct.clone(), vec_bytes.clone()));
-                }
-                return (StatusCode::OK, [(header::CONTENT_TYPE, ct)], vec_bytes).into_response();
-            }
-        }
-    }
-
-    let raw_label: String = id
-        .chars()
-        .rev()
-        .take(2)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    let label = escape_svg_text(&raw_label);
-    let svg = format!(
-        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 80 80'>\
-         <defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'>\
-         <stop offset='0%' stop-color='#0b57d0'/><stop offset='100%' stop-color='#6750a4'/>\
-         </linearGradient></defs>\
-         <rect width='80' height='80' rx='40' fill='url(#g)'/>\
-         <text x='50%' y='54%' dominant-baseline='middle' text-anchor='middle' \
-         fill='#fff' font-family='sans-serif' font-weight='700' font-size='28'>{label}</text>\
-         </svg>"
-    );
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "image/svg+xml"),
-            (
-                header::CONTENT_SECURITY_POLICY,
-                "default-src 'none'; style-src 'unsafe-inline'",
-            ),
-        ],
-        svg,
-    )
-        .into_response()
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::net::SocketAddr;
+    use std::time::Duration;
+
     use super::*;
+    use dashmap::DashMap;
+    use serde_json::{Value, json};
     use tokio::net::TcpListener;
-    use xbot_adapter_qq::QqProtocolFactory;
-    use xbot_adapter_sandbox::SandboxProtocolFactory;
-    use xbot_app::ProtocolRegistry;
-    use xbot_infra::FileAccountRepository;
+    use xbot_adapter_qq::{QqFactory, QqLoginManager};
+    use xbot_adapter_sandbox::SandboxFactory;
+    use xbot_app::{BotOrchestrator, LifecycleCmd, ProtocolRegistry};
+    use xbot_infra::{AuthService, FileAccountRepository, LogHub};
 
     #[tokio::test]
     async fn test_xbot_multi_protocol_registry_and_onebot_pipeline() {
@@ -1477,8 +114,8 @@ mod tests {
         let pwd = bootstrap_pwd.unwrap();
 
         let registry = ProtocolRegistry::new();
-        registry.register(SandboxProtocolFactory);
-        registry.register(QqProtocolFactory::new(data_dir.clone()));
+        registry.register(SandboxFactory);
+        registry.register(QqFactory::new(data_dir.clone()));
 
         let qq_login = QqLoginManager::new(data_dir.clone());
         let repo = Arc::new(FileAccountRepository::new(data_dir, cfg_dir));
@@ -1648,9 +285,9 @@ mod tests {
         );
         assert_eq!(
             orchestrator
-                .get_bot(10000)
+                .saved_account(10000, "qq")
                 .unwrap()
-                .settings
+                .2
                 .get("signServerToken")
                 .and_then(Value::as_str),
             Some("plain_bearer_token_do_not_leak")
@@ -1743,7 +380,7 @@ mod tests {
             .unwrap();
         assert_eq!(send_res["retcode"], 0);
 
-        orchestrator.shutdown_all().await;
+        let _ = orchestrator.manage(LifecycleCmd::ShutdownAll).await;
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -1759,7 +396,7 @@ mod tests {
         let pwd = bootstrap_pwd.unwrap();
 
         let registry = ProtocolRegistry::new();
-        registry.register(SandboxProtocolFactory);
+        registry.register(SandboxFactory);
         let qq_login = QqLoginManager::new(data_dir.clone());
         let repo = Arc::new(FileAccountRepository::new(data_dir, cfg_dir));
         let orchestrator = BotOrchestrator::new(repo, registry);
@@ -1937,7 +574,7 @@ mod tests {
             .unwrap();
         assert_eq!(blocked_login.status(), StatusCode::TOO_MANY_REQUESTS);
 
-        orchestrator.shutdown_all().await;
+        let _ = orchestrator.manage(LifecycleCmd::ShutdownAll).await;
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -1961,8 +598,8 @@ mod tests {
         let pwd = bootstrap_pwd.unwrap();
 
         let registry = ProtocolRegistry::new();
-        registry.register(SandboxProtocolFactory);
-        registry.register(QqProtocolFactory::new(data_dir.clone()));
+        registry.register(SandboxFactory);
+        registry.register(QqFactory::new(data_dir.clone()));
 
         let qq_login = QqLoginManager::with_options(
             data_dir.clone(),
@@ -2050,7 +687,7 @@ mod tests {
             ]
         );
 
-        // 2. Verify must_change_password blocks mutating QQ login routes with 403 Forbidden
+        // 2. Verify must_change_password blocks mutating QQ login routes AND sensitive GET/TOTP routes with 403 Forbidden
         let blocked_qr = client
             .post(format!("{base}/api/accounts/qq/qrcode/start"))
             .header("X-XBot-Token", &token)
@@ -2059,6 +696,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(blocked_qr.status(), StatusCode::FORBIDDEN);
+
+        for blocked_get in [
+            "/api/config/10000",
+            "/api/debug/stream",
+            "/api/logs/export/trace",
+            "/api/accounts/qq/qrcode/sid_test",
+        ] {
+            let resp = client
+                .get(format!("{base}{blocked_get}"))
+                .header("X-XBot-Token", &token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "{blocked_get} must be blocked while must_change_password=true"
+            );
+        }
+        let blocked_totp_begin = client
+            .post(format!("{base}/api/auth/totp/begin"))
+            .header("X-XBot-Token", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked_totp_begin.status(), StatusCode::FORBIDDEN);
 
         // Unlock by updating initial admin password
         let chg = client
@@ -2158,19 +821,20 @@ mod tests {
         assert_eq!(missing_poll_json["success"], false);
         assert_eq!(missing_poll_json["state"], "failed");
 
-        // 4. Verify mount_authenticated_session mounts & re-mounts while preserving OneBot gateway config
+        // 4. Verify MountAuth mounts & re-mounts while preserving OneBot gateway config
         let sess1 = SandboxSession::new(600_123_456, "QQ-Initial".to_string(), 888_001);
-        sess1.connect().await.unwrap();
+        sess1.set_online(true).await.unwrap();
         let mounted = orchestrator
-            .mount_authenticated_session(
-                600_123_456,
-                "QQ-Initial".to_string(),
-                "qq".to_string(),
-                true,
-                json!({ "subProtocol": "Linux", "deviceName": "XBot-Linux" }),
-                sess1.clone(),
-            )
+            .manage(LifecycleCmd::MountAuth {
+                bot_id: 600_123_456,
+                nickname: "QQ-Initial".to_string(),
+                protocol: "qq".to_string(),
+                auto_connect: true,
+                settings: json!({ "subProtocol": "Linux", "deviceName": "XBot-Linux" }),
+                session: sess1.clone(),
+            })
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(mounted.bot_id, "600123456");
         assert_eq!(mounted.status, "online");
@@ -2224,21 +888,22 @@ mod tests {
 
         // Re-mount a refreshed session on the same bot_id and verify old session shuts down while OneBot config stays live
         let sess2 = SandboxSession::new(600_123_456, "QQ-ReloggedIn".to_string(), 888_001);
-        sess2.connect().await.unwrap();
+        sess2.set_online(true).await.unwrap();
         let remounted = orchestrator
-            .mount_authenticated_session(
-                600_123_456,
-                "QQ-ReloggedIn".to_string(),
-                "qq".to_string(),
-                true,
-                json!({ "subProtocol": "MacOs", "deviceName": "XBot-MacOs" }),
-                sess2,
-            )
+            .manage(LifecycleCmd::MountAuth {
+                bot_id: 600_123_456,
+                nickname: "QQ-ReloggedIn".to_string(),
+                protocol: "qq".to_string(),
+                auto_connect: true,
+                settings: json!({ "subProtocol": "MacOs", "deviceName": "XBot-MacOs" }),
+                session: sess2,
+            })
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(remounted.status, "online");
         assert_eq!(remounted.nickname, "QQ-ReloggedIn");
-        assert!(!sess1.is_online());
+        assert!(!sess1.state().online);
 
         let info2: Value = client
             .post(format!("{ob_base}/get_login_info"))
@@ -2277,7 +942,7 @@ mod tests {
             &[0xff, 0xd8, 0xff, 0xd9]
         );
 
-        orchestrator.shutdown_all().await;
+        let _ = orchestrator.manage(LifecycleCmd::ShutdownAll).await;
         let _ = fs::remove_dir_all(&tmp);
     }
 }

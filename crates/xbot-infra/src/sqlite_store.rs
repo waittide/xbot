@@ -6,8 +6,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use xbot_domain::{
-    AccountStorageStats, DomainError, DomainResult, MediaIndexEntry, MessageStorePort,
-    ReactionSummary, SenderSnapshot, StoredMessage,
+    AccountStorageStats, DomainError, DomainResult, MediaIndexEntry, MessageStorePort, MsgLookup,
+    ReactionSummary, SenderSnapshot, StoreQuery, StoreRead, StoreWrite, StoredMessage,
 };
 
 pub struct SqliteMessageStore {
@@ -201,9 +201,7 @@ impl SqliteMessageStore {
             event_json: serde_json::from_str(&data_str).unwrap_or(Value::Null),
         })
     }
-}
 
-impl MessageStorePort for SqliteMessageStore {
     fn save_message(&self, row: &StoredMessage) -> DomainResult<()> {
         let sender_json = serde_json::to_string(&row.sender).unwrap_or_else(|_| "{}".to_string());
         let elements_json =
@@ -497,6 +495,59 @@ impl MessageStorePort for SqliteMessageStore {
         )
         .map_err(|e| DomainError::Storage(format!("vacuum after cleanup: {e}")))?;
         Ok(())
+    }
+}
+
+impl MessageStorePort for SqliteMessageStore {
+    fn write(&self, item: StoreWrite) -> DomainResult<()> {
+        match item {
+            StoreWrite::Message(row) => self.save_message(&row),
+            StoreWrite::Media(entry) => self.save_media(&entry),
+            StoreWrite::Reaction {
+                group_id,
+                sequence,
+                emoji_id,
+                user_id,
+                is_add,
+                timestamp,
+            } => self.update_reaction(group_id, sequence, &emoji_id, user_id, is_add, timestamp),
+        }
+    }
+
+    fn find_msg(&self, lookup: MsgLookup) -> DomainResult<Option<StoredMessage>> {
+        match lookup {
+            MsgLookup::Id(id) => self.get_message(id),
+            MsgLookup::Seq {
+                is_group,
+                session_id,
+                sequence,
+            } => self.find_by_sequence(is_group, session_id, sequence),
+        }
+    }
+
+    fn read(&self, query: StoreQuery) -> DomainResult<StoreRead> {
+        match query {
+            StoreQuery::History {
+                is_group,
+                session_id,
+                count,
+                reverse,
+            } => self
+                .query_history(is_group, session_id, count, reverse)
+                .map(StoreRead::History),
+            StoreQuery::Media {
+                media_type,
+                file_key,
+            } => self.get_media(&media_type, &file_key).map(StoreRead::Media),
+            StoreQuery::Reactions { group_id, sequence } => self
+                .get_reactions(group_id, sequence)
+                .map(StoreRead::Reactions),
+            StoreQuery::Stats => Ok(StoreRead::Stats(self.storage_stats())),
+        }
+    }
+
+    fn cleanup(&self, category: &str) -> DomainResult<()> {
+        self.cleanup_category(category)
     }
 }
 

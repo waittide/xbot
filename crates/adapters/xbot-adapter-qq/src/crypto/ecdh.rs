@@ -178,6 +178,7 @@ impl EcdhProvider {
         }
     }
 
+    #[cfg(test)]
     pub fn from_packed_secret(curve: EllipticCurve, packed: &[u8]) -> Result<Self> {
         if packed.len() < 4 {
             return Err(NtqqError::Crypto(
@@ -204,6 +205,7 @@ impl EcdhProvider {
         })
     }
 
+    #[cfg(test)]
     pub fn pack_secret(&self) -> Vec<u8> {
         let (_, raw) = self.secret.to_bytes_be();
         let mut out = vec![0u8; raw.len() + 4];

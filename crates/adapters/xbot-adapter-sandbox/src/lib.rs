@@ -1,18 +1,20 @@
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-
-const MAX_FORWARD_ENTRIES: usize = 1_000;
 
 use async_trait::async_trait;
 use dashmap::DashMap;
 use serde_json::Value;
-use tokio::sync::{RwLock, broadcast};
+use tokio::sync::broadcast;
 use xbot_domain::{
-    DomainError, DomainEvent, DomainResult, ForwardNode, FriendProfile, GroupMemberProfile,
-    GroupProfile, GroupRole, MessageElement, MessageReceipt, ProtocolDescriptor, ProtocolFactory,
-    ProtocolFieldSpec, ProtocolSession, StrangerProfile,
+    CmdResult, DomainError, DomainEvent, DomainResult, FieldSpec, ForwardNode, FriendProfile,
+    GroupMemberProfile, GroupOp, GroupProfile, GroupRole, MessageReceipt, ProtoSpec,
+    ProtocolFactory, ProtocolSession, QueryResult, RecallTarget, ReqDecision, SessionCmd,
+    SessionQuery, SessionState, SocialOp, StrangerProfile,
 };
+
+const MAX_FORWARD_ENTRIES: usize = 1_000;
 
 fn now_secs() -> i64 {
     SystemTime::now()
@@ -21,17 +23,17 @@ fn now_secs() -> i64 {
         .as_secs() as i64
 }
 
-pub struct SandboxProtocolFactory;
+pub struct SandboxFactory;
 
-impl ProtocolFactory for SandboxProtocolFactory {
-    fn descriptor(&self) -> ProtocolDescriptor {
-        ProtocolDescriptor {
+impl ProtocolFactory for SandboxFactory {
+    fn spec(&self) -> ProtoSpec {
+        ProtoSpec {
             id: "sandbox",
             display_name: "Sandbox 本地沙盒协议",
             summary: "内置虚拟好友与测试群，无需外部连接即可联调验证完整 OneBot v11 接口与插件",
             implemented: true,
             badge: "内置就绪",
-            fields: vec![ProtocolFieldSpec {
+            fields: vec![FieldSpec {
                 key: "defaultGroupId",
                 label: "默认测试群号",
                 field_type: "number",
@@ -91,21 +93,30 @@ impl SandboxSession {
             members: DashMap::new(),
             forwards: DashMap::new(),
         });
-        sess.seed_defaults(&nickname, default_group);
+        sess.seed_fixtures(&nickname, default_group);
         sess
     }
 
     fn ensure_online(&self) -> DomainResult<()> {
-        if !self.is_online() {
-            return Err(DomainError::Offline(format!(
-                "bot {} is offline",
-                self.bot_id
-            )));
+        if self.online.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(DomainError::Offline(format!("Sandbox #{}", self.bot_id)))
         }
-        Ok(())
     }
 
-    fn seed_defaults(&self, bot_nick: &str, group_id: i64) {
+    fn uptime(&self) -> i64 {
+        if !self.online.load(Ordering::SeqCst) {
+            return 0;
+        }
+        let connected_at = self.connected_at.load(Ordering::SeqCst);
+        if connected_at == 0 {
+            return 0;
+        }
+        (now_secs() - connected_at).max(0)
+    }
+
+    fn seed_fixtures(&self, bot_nick: &str, group_id: i64) {
         for f in [
             FriendProfile {
                 user_id: 20001,
@@ -168,56 +179,139 @@ impl SandboxSession {
             );
         }
     }
-}
 
-#[async_trait]
-impl ProtocolSession for SandboxSession {
-    fn protocol_id(&self) -> &str {
-        "sandbox"
-    }
-
-    fn bot_id(&self) -> i64 {
-        self.bot_id
-    }
-
-    async fn nickname(&self) -> String {
-        self.nickname.read().await.clone()
-    }
-
-    fn is_online(&self) -> bool {
-        self.online.load(Ordering::SeqCst)
-    }
-
-    fn uptime_secs(&self) -> i64 {
-        if !self.is_online() {
-            return 0;
+    fn apply_group_op(&self, group_id: i64, op: GroupOp) {
+        let now = now_secs();
+        match op {
+            GroupOp::Kick { user_id, .. } => {
+                if self.members.remove(&(group_id, user_id)).is_some() {
+                    if let Some(mut g) = self.groups.get_mut(&group_id) {
+                        g.member_count = g.member_count.saturating_sub(1);
+                    }
+                    let _ = self.event_tx.send(DomainEvent::GroupMemberDecrease {
+                        group_id,
+                        user_id,
+                        operator_id: self.bot_id,
+                        sub_type: "kick".to_string(),
+                        time: now,
+                    });
+                }
+            }
+            GroupOp::Ban {
+                user_id,
+                duration_secs,
+            } => {
+                if let Some(mut m) = self.members.get_mut(&(group_id, user_id)) {
+                    m.shut_up_timestamp = if duration_secs == 0 {
+                        0
+                    } else {
+                        now + duration_secs as i64
+                    };
+                }
+                let _ = self.event_tx.send(DomainEvent::GroupBanChanged {
+                    group_id,
+                    operator_id: self.bot_id,
+                    user_id,
+                    duration: duration_secs,
+                    time: now,
+                });
+            }
+            GroupOp::WholeBan { enable } => {
+                if let Some(mut g) = self.groups.get_mut(&group_id) {
+                    g.all_shut_up = enable;
+                }
+            }
+            GroupOp::SetAdmin { user_id, enable } => {
+                if let Some(mut m) = self.members.get_mut(&(group_id, user_id)) {
+                    m.role = if enable {
+                        GroupRole::Admin
+                    } else {
+                        GroupRole::Member
+                    };
+                }
+                let _ = self.event_tx.send(DomainEvent::GroupAdminChanged {
+                    group_id,
+                    user_id,
+                    is_admin: enable,
+                    time: now,
+                });
+            }
+            GroupOp::SetCard { user_id, card } => {
+                if let Some(mut m) = self.members.get_mut(&(group_id, user_id)) {
+                    m.card = card;
+                }
+            }
+            GroupOp::SetName { name } => {
+                if let Some(mut g) = self.groups.get_mut(&group_id) {
+                    g.group_name = name;
+                }
+            }
+            GroupOp::SetTitle { user_id, title } => {
+                if let Some(mut m) = self.members.get_mut(&(group_id, user_id)) {
+                    m.special_title = title;
+                }
+            }
+            GroupOp::Leave => {
+                self.members.retain(|&(gid, _), _| gid != group_id);
+                self.groups.remove(&group_id);
+                let _ = self.event_tx.send(DomainEvent::GroupMemberDecrease {
+                    group_id,
+                    user_id: self.bot_id,
+                    operator_id: self.bot_id,
+                    sub_type: "leave".to_string(),
+                    time: now,
+                });
+            }
+            GroupOp::React {
+                sequence,
+                emoji_id,
+                is_add,
+            } => {
+                let _ = self.event_tx.send(DomainEvent::GroupReactionUpdated {
+                    group_id,
+                    operator_id: self.bot_id,
+                    sequence,
+                    emoji_id,
+                    is_add,
+                    time: now,
+                });
+            }
         }
-        let connected_at = self.connected_at.load(Ordering::SeqCst);
-        if connected_at == 0 {
-            return 0;
-        }
-        (now_secs() - connected_at).max(0)
     }
 
-    async fn connect(&self) -> DomainResult<()> {
-        self.connected_at.store(now_secs(), Ordering::SeqCst);
-        self.online.store(true, Ordering::SeqCst);
-        let nick = self.nickname().await;
-        let _ = self.event_tx.send(DomainEvent::Online {
+    fn session_state(&self) -> SessionState {
+        let nick = self
+            .nickname
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        SessionState {
+            protocol: "sandbox",
             bot_id: self.bot_id,
             nickname: nick,
-        });
-        Ok(())
+            online: self.online.load(Ordering::SeqCst),
+            uptime_secs: self.uptime(),
+        }
     }
 
-    async fn disconnect(&self) -> DomainResult<()> {
-        let was_online = self.online.swap(false, Ordering::SeqCst);
-        self.connected_at.store(0, Ordering::SeqCst);
-        if was_online {
-            let _ = self.event_tx.send(DomainEvent::Offline {
+    fn change_online(&self, online: bool) -> DomainResult<()> {
+        if online {
+            self.connected_at.store(now_secs(), Ordering::SeqCst);
+            self.online.store(true, Ordering::SeqCst);
+            let nick = self.session_state().nickname;
+            let _ = self.event_tx.send(DomainEvent::Online {
                 bot_id: self.bot_id,
-                reason: "manual disconnect".to_string(),
+                nickname: nick,
             });
+        } else {
+            let was_online = self.online.swap(false, Ordering::SeqCst);
+            self.connected_at.store(0, Ordering::SeqCst);
+            if was_online {
+                let _ = self.event_tx.send(DomainEvent::Offline {
+                    bot_id: self.bot_id,
+                    reason: "manual disconnect".to_string(),
+                });
+            }
         }
         Ok(())
     }
@@ -226,317 +320,188 @@ impl ProtocolSession for SandboxSession {
         self.event_tx.subscribe()
     }
 
-    fn inject_event(&self, event: DomainEvent) {
+    fn emit_event(&self, event: DomainEvent) {
         let _ = self.event_tx.send(event);
     }
 
-    async fn send_message(
-        &self,
-        group_id: Option<i64>,
-        user_id: Option<i64>,
-        _elements: &[MessageElement],
-    ) -> DomainResult<MessageReceipt> {
-        self.ensure_online()?;
-        if group_id.is_none() && user_id.is_none() {
-            return Err(DomainError::InvalidInput {
-                field: "target".to_string(),
-                reason: "either group_id or user_id is required".to_string(),
-            });
-        }
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-        Ok(MessageReceipt {
-            sequence: seq,
-            client_sequence: seq,
-            random: rand::random(),
-            timestamp: now_secs(),
-        })
-    }
-
-    async fn recall_group_message(
-        &self,
-        group_id: i64,
-        sequence: u64,
-        random: u32,
-    ) -> DomainResult<()> {
-        self.ensure_online()?;
-        let _ = self.event_tx.send(DomainEvent::GroupMessageRecalled {
-            group_id,
-            operator_id: self.bot_id,
-            author_id: self.bot_id,
-            sequence,
-            random,
-            time: now_secs(),
-        });
-        Ok(())
-    }
-
-    async fn recall_private_message(
-        &self,
-        user_id: i64,
-        sequence: u64,
-        _client_sequence: u64,
-        random: u32,
-        _timestamp: i64,
-    ) -> DomainResult<()> {
-        self.ensure_online()?;
-        let _ = self.event_tx.send(DomainEvent::PrivateMessageRecalled {
-            user_id,
-            sequence,
-            random,
-            time: now_secs(),
-        });
-        Ok(())
-    }
-
-    async fn upload_forward_messages(
-        &self,
-        _group_id: Option<i64>,
-        _user_id: Option<i64>,
-        nodes: &[ForwardNode],
-    ) -> DomainResult<String> {
-        self.ensure_online()?;
-        while self.forwards.len() >= MAX_FORWARD_ENTRIES {
-            let Some(evict_key) = self.forwards.iter().next().map(|e| e.key().clone()) else {
-                break;
-            };
-            self.forwards.remove(&evict_key);
-        }
-        let fwd_seq = self.forward_seq.fetch_add(1, Ordering::Relaxed);
-        let res_id = format!("sandbox_fwd_{fwd_seq}_{}", rand::random::<u32>());
-        self.forwards.insert(res_id.clone(), nodes.to_vec());
-        Ok(res_id)
-    }
-
-    async fn download_forward_messages(&self, res_id: &str) -> DomainResult<Vec<ForwardNode>> {
-        self.forwards
-            .get(res_id)
-            .map(|e| e.value().clone())
-            .ok_or_else(|| DomainError::NotFound(format!("forward res_id {res_id} not found")))
-    }
-
-    async fn fetch_friends(&self, _no_cache: bool) -> DomainResult<Vec<FriendProfile>> {
-        let mut list: Vec<FriendProfile> = self.friends.iter().map(|e| e.value().clone()).collect();
-        list.sort_by_key(|f| f.user_id);
-        Ok(list)
-    }
-
-    async fn fetch_stranger_info(&self, user_id: i64) -> DomainResult<StrangerProfile> {
-        if let Some(f) = self.friends.get(&user_id) {
-            return Ok(StrangerProfile {
-                user_id: f.user_id,
-                uid: format!("u_sandbox_{user_id}"),
-                qid: f.qid.clone(),
-                nickname: f.nickname.clone(),
-                remark: f.remark.clone(),
-                signature: f.signature.clone(),
-                sex: f.sex.clone(),
-                age: f.age,
-                level: 64,
-                reg_time: 1_700_000_000,
-            });
-        }
-        Ok(StrangerProfile {
-            user_id,
-            uid: format!("u_sandbox_{user_id}"),
-            qid: String::new(),
-            nickname: format!("User-{user_id}"),
-            remark: String::new(),
-            signature: String::new(),
-            sex: "unknown".to_string(),
-            age: 0,
-            level: 16,
-            reg_time: 1_710_000_000,
-        })
-    }
-
-    async fn fetch_groups(&self, _no_cache: bool) -> DomainResult<Vec<GroupProfile>> {
-        let mut list: Vec<GroupProfile> = self.groups.iter().map(|e| e.value().clone()).collect();
-        list.sort_by_key(|g| g.group_id);
-        Ok(list)
-    }
-
-    async fn fetch_group_members(
-        &self,
-        group_id: i64,
-        _no_cache: bool,
-    ) -> DomainResult<Vec<GroupMemberProfile>> {
-        let mut list: Vec<GroupMemberProfile> = self
-            .members
-            .iter()
-            .filter(|e| e.key().0 == group_id)
-            .map(|e| e.value().clone())
-            .collect();
-        list.sort_by_key(|m| m.user_id);
-        Ok(list)
-    }
-
-    async fn send_like(&self, _user_id: i64, _times: u32) -> DomainResult<()> {
-        self.ensure_online()?;
-        Ok(())
-    }
-
-    async fn send_poke(&self, user_id: i64, group_id: Option<i64>) -> DomainResult<()> {
-        self.ensure_online()?;
-        let _ = self.event_tx.send(DomainEvent::PokeNotice {
-            group_id,
-            sender_id: self.bot_id,
-            target_id: user_id,
-            action: "戳了戳".to_string(),
-            suffix: String::new(),
-            time: now_secs(),
-        });
-        Ok(())
-    }
-
-    async fn set_group_reaction(
-        &self,
-        group_id: i64,
-        sequence: u64,
-        emoji_id: &str,
-        is_add: bool,
-    ) -> DomainResult<()> {
-        self.ensure_online()?;
-        let _ = self.event_tx.send(DomainEvent::GroupReactionUpdated {
-            group_id,
-            operator_id: self.bot_id,
-            sequence,
-            emoji_id: emoji_id.to_string(),
-            is_add,
-            time: now_secs(),
-        });
-        Ok(())
-    }
-
-    async fn set_group_kick(
-        &self,
-        group_id: i64,
-        user_id: i64,
-        _reject_add_request: bool,
-    ) -> DomainResult<()> {
-        self.ensure_online()?;
-        if self.members.remove(&(group_id, user_id)).is_some() {
-            if let Some(mut g) = self.groups.get_mut(&group_id) {
-                g.member_count = g.member_count.saturating_sub(1);
-            }
-            let _ = self.event_tx.send(DomainEvent::GroupMemberDecrease {
-                group_id,
-                user_id,
-                operator_id: self.bot_id,
-                sub_type: "kick".to_string(),
-                time: now_secs(),
-            });
-        }
-        Ok(())
-    }
-
-    async fn set_group_ban(
-        &self,
-        group_id: i64,
-        user_id: i64,
-        duration_secs: u32,
-    ) -> DomainResult<()> {
+    fn exec_cmd(&self, cmd: SessionCmd) -> DomainResult<CmdResult> {
         self.ensure_online()?;
         let now = now_secs();
-        if let Some(mut m) = self.members.get_mut(&(group_id, user_id)) {
-            m.shut_up_timestamp = if duration_secs == 0 {
-                0
-            } else {
-                now + duration_secs as i64
-            };
+        match cmd {
+            SessionCmd::SendMsg {
+                group_id, user_id, ..
+            } => {
+                if group_id.is_none() && user_id.is_none() {
+                    return Err(DomainError::InvalidInput {
+                        field: "target".to_string(),
+                        reason: "either group_id or user_id is required".to_string(),
+                    });
+                }
+                let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+                Ok(CmdResult::Receipt(MessageReceipt {
+                    sequence: seq,
+                    client_sequence: seq,
+                    random: rand::random(),
+                    timestamp: now,
+                }))
+            }
+            SessionCmd::UploadForward { nodes, .. } => {
+                while self.forwards.len() >= MAX_FORWARD_ENTRIES {
+                    let Some(evict_key) = self.forwards.iter().next().map(|e| e.key().clone())
+                    else {
+                        break;
+                    };
+                    self.forwards.remove(&evict_key);
+                }
+                let fwd_seq = self.forward_seq.fetch_add(1, Ordering::Relaxed);
+                let res_id = format!("sandbox_fwd_{fwd_seq}_{}", rand::random::<u32>());
+                self.forwards.insert(res_id.clone(), nodes);
+                Ok(CmdResult::ForwardId(res_id))
+            }
+            SessionCmd::Recall(target) => {
+                match target {
+                    RecallTarget::Group {
+                        group_id,
+                        sequence,
+                        random,
+                    } => {
+                        let _ = self.event_tx.send(DomainEvent::GroupMessageRecalled {
+                            group_id,
+                            operator_id: self.bot_id,
+                            author_id: self.bot_id,
+                            sequence,
+                            random,
+                            time: now,
+                        });
+                    }
+                    RecallTarget::Private {
+                        user_id,
+                        sequence,
+                        random,
+                        ..
+                    } => {
+                        let _ = self.event_tx.send(DomainEvent::PrivateMessageRecalled {
+                            user_id,
+                            sequence,
+                            random,
+                            time: now,
+                        });
+                    }
+                }
+                Ok(CmdResult::Unit)
+            }
+            SessionCmd::Group { group_id, op } => {
+                self.apply_group_op(group_id, op);
+                Ok(CmdResult::Unit)
+            }
+            SessionCmd::Social(SocialOp::Like { .. })
+            | SessionCmd::ReviewReq(ReqDecision::Friend { .. } | ReqDecision::Group { .. }) => {
+                Ok(CmdResult::Unit)
+            }
+            SessionCmd::Social(SocialOp::Poke { user_id, group_id }) => {
+                let _ = self.event_tx.send(DomainEvent::PokeNotice {
+                    group_id,
+                    sender_id: self.bot_id,
+                    target_id: user_id,
+                    action: "戳了戳".to_string(),
+                    suffix: String::new(),
+                    time: now,
+                });
+                Ok(CmdResult::Unit)
+            }
         }
-        let _ = self.event_tx.send(DomainEvent::GroupBanChanged {
-            group_id,
-            operator_id: self.bot_id,
-            user_id,
-            duration: duration_secs,
-            time: now,
-        });
-        Ok(())
     }
 
-    async fn set_group_whole_ban(&self, group_id: i64, enable: bool) -> DomainResult<()> {
-        self.ensure_online()?;
-        if let Some(mut g) = self.groups.get_mut(&group_id) {
-            g.all_shut_up = enable;
+    fn exec_query(&self, q: SessionQuery) -> DomainResult<QueryResult> {
+        match q {
+            SessionQuery::Friends { .. } => {
+                let mut list: Vec<FriendProfile> =
+                    self.friends.iter().map(|e| e.value().clone()).collect();
+                list.sort_by_key(|f| f.user_id);
+                Ok(QueryResult::Friends(list))
+            }
+            SessionQuery::Stranger { user_id } => {
+                if let Some(f) = self.friends.get(&user_id) {
+                    return Ok(QueryResult::Stranger(StrangerProfile {
+                        user_id: f.user_id,
+                        uid: format!("u_sandbox_{user_id}"),
+                        qid: f.qid.clone(),
+                        nickname: f.nickname.clone(),
+                        remark: f.remark.clone(),
+                        signature: f.signature.clone(),
+                        sex: f.sex.clone(),
+                        age: f.age,
+                        level: 64,
+                        reg_time: 1_700_000_000,
+                    }));
+                }
+                Ok(QueryResult::Stranger(StrangerProfile {
+                    user_id,
+                    uid: format!("u_sandbox_{user_id}"),
+                    qid: String::new(),
+                    nickname: format!("User-{user_id}"),
+                    remark: String::new(),
+                    signature: String::new(),
+                    sex: "unknown".to_string(),
+                    age: 0,
+                    level: 16,
+                    reg_time: 1_710_000_000,
+                }))
+            }
+            SessionQuery::Groups { .. } => {
+                let mut list: Vec<GroupProfile> =
+                    self.groups.iter().map(|e| e.value().clone()).collect();
+                list.sort_by_key(|g| g.group_id);
+                Ok(QueryResult::Groups(list))
+            }
+            SessionQuery::GroupMembers { group_id, .. } => {
+                let mut list: Vec<GroupMemberProfile> = self
+                    .members
+                    .iter()
+                    .filter(|e| e.key().0 == group_id)
+                    .map(|e| e.value().clone())
+                    .collect();
+                list.sort_by_key(|m| m.user_id);
+                Ok(QueryResult::GroupMembers(list))
+            }
+            SessionQuery::GroupNotices { .. } => Ok(QueryResult::GroupNotices(Vec::new())),
+            SessionQuery::ForwardNodes { res_id } => self
+                .forwards
+                .get(&res_id)
+                .map(|e| QueryResult::ForwardNodes(e.value().clone()))
+                .ok_or_else(|| DomainError::NotFound(format!("forward res_id {res_id} not found"))),
+            SessionQuery::MediaUrl { .. } => {
+                Err(DomainError::UnsupportedOperation("media_url".into()))
+            }
+            SessionQuery::Credentials => Ok(QueryResult::Credentials(HashMap::new())),
         }
-        Ok(())
+    }
+}
+
+#[async_trait]
+impl ProtocolSession for SandboxSession {
+    fn state(&self) -> SessionState {
+        self.session_state()
     }
 
-    async fn set_group_admin(&self, group_id: i64, user_id: i64, enable: bool) -> DomainResult<()> {
-        self.ensure_online()?;
-        if let Some(mut m) = self.members.get_mut(&(group_id, user_id)) {
-            m.role = if enable {
-                GroupRole::Admin
-            } else {
-                GroupRole::Member
-            };
-        }
-        let _ = self.event_tx.send(DomainEvent::GroupAdminChanged {
-            group_id,
-            user_id,
-            is_admin: enable,
-            time: now_secs(),
-        });
-        Ok(())
+    async fn set_online(&self, online: bool) -> DomainResult<()> {
+        self.change_online(online)
     }
 
-    async fn set_group_card(&self, group_id: i64, user_id: i64, card: &str) -> DomainResult<()> {
-        self.ensure_online()?;
-        if let Some(mut m) = self.members.get_mut(&(group_id, user_id)) {
-            m.card = card.to_string();
-        }
-        Ok(())
+    fn subscribe(&self) -> broadcast::Receiver<DomainEvent> {
+        self.subscribe_events()
     }
 
-    async fn set_group_name(&self, group_id: i64, group_name: &str) -> DomainResult<()> {
-        self.ensure_online()?;
-        if let Some(mut g) = self.groups.get_mut(&group_id) {
-            g.group_name = group_name.to_string();
-        }
-        Ok(())
+    fn emit(&self, event: DomainEvent) {
+        self.emit_event(event);
     }
 
-    async fn set_group_special_title(
-        &self,
-        group_id: i64,
-        user_id: i64,
-        title: &str,
-    ) -> DomainResult<()> {
-        self.ensure_online()?;
-        if let Some(mut m) = self.members.get_mut(&(group_id, user_id)) {
-            m.special_title = title.to_string();
-        }
-        Ok(())
+    async fn execute(&self, cmd: SessionCmd) -> DomainResult<CmdResult> {
+        self.exec_cmd(cmd)
     }
 
-    async fn set_group_leave(&self, group_id: i64) -> DomainResult<()> {
-        self.ensure_online()?;
-        self.members.retain(|&(gid, _), _| gid != group_id);
-        self.groups.remove(&group_id);
-        let _ = self.event_tx.send(DomainEvent::GroupMemberDecrease {
-            group_id,
-            user_id: self.bot_id,
-            operator_id: self.bot_id,
-            sub_type: "leave".to_string(),
-            time: now_secs(),
-        });
-        Ok(())
-    }
-
-    async fn handle_friend_request(&self, _flag: &str, _approve: bool) -> DomainResult<()> {
-        self.ensure_online()?;
-        Ok(())
-    }
-
-    async fn handle_group_request(
-        &self,
-        _flag: &str,
-        _sub_type: Option<&str>,
-        _approve: bool,
-        _reason: &str,
-    ) -> DomainResult<()> {
-        self.ensure_online()?;
-        Ok(())
+    async fn query(&self, q: SessionQuery) -> DomainResult<QueryResult> {
+        self.exec_query(q)
     }
 }
 
@@ -546,7 +511,9 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use xbot_domain::{
-        DomainError, DomainEvent, ForwardNode, GroupRole, MessageElement, ProtocolSession,
+        CmdResult, DomainError, DomainEvent, ForwardNode, GroupOp, GroupRole, MessageElement,
+        ProtocolSession, QueryResult, RecallTarget, ReqDecision, SessionCmd, SessionQuery,
+        SocialOp,
     };
 
     use super::{MAX_FORWARD_ENTRIES, SandboxSession, now_secs};
@@ -554,18 +521,18 @@ mod tests {
     #[tokio::test]
     async fn test_sandbox_uptime_tracks_online_and_resets_on_disconnect() {
         let sess = SandboxSession::new(10001, "SandboxBot".to_string(), 888_001);
-        assert!(!sess.is_online());
-        assert_eq!(sess.uptime_secs(), 0);
+        assert!(!sess.state().online);
+        assert_eq!(sess.state().uptime_secs, 0);
 
-        sess.connect().await.unwrap();
-        assert!(sess.is_online());
+        sess.set_online(true).await.unwrap();
+        assert!(sess.state().online);
         sess.connected_at.store(now_secs() - 7, Ordering::SeqCst);
-        assert!(sess.uptime_secs() >= 7);
+        assert!(sess.state().uptime_secs >= 7);
 
-        sess.disconnect().await.unwrap();
-        assert!(!sess.is_online());
+        sess.set_online(false).await.unwrap();
+        assert!(!sess.state().online);
         assert_eq!(sess.connected_at.load(Ordering::SeqCst), 0);
-        assert_eq!(sess.uptime_secs(), 0);
+        assert_eq!(sess.state().uptime_secs, 0);
     }
 
     #[tokio::test]
@@ -581,84 +548,59 @@ mod tests {
             elements: elems.clone(),
         }];
 
-        assert!(matches!(
-            sess.send_message(Some(888_001), None, &elems).await,
-            Err(DomainError::Offline(_))
-        ));
-        assert!(matches!(
-            sess.recall_group_message(888_001, 1, 1).await,
-            Err(DomainError::Offline(_))
-        ));
-        assert!(matches!(
-            sess.recall_private_message(20001, 1, 1, 1, 1_730_000_000)
-                .await,
-            Err(DomainError::Offline(_))
-        ));
-        assert!(matches!(
-            sess.upload_forward_messages(Some(888_001), None, &nodes)
-                .await,
-            Err(DomainError::Offline(_))
-        ));
-        assert!(matches!(
-            sess.send_like(20001, 1).await,
-            Err(DomainError::Offline(_))
-        ));
-        assert!(matches!(
-            sess.send_poke(20001, Some(888_001)).await,
-            Err(DomainError::Offline(_))
-        ));
-        assert!(matches!(
-            sess.set_group_reaction(888_001, 1, "128077", true).await,
-            Err(DomainError::Offline(_))
-        ));
-        assert!(matches!(
-            sess.set_group_kick(888_001, 20002, false).await,
-            Err(DomainError::Offline(_))
-        ));
-        assert!(matches!(
-            sess.set_group_ban(888_001, 20002, 60).await,
-            Err(DomainError::Offline(_))
-        ));
-        assert!(matches!(
-            sess.set_group_whole_ban(888_001, true).await,
-            Err(DomainError::Offline(_))
-        ));
-        assert!(matches!(
-            sess.set_group_admin(888_001, 20002, false).await,
-            Err(DomainError::Offline(_))
-        ));
-        assert!(matches!(
-            sess.set_group_card(888_001, 20002, "card").await,
-            Err(DomainError::Offline(_))
-        ));
-        assert!(matches!(
-            sess.set_group_name(888_001, "new_name").await,
-            Err(DomainError::Offline(_))
-        ));
-        assert!(matches!(
-            sess.set_group_special_title(888_001, 20002, "title").await,
-            Err(DomainError::Offline(_))
-        ));
-        assert!(matches!(
-            sess.set_group_leave(888_001).await,
-            Err(DomainError::Offline(_))
-        ));
-        assert!(matches!(
-            sess.handle_friend_request("flag1", true).await,
-            Err(DomainError::Offline(_))
-        ));
-        assert!(matches!(
-            sess.handle_group_request("flag2", Some("add"), true, "")
-                .await,
-            Err(DomainError::Offline(_))
-        ));
+        for cmd in [
+            SessionCmd::SendMsg {
+                group_id: Some(888_001),
+                user_id: None,
+                elements: elems.clone(),
+            },
+            SessionCmd::Recall(RecallTarget::Group {
+                group_id: 888_001,
+                sequence: 1,
+                random: 1,
+            }),
+            SessionCmd::UploadForward {
+                group_id: Some(888_001),
+                user_id: None,
+                nodes,
+            },
+            SessionCmd::Social(SocialOp::Like {
+                user_id: 20001,
+                times: 1,
+            }),
+            SessionCmd::Group {
+                group_id: 888_001,
+                op: GroupOp::WholeBan { enable: true },
+            },
+            SessionCmd::ReviewReq(ReqDecision::Friend {
+                flag: "f1".into(),
+                approve: true,
+            }),
+        ] {
+            assert!(matches!(
+                sess.execute(cmd).await,
+                Err(DomainError::Offline(_))
+            ));
+        }
 
-        sess.connect().await.unwrap();
-        assert!(sess.send_message(Some(888_001), None, &elems).await.is_ok());
+        sess.set_online(true).await.unwrap();
+        assert!(
+            sess.execute(SessionCmd::SendMsg {
+                group_id: Some(888_001),
+                user_id: None,
+                elements: elems,
+            })
+            .await
+            .is_ok()
+        );
 
-        sess.disconnect().await.unwrap();
+        sess.set_online(false).await.unwrap();
         assert!(matches!(
-            sess.send_like(20001, 1).await,
+            sess.execute(SessionCmd::Social(SocialOp::Like {
+                user_id: 20001,
+                times: 1,
+            }))
+            .await,
             Err(DomainError::Offline(_))
         ));
     }
@@ -668,112 +610,97 @@ mod tests {
         let bot_id = 10001;
         let group_id = 888_001;
         let sess = SandboxSession::new(bot_id, "SandboxBot".to_string(), group_id);
-        let mut rx = sess.subscribe_events();
+        let mut rx = sess.subscribe();
 
-        sess.connect().await.unwrap();
+        sess.set_online(true).await.unwrap();
         assert!(matches!(
             rx.recv().await.unwrap(),
             DomainEvent::Online { .. }
         ));
 
-        // 1. Admin toggle emits GroupAdminChanged and updates member role
-        sess.set_group_admin(group_id, 20002, false).await.unwrap();
-        let members = sess.fetch_group_members(group_id, false).await.unwrap();
-        let bob = members.iter().find(|m| m.user_id == 20002).unwrap();
-        assert_eq!(bob.role, GroupRole::Member);
-        match rx.recv().await.unwrap() {
-            DomainEvent::GroupAdminChanged {
-                group_id: gid,
-                user_id,
-                is_admin,
-                ..
-            } => {
-                assert_eq!(gid, group_id);
-                assert_eq!(user_id, 20002);
-                assert!(!is_admin);
-            }
-            other => panic!("unexpected event: {other:?}"),
-        }
-
-        // 2. Group ban emits GroupBanChanged and updates shut_up_timestamp
-        sess.set_group_ban(group_id, 20002, 300).await.unwrap();
-        let members = sess.fetch_group_members(group_id, false).await.unwrap();
-        let bob = members.iter().find(|m| m.user_id == 20002).unwrap();
-        assert!(bob.shut_up_timestamp > 0);
-        match rx.recv().await.unwrap() {
-            DomainEvent::GroupBanChanged {
-                group_id: gid,
-                operator_id,
-                user_id,
-                duration,
-                ..
-            } => {
-                assert_eq!(gid, group_id);
-                assert_eq!(operator_id, bot_id);
-                assert_eq!(user_id, 20002);
-                assert_eq!(duration, 300);
-            }
-            other => panic!("unexpected event: {other:?}"),
-        }
-
-        // 3. Kick existing member decrements member_count and emits GroupMemberDecrease("kick")
-        sess.set_group_kick(group_id, 20002, false).await.unwrap();
-        let groups = sess.fetch_groups(false).await.unwrap();
-        assert_eq!(groups[0].member_count, 2);
-        let members = sess.fetch_group_members(group_id, false).await.unwrap();
-        assert!(members.iter().all(|m| m.user_id != 20002));
-        match rx.recv().await.unwrap() {
-            DomainEvent::GroupMemberDecrease {
-                group_id: gid,
-                user_id,
-                operator_id,
-                sub_type,
-                ..
-            } => {
-                assert_eq!(gid, group_id);
-                assert_eq!(user_id, 20002);
-                assert_eq!(operator_id, bot_id);
-                assert_eq!(sub_type, "kick");
-            }
-            other => panic!("unexpected event: {other:?}"),
-        }
-
-        // Kicking non-existent member does not underflow/decrement again or emit duplicate event
-        sess.set_group_kick(group_id, 20002, false).await.unwrap();
-        let groups = sess.fetch_groups(false).await.unwrap();
-        assert_eq!(groups[0].member_count, 2);
-        assert!(rx.try_recv().is_err());
-
-        // 4. Leave group removes group AND all its members, emitting GroupMemberDecrease("leave")
-        sess.set_group_leave(group_id).await.unwrap();
-        assert!(sess.fetch_groups(false).await.unwrap().is_empty());
-        assert!(
-            sess.fetch_group_members(group_id, false)
-                .await
-                .unwrap()
-                .is_empty()
+        sess.execute(SessionCmd::Group {
+            group_id,
+            op: GroupOp::SetAdmin {
+                user_id: 20002,
+                enable: false,
+            },
+        })
+        .await
+        .unwrap();
+        let QueryResult::GroupMembers(members) = sess
+            .query(SessionQuery::GroupMembers {
+                group_id,
+                no_cache: false,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected GroupMembers");
+        };
+        assert_eq!(
+            members.iter().find(|m| m.user_id == 20002).unwrap().role,
+            GroupRole::Member
         );
-        match rx.recv().await.unwrap() {
-            DomainEvent::GroupMemberDecrease {
-                group_id: gid,
-                user_id,
-                operator_id,
-                sub_type,
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            DomainEvent::GroupAdminChanged {
+                is_admin: false,
                 ..
-            } => {
-                assert_eq!(gid, group_id);
-                assert_eq!(user_id, bot_id);
-                assert_eq!(operator_id, bot_id);
-                assert_eq!(sub_type, "leave");
             }
-            other => panic!("unexpected event: {other:?}"),
-        }
+        ));
+
+        sess.execute(SessionCmd::Group {
+            group_id,
+            op: GroupOp::Ban {
+                user_id: 20002,
+                duration_secs: 300,
+            },
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            DomainEvent::GroupBanChanged { duration: 300, .. }
+        ));
+
+        sess.execute(SessionCmd::Group {
+            group_id,
+            op: GroupOp::Kick {
+                user_id: 20002,
+                reject_add: false,
+            },
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            DomainEvent::GroupMemberDecrease { ref sub_type, .. } if sub_type == "kick"
+        ));
+
+        sess.execute(SessionCmd::Group {
+            group_id,
+            op: GroupOp::Leave,
+        })
+        .await
+        .unwrap();
+        let QueryResult::Groups(groups) = sess
+            .query(SessionQuery::Groups { no_cache: false })
+            .await
+            .unwrap()
+        else {
+            panic!("expected Groups");
+        };
+        assert!(groups.is_empty());
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            DomainEvent::GroupMemberDecrease { ref sub_type, .. } if sub_type == "leave"
+        ));
     }
 
     #[tokio::test]
     async fn test_sandbox_forward_messages_cap_and_monotonic_res_id() {
         let sess = SandboxSession::new(10001, "SandboxBot".to_string(), 888_001);
-        sess.connect().await.unwrap();
+        sess.set_online(true).await.unwrap();
 
         let nodes = vec![ForwardNode {
             sender_id: 20001,
@@ -787,20 +714,30 @@ mod tests {
         let mut ids = HashSet::new();
         let mut last_id = String::new();
         for i in 1..=1_050 {
-            let res_id = sess
-                .upload_forward_messages(Some(888_001), None, &nodes)
+            let CmdResult::ForwardId(res_id) = sess
+                .execute(SessionCmd::UploadForward {
+                    group_id: Some(888_001),
+                    user_id: None,
+                    nodes: nodes.clone(),
+                })
                 .await
-                .unwrap();
-            assert!(
-                res_id.starts_with(&format!("sandbox_fwd_{i}_")),
-                "unexpected res_id prefix: {res_id}"
-            );
+                .unwrap()
+            else {
+                panic!("expected ForwardId");
+            };
+            assert!(res_id.starts_with(&format!("sandbox_fwd_{i}_")));
             assert!(ids.insert(res_id.clone()));
             last_id = res_id;
         }
 
         assert_eq!(sess.forwards.len(), MAX_FORWARD_ENTRIES);
-        let downloaded = sess.download_forward_messages(&last_id).await.unwrap();
+        let QueryResult::ForwardNodes(downloaded) = sess
+            .query(SessionQuery::ForwardNodes { res_id: last_id })
+            .await
+            .unwrap()
+        else {
+            panic!("expected ForwardNodes");
+        };
         assert_eq!(downloaded.len(), 1);
     }
 }

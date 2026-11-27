@@ -1,3 +1,5 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 
@@ -14,7 +16,7 @@ impl MessageId {
         timestamp: i64,
     ) -> Self {
         let mut hasher = Sha1::new();
-        hasher.update([if is_group { 1u8 } else { 0u8 }]);
+        hasher.update([u8::from(is_group)]);
         hasher.update(session_id.to_be_bytes());
         hasher.update(sequence.to_be_bytes());
         hasher.update(random.to_be_bytes());
@@ -24,10 +26,6 @@ impl MessageId {
         let digest = hasher.finalize();
         let raw = i32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
         Self(if raw == 0 { 1 } else { raw })
-    }
-
-    pub fn get(self) -> i32 {
-        self.0
     }
 }
 
@@ -40,13 +38,19 @@ pub enum GroupRole {
     Member,
 }
 
-impl GroupRole {
-    pub fn as_str(self) -> &'static str {
+impl AsRef<str> for GroupRole {
+    fn as_ref(&self) -> &str {
         match self {
             Self::Owner => "owner",
             Self::Admin => "admin",
             Self::Member => "member",
         }
+    }
+}
+
+impl fmt::Display for GroupRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_ref())
     }
 }
 
@@ -99,6 +103,8 @@ pub enum MessageElement {
     Poke {
         poke_type: i32,
         poke_id: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_id: Option<i64>,
     },
     Dice {
         value: u8,
@@ -145,7 +151,7 @@ mod tests {
         let b = MessageId::compute(true, 888_001, 42, 999, 1_730_000_000);
         let c = MessageId::compute(false, 888_001, 42, 999, 1_730_000_000);
         assert_eq!(a, b);
-        assert_ne!(a.get(), 0);
+        assert_ne!(a.0, 0);
         assert_ne!(a, c);
     }
 }

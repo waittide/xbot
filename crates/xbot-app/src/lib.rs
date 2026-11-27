@@ -1,7 +1,8 @@
-pub mod orchestrator;
-pub mod registry;
+mod orchestrator;
+mod registry;
 
 pub use orchestrator::{
-    AccountSummary, BotOrchestrator, ConnectionSummary, CreateAccountCommand, ManagedBot,
+    AccountStorageRow, AccountSummary, BotOrchestrator, ConnectionSummary, CreateAccountCommand,
+    GatewayOp, GatewayOut, HubSnapshot, LifecycleCmd, StorageOp,
 };
 pub use registry::ProtocolRegistry;

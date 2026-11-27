@@ -7,8 +7,7 @@ use crate::app_info::{BotAppInfo, Protocols};
 use crate::binary::{BinaryReader, BinaryWriter, Prefix};
 use crate::crypto::zlib::z_decompress;
 use crate::error::Result;
-use crate::keystore::BotKeystore;
-use crate::sign::SsoSecureInfo;
+use crate::proto::login::SsoSecureInfo;
 
 #[derive(Clone, PartialEq, Message)]
 pub struct SsoReserveFields {
@@ -22,8 +21,8 @@ pub struct SsoReserveFields {
     pub locale_id: Option<u32>,
     #[prost(string, optional, tag = "12")]
     pub qimei: Option<String>,
-    #[prost(bytes = "vec", optional, tag = "13")]
-    pub env: Option<Vec<u8>>,
+    #[prost(string, optional, tag = "13")]
+    pub env: Option<String>,
     #[prost(uint32, optional, tag = "14")]
     pub new_conn_flag: Option<u32>,
     #[prost(string, optional, tag = "15")]
@@ -65,6 +64,14 @@ pub struct SsoPacket {
     pub data: Vec<u8>,
 }
 
+pub struct SsoAuth<'a> {
+    pub protocol: Protocols,
+    pub uid: &'a str,
+    pub qimei: &'a str,
+    pub guid: &'a [u8],
+    pub a2: &'a [u8],
+}
+
 fn generate_trace_parent() -> String {
     let mut rng = rand::thread_rng();
     let mut trace_id = [0u8; 16];
@@ -76,22 +83,15 @@ fn generate_trace_parent() -> String {
 
 fn build_reserve_bytes(
     protocol: Protocols,
-    keystore: &BotKeystore,
+    uid: &str,
+    qimei: &str,
     sec_info: Option<SsoSecureInfo>,
 ) -> Vec<u8> {
     let is_android = !protocol.is_pc();
     let reserve = SsoReserveFields {
         trace_parent: Some(generate_trace_parent()),
-        uid: if keystore.uid.is_empty() {
-            None
-        } else {
-            Some(keystore.uid.clone())
-        },
-        qimei: if keystore.qimei.is_empty() {
-            None
-        } else {
-            Some(keystore.qimei.clone())
-        },
+        uid: (!uid.is_empty()).then(|| uid.to_string()),
+        qimei: (!qimei.is_empty()).then(|| qimei.to_string()),
         msg_type: if is_android { Some(32) } else { None },
         nt_core_version: if is_android { Some(100) } else { None },
         sec_info,
@@ -115,16 +115,15 @@ fn build_reserve_bytes(
 }
 
 pub fn build_sso_protocol12(
-    protocol: Protocols,
+    auth: &SsoAuth<'_>,
     app_info: &BotAppInfo,
-    keystore: &BotKeystore,
     sequence: i32,
     command: &str,
     body: &[u8],
     sec_info: Option<SsoSecureInfo>,
 ) -> Vec<u8> {
-    let reserve_bytes = build_reserve_bytes(protocol, keystore, sec_info);
-    let guid_hex = hex::encode(&keystore.guid);
+    let reserve_bytes = build_reserve_bytes(auth.protocol, auth.uid, auth.qimei, sec_info);
+    let guid_hex = hex::encode(auth.guid);
 
     let mut w = BinaryWriter::with_capacity(body.len() + 256);
     w.enter_barrier_u32();
@@ -132,7 +131,7 @@ pub fn build_sso_protocol12(
     w.write_i32(app_info.sub_app_id);
     w.write_i32(2052);
     w.write_bytes(&[0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    w.write_bytes_with_prefix(&keystore.sigs.a2, Prefix::U32WithPrefix);
+    w.write_bytes_with_prefix(auth.a2, Prefix::U32WithPrefix);
     w.write_str_with_prefix(command, Prefix::U32WithPrefix);
     w.write_bytes_with_prefix(&[], Prefix::U32WithPrefix);
     w.write_str_with_prefix(&guid_hex, Prefix::U32WithPrefix);
@@ -147,11 +146,12 @@ pub fn build_sso_protocol12(
 
 pub fn build_sso_protocol13(
     protocol: Protocols,
-    keystore: &BotKeystore,
+    uid: &str,
+    qimei: &str,
     command: &str,
     body: &[u8],
 ) -> Vec<u8> {
-    let reserve_bytes = build_reserve_bytes(protocol, keystore, None);
+    let reserve_bytes = build_reserve_bytes(protocol, uid, qimei, None);
     let mut w = BinaryWriter::with_capacity(body.len() + 128);
     w.enter_barrier_u32();
     w.write_str_with_prefix(command, Prefix::U32WithPrefix);

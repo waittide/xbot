@@ -11,25 +11,25 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
-use crate::adapters::now_unix_ms;
-use crate::adapters::ws_server::process_ws_api_text;
+use super::util::now_unix_ms;
 use crate::config::WsClientConfig;
 use crate::converter::{make_heartbeat_event, make_lifecycle_event, shape_event_for_adapter};
-use crate::runtime::OneBotRuntime;
-use crate::types::{AdapterRuntimeStatus, ApiResponse, RETCODE_BAD_REQUEST};
+use crate::engine::Engine;
+use crate::types::{AdapterStatus, ApiResponse, RETCODE_BAD_REQUEST};
 
 const MAX_CONCURRENT_WS_API_TASKS: usize = 64;
 
-pub fn spawn_ws_client_worker(
-    runtime: Arc<OneBotRuntime>,
+pub fn spawn_ws_client(
+    engine: Arc<Engine>,
     cfg: WsClientConfig,
-    statuses: Arc<DashMap<String, AdapterRuntimeStatus>>,
+    statuses: Arc<DashMap<String, AdapterStatus>>,
     mut shutdown: broadcast::Receiver<()>,
+    tasks: &mut JoinSet<()>,
 ) {
     let key = format!("wsClients:{}", cfg.name);
     statuses.insert(
         key.clone(),
-        AdapterRuntimeStatus {
+        AdapterStatus {
             name: cfg.name.clone(),
             kind: "wsClients".to_string(),
             status: "warn".to_string(),
@@ -39,16 +39,16 @@ pub fn spawn_ws_client_worker(
         },
     );
 
-    tokio::spawn(async move {
+    tasks.spawn(async move {
         let retry_delay = Duration::from_millis(cfg.reconnect_interval_ms.max(1_000));
         loop {
-            let self_id = runtime.session.bot_id();
+            let sess = engine.state();
             let mut req = match cfg.url.as_str().into_client_request() {
                 Ok(r) => r,
                 Err(e) => {
                     statuses.insert(
                         key.clone(),
-                        AdapterRuntimeStatus {
+                        AdapterStatus {
                             name: cfg.name.clone(),
                             kind: "wsClients".to_string(),
                             status: "down".to_string(),
@@ -63,7 +63,7 @@ pub fn spawn_ws_client_worker(
 
             let headers = req.headers_mut();
             headers.insert("User-Agent", HeaderValue::from_static("OneBot/11"));
-            if let Ok(hv) = HeaderValue::from_str(&self_id.to_string()) {
+            if let Ok(hv) = HeaderValue::from_str(&sess.bot_id.to_string()) {
                 headers.insert("X-Self-ID", hv);
             }
             headers.insert(
@@ -89,7 +89,7 @@ pub fn spawn_ws_client_worker(
                 Ok((ws_stream, _)) => {
                     statuses.insert(
                         key.clone(),
-                        AdapterRuntimeStatus {
+                        AdapterStatus {
                             name: cfg.name.clone(),
                             kind: "wsClients".to_string(),
                             status: "ok".to_string(),
@@ -103,27 +103,27 @@ pub fn spawn_ws_client_worker(
                     let (out_tx, mut out_rx) = mpsc::channel::<WsMessage>(256);
 
                     if cfg.role.pushes_events() {
-                        let online = runtime.session.is_online();
+                        let cur = engine.state();
                         for ev in [
-                            make_lifecycle_event(self_id, "connect", online),
-                            make_lifecycle_event(self_id, "enable", online),
-                            make_heartbeat_event(self_id, online, 30_000),
+                            make_lifecycle_event(cur.bot_id, "connect", cur.online),
+                            make_lifecycle_event(cur.bot_id, "enable", cur.online),
+                            make_heartbeat_event(cur.bot_id, cur.online, 30_000),
                         ] {
                             let _ = out_tx.send(WsMessage::Text(ev.to_string().into())).await;
                         }
                     }
 
-                    let mut event_rx = runtime.subscribe_events();
+                    let mut event_rx = engine.subscribe_events();
                     let fmt = cfg.message_format;
                     let report_self = cfg.report_self_message;
                     let role = cfg.role;
                     let out_ev = out_tx.clone();
                     let ev_task = tokio::spawn(async move {
-                        let mut ping_ticker = tokio::time::interval(Duration::from_secs(30));
-                        ping_ticker.tick().await;
+                        let mut ping = tokio::time::interval(Duration::from_secs(30));
+                        ping.tick().await;
                         loop {
                             tokio::select! {
-                                _ = ping_ticker.tick() => {
+                                _ = ping.tick() => {
                                     if out_ev.send(WsMessage::Ping(Vec::new().into())).await.is_err() {
                                         break;
                                     }
@@ -207,11 +207,11 @@ pub fn spawn_ws_client_worker(
                                     },
                                 };
 
-                                let rt = Arc::clone(&runtime);
+                                let eng = Arc::clone(&engine);
                                 let reply_tx = out_tx.clone();
                                 api_tasks.spawn(async move {
                                     let _permit = permit;
-                                    let resp = process_ws_api_text(&rt, &raw_text).await;
+                                    let resp = eng.invoke_json(&raw_text).await;
                                     if let Ok(s) = serde_json::to_string(&resp) {
                                         let _ = reply_tx.send(WsMessage::Text(s.into())).await;
                                     }
@@ -231,7 +231,7 @@ pub fn spawn_ws_client_worker(
                     }
                     statuses.insert(
                         key.clone(),
-                        AdapterRuntimeStatus {
+                        AdapterStatus {
                             name: cfg.name.clone(),
                             kind: "wsClients".to_string(),
                             status: "warn".to_string(),
@@ -244,7 +244,7 @@ pub fn spawn_ws_client_worker(
                 Err(e) => {
                     statuses.insert(
                         key.clone(),
-                        AdapterRuntimeStatus {
+                        AdapterStatus {
                             name: cfg.name.clone(),
                             kind: "wsClients".to_string(),
                             status: "down".to_string(),

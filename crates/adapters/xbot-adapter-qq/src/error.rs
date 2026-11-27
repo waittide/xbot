@@ -56,7 +56,23 @@ pub enum NtqqError {
 impl From<NtqqError> for DomainError {
     fn from(err: NtqqError) -> Self {
         match err {
-            NtqqError::Closed(msg) => DomainError::Offline(msg),
+            NtqqError::Auth(msg) => DomainError::Protocol(msg),
+            NtqqError::Sso {
+                code,
+                command,
+                extra,
+            } => DomainError::Protocol(format!("QQ SSO `{command}` 返回错误 ({code}): {extra}")),
+            NtqqError::Oidb {
+                command,
+                service,
+                result,
+                message,
+            } => DomainError::Protocol(format!(
+                "QQ OIDB 0x{command:x}_{service} 错误 ({result}): {message}"
+            )),
+            NtqqError::Timeout(op) => DomainError::Protocol(format!("QQ 协议请求超时: {op}")),
+            NtqqError::Closed(msg) => DomainError::Offline(format!("QQ 连接已关闭: {msg}")),
+            NtqqError::Io(e) => DomainError::Storage(e.to_string()),
             other => DomainError::Protocol(other.to_string()),
         }
     }

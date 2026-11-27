@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use rand::RngCore;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::crypto::ecdh::{EcdhProvider, EllipticCurve};
+use crate::crypto::hash::gtk_csrf;
 use crate::error::{NtqqError, Result};
 
 mod hex_bytes {
@@ -31,14 +31,14 @@ mod hex_bytes {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct BotInfo {
+pub(crate) struct BotInfo {
     pub age: u8,
     pub gender: u8,
     pub name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WLoginSigs {
+pub(crate) struct WLoginSigs {
     #[serde(with = "hex_bytes", default)]
     pub a2: Vec<u8>,
     #[serde(with = "hex_bytes", default)]
@@ -108,57 +108,57 @@ impl Default for WLoginSigs {
 }
 
 #[derive(Debug, Clone)]
-pub struct EphemeralSessionState {
+pub(crate) struct HandshakeState {
     pub prime256v1: EcdhProvider,
     pub secp192k1: EcdhProvider,
     pub qr_sig: Option<Vec<u8>>,
-    pub tlv104: Option<Vec<u8>>,
-    pub tlv174: Option<Vec<u8>>,
-    pub tlv547: Option<Vec<u8>>,
     pub cookie: Option<String>,
     pub key_exchange_session: Option<(Vec<u8>, Vec<u8>)>,
 }
 
-impl Default for EphemeralSessionState {
+impl Default for HandshakeState {
     fn default() -> Self {
         Self {
             prime256v1: EcdhProvider::new(EllipticCurve::prime256v1()),
             secp192k1: EcdhProvider::new(EllipticCurve::secp192k1()),
             qr_sig: None,
-            tlv104: None,
-            tlv174: None,
-            tlv547: None,
             cookie: None,
             key_exchange_session: None,
         }
     }
 }
 
-/// Persisted NTQQ session keystore (`<data_dir>/<bot_id>/keystore.json`).
+/// Persisted NTQQ session vault (`<data_dir>/<bot_id>/keystore.json`).
 /// Never stores plaintext passwords on disk or in memory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotKeystore {
-    pub uin: i64,
+    pub(crate) uin: i64,
     #[serde(default)]
-    pub uid: String,
+    pub(crate) uid: String,
     #[serde(default)]
-    pub info: Option<BotInfo>,
+    pub(crate) info: Option<BotInfo>,
     #[serde(with = "hex_bytes", default)]
-    pub guid: Vec<u8>,
+    pub(crate) guid: Vec<u8>,
     #[serde(default)]
-    pub android_id: String,
+    pub(crate) android_id: String,
     #[serde(default)]
-    pub qimei: String,
+    pub(crate) qimei: String,
     #[serde(default)]
-    pub device_name: String,
+    pub(crate) device_name: String,
     #[serde(default)]
-    pub sigs: WLoginSigs,
+    pub(crate) sigs: WLoginSigs,
     #[serde(skip, default)]
-    pub state: EphemeralSessionState,
+    pub(crate) state: HandshakeState,
+}
+
+impl Default for BotKeystore {
+    fn default() -> Self {
+        Self::new_random()
+    }
 }
 
 impl BotKeystore {
-    pub fn new_random() -> Self {
+    pub(crate) fn new_random() -> Self {
         let mut rng = rand::thread_rng();
         let mut guid = vec![0u8; 16];
         let mut android_bytes = [0u8; 8];
@@ -175,11 +175,11 @@ impl BotKeystore {
             qimei: String::new(),
             device_name: format!("XBot-Linux-{suffix:06X}"),
             sigs: WLoginSigs::default(),
-            state: EphemeralSessionState::default(),
+            state: HandshakeState::default(),
         }
     }
 
-    pub fn with_device_name(device_name: Option<&str>) -> Self {
+    pub(crate) fn with_device_name(device_name: Option<&str>) -> Self {
         let mut ks = Self::new_random();
         if let Some(name) = device_name.map(str::trim).filter(|s| !s.is_empty()) {
             ks.device_name = name.to_string();
@@ -187,11 +187,11 @@ impl BotKeystore {
         ks
     }
 
-    pub fn keystore_path(data_dir: &Path, bot_id: i64) -> PathBuf {
+    pub(crate) fn keystore_path(data_dir: &Path, bot_id: i64) -> PathBuf {
         data_dir.join(bot_id.to_string()).join("keystore.json")
     }
 
-    pub fn load_from_dir(data_dir: &Path, bot_id: i64) -> Result<Option<Self>> {
+    pub(crate) fn load_from_dir(data_dir: &Path, bot_id: i64) -> Result<Option<Self>> {
         let path = Self::keystore_path(data_dir, bot_id);
         if !path.exists() {
             return Ok(None);
@@ -217,52 +217,39 @@ impl BotKeystore {
         Ok(Some(ks))
     }
 
-    /// Atomically persists `BotKeystore` to `<data_dir>/<bot_id>/keystore.json`.
-    pub fn save_to_dir(&self, data_dir: &Path, bot_id: i64) -> Result<()> {
-        let path = Self::keystore_path(data_dir, bot_id);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let serialized = serde_json::to_vec_pretty(self)
-            .map_err(|e| NtqqError::Other(format!("failed to serialize keystore: {e}")))?;
-
-        let tmp_name = format!("keystore.json.tmp.{}", rand::random::<u64>());
-        let tmp_path = path.with_file_name(tmp_name);
-
-        {
-            let mut file = fs::File::create(&tmp_path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-            }
-            file.write_all(&serialized)?;
-            file.sync_all()?;
-        }
-
-        if let Err(e) = fs::rename(&tmp_path, &path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(NtqqError::Io(e));
-        }
-        Ok(())
+    pub(crate) fn clear_session(&mut self) {
+        self.sigs = WLoginSigs::default();
+        self.state = HandshakeState::default();
     }
 
-    pub fn has_d2_session(&self) -> bool {
+    pub(crate) fn has_d2_session(&self) -> bool {
         !self.sigs.d2.is_empty() && !self.sigs.a2.is_empty() && self.uin > 0
     }
 
-    pub fn has_easy_login_token(&self) -> bool {
+    pub(crate) fn has_easy_login_token(&self) -> bool {
         !self.sigs.a1.is_empty() && self.uin > 0
     }
 
-    pub fn clear_session(&mut self) {
-        self.sigs = WLoginSigs::default();
-        self.state = EphemeralSessionState::default();
-    }
-}
+    pub(crate) fn build_web_credentials(&self) -> HashMap<String, String> {
+        let uin = self.uin;
+        let skey = String::from_utf8_lossy(&self.sigs.skey).into_owned();
+        let pskey = self
+            .sigs
+            .pskey
+            .get("qun.qq.com")
+            .or_else(|| self.sigs.pskey.values().next())
+            .cloned()
+            .unwrap_or_default();
+        let bkn = gtk_csrf(&skey);
+        let cookies = if pskey.is_empty() {
+            format!("uin=o{uin}; skey={skey}")
+        } else {
+            format!("uin=o{uin}; skey={skey}; p_uin=o{uin}; p_skey={pskey}")
+        };
 
-impl Default for BotKeystore {
-    fn default() -> Self {
-        Self::new_random()
+        let mut map = HashMap::with_capacity(2);
+        map.insert("cookies".to_string(), cookies);
+        map.insert("csrf_token".to_string(), bkn.to_string());
+        map
     }
 }

@@ -8,12 +8,11 @@ use sha1::Sha1;
 use tokio::sync::{Semaphore, broadcast};
 use tokio::task::JoinSet;
 
-use crate::actions::execute_quick_operation;
-use crate::adapters::now_unix_ms;
+use super::util::now_unix_ms;
 use crate::config::HttpClientConfig;
 use crate::converter::shape_event_for_adapter;
-use crate::runtime::OneBotRuntime;
-use crate::types::AdapterRuntimeStatus;
+use crate::engine::Engine;
+use crate::types::AdapterStatus;
 
 type HmacSha1 = Hmac<Sha1>;
 
@@ -47,16 +46,17 @@ async fn read_bounded_body(mut resp: reqwest::Response, max_bytes: usize) -> Opt
     }
 }
 
-pub fn spawn_http_post_worker(
-    runtime: Arc<OneBotRuntime>,
+pub fn spawn_http_post(
+    engine: Arc<Engine>,
     cfg: HttpClientConfig,
-    statuses: Arc<DashMap<String, AdapterRuntimeStatus>>,
+    statuses: Arc<DashMap<String, AdapterStatus>>,
     mut shutdown: broadcast::Receiver<()>,
+    outer_tasks: &mut JoinSet<()>,
 ) {
     let key = format!("httpClients:{}", cfg.name);
     statuses.insert(
         key.clone(),
-        AdapterRuntimeStatus {
+        AdapterStatus {
             name: cfg.name.clone(),
             kind: "httpClients".to_string(),
             status: "ok".to_string(),
@@ -70,9 +70,9 @@ pub fn spawn_http_post_worker(
         .timeout(Duration::from_millis(cfg.timeout_ms.max(500)))
         .build()
         .unwrap_or_default();
-    let mut event_rx = runtime.subscribe_events();
+    let mut event_rx = engine.subscribe_events();
 
-    tokio::spawn(async move {
+    outer_tasks.spawn(async move {
         let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_WEBHOOKS));
         let mut tasks = JoinSet::new();
 
@@ -102,12 +102,12 @@ pub fn spawn_http_post_worker(
                     let cfg = cfg.clone();
                     let statuses = Arc::clone(&statuses);
                     let key = key.clone();
-                    let runtime = Arc::clone(&runtime);
+                    let eng = Arc::clone(&engine);
 
                     tasks.spawn(async move {
                         let _permit = permit;
                         let body_bytes = shaped.to_string().into_bytes();
-                        let self_id = runtime.session.bot_id();
+                        let self_id = eng.state().bot_id;
 
                         let mut req = client
                             .post(&cfg.url)
@@ -124,7 +124,7 @@ pub fn spawn_http_post_worker(
                             Ok(resp) if resp.status().is_success() => {
                                 statuses.insert(
                                     key,
-                                    AdapterRuntimeStatus {
+                                    AdapterStatus {
                                         name: cfg.name,
                                         kind: "httpClients".to_string(),
                                         status: "ok".to_string(),
@@ -141,10 +141,7 @@ pub fn spawn_http_post_worker(
                                     if trimmed.starts_with('{')
                                         && let Ok(op_json) = serde_json::from_str::<Value>(trimmed)
                                     {
-                                        let exec_ctx = runtime.exec_context();
-                                        let _ =
-                                            execute_quick_operation(&exec_ctx, &shaped, &op_json)
-                                                .await;
+                                        let _ = eng.quick_op(&shaped, &op_json).await;
                                     }
                                 }
                             }
@@ -152,7 +149,7 @@ pub fn spawn_http_post_worker(
                                 let err_msg = format!("HTTP {}", resp.status());
                                 statuses.insert(
                                     key,
-                                    AdapterRuntimeStatus {
+                                    AdapterStatus {
                                         name: cfg.name,
                                         kind: "httpClients".to_string(),
                                         status: "warn".to_string(),
@@ -165,7 +162,7 @@ pub fn spawn_http_post_worker(
                             Err(e) => {
                                 statuses.insert(
                                     key,
-                                    AdapterRuntimeStatus {
+                                    AdapterStatus {
                                         name: cfg.name,
                                         kind: "httpClients".to_string(),
                                         status: "down".to_string(),

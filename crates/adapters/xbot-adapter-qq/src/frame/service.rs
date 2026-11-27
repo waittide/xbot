@@ -20,14 +20,6 @@ pub enum EncryptType {
 const EMPTY_KEY: [u8; 16] = [0u8; 16];
 const MAX_FRAME_SIZE: usize = 64 * 1024 * 1024;
 
-#[derive(Debug, Clone)]
-pub struct InboundServiceFrame {
-    pub protocol: i32,
-    pub encrypt_type: u8,
-    pub uin: String,
-    pub sso_payload: Vec<u8>,
-}
-
 pub fn build_service_protocol12(
     encrypt_type: EncryptType,
     uin: i64,
@@ -84,7 +76,7 @@ pub fn build_service_protocol13(
     Ok(w.into_vec())
 }
 
-pub fn parse_service_frame(frame: &[u8], d2_key: &[u8]) -> Result<InboundServiceFrame> {
+pub fn parse_service_frame(frame: &[u8], d2_key: &[u8]) -> Result<Vec<u8>> {
     if frame.len() < 14 || frame.len() > MAX_FRAME_SIZE {
         return Err(NtqqError::Packet(format!(
             "invalid outer service frame length: {}",
@@ -101,10 +93,10 @@ pub fn parse_service_frame(frame: &[u8], d2_key: &[u8]) -> Result<InboundService
         )));
     }
 
-    let protocol = r.read_i32()?;
+    let _protocol = r.read_i32()?;
     let encrypt_type = r.read_u8()?;
     let _dummy = r.read_u8()?;
-    let uin = r.read_str_with_prefix(Prefix::U32WithPrefix)?;
+    let _uin = r.read_str_with_prefix(Prefix::U32WithPrefix)?;
     let encrypted_sso = r.remaining_slice();
 
     let sso_payload = match encrypt_type {
@@ -118,10 +110,5 @@ pub fn parse_service_frame(frame: &[u8], d2_key: &[u8]) -> Result<InboundService
         }
     };
 
-    Ok(InboundServiceFrame {
-        protocol,
-        encrypt_type,
-        uin,
-        sso_payload,
-    })
+    Ok(sso_payload)
 }

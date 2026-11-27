@@ -276,8 +276,8 @@ pub struct FetchGroupMembersResponseMember {
 pub struct FetchGroupMembersResponseId {
     #[prost(string, tag = "2")]
     pub uid: String,
-    #[prost(uint32, tag = "4")]
-    pub uin: u32,
+    #[prost(uint64, tag = "4")]
+    pub uin: u64,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -309,14 +309,6 @@ pub struct FetchStrangerByUinReq {
 }
 
 #[derive(Clone, PartialEq, Message)]
-pub struct FetchStrangerByUidReq {
-    #[prost(string, tag = "1")]
-    pub uid: String,
-    #[prost(message, repeated, tag = "3")]
-    pub keys: Vec<StrangerKey>,
-}
-
-#[derive(Clone, PartialEq, Message)]
 pub struct FetchStrangerResponse {
     #[prost(message, optional, tag = "1")]
     pub body: Option<FetchStrangerBody>,
@@ -326,8 +318,8 @@ pub struct FetchStrangerResponse {
 pub struct FetchStrangerBody {
     #[prost(message, optional, tag = "2")]
     pub properties: Option<StrangerProperties>,
-    #[prost(uint32, tag = "3")]
-    pub uin: u32,
+    #[prost(uint64, tag = "3")]
+    pub uin: u64,
 }
 
 #[derive(Clone, PartialEq, Message)]

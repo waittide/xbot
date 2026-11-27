@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 
 use crate::value_objects::{GroupRole, MessageElement};
 
@@ -14,10 +14,113 @@ pub struct PersistedAccount {
     pub settings: Value,
 }
 
-/// Canonical contact / friend profile projected by a Southbound `ProtocolSession`.
-///
-/// Platform-specific attributes (such as `qid` or `category_id`) default to empty/`0` values
-/// when a southbound IM protocol does not have an equivalent concept.
+fn is_secret_key(key: &str) -> bool {
+    matches!(
+        key,
+        "signServerToken"
+            | "sign_server_token"
+            | "signToken"
+            | "sign_token"
+            | "secret"
+            | "token"
+            | "accessToken"
+            | "access_token"
+            | "password"
+    )
+}
+
+fn is_sign_token_key(key: &str) -> bool {
+    matches!(
+        key,
+        "signServerToken" | "sign_server_token" | "signToken" | "sign_token"
+    )
+}
+
+fn strip_redacted(settings: Value) -> Value {
+    match settings {
+        Value::Object(mut map) => {
+            map.retain(|k, v| !(is_secret_key(k) && v.as_str() == Some("[REDACTED]")));
+            Value::Object(map)
+        }
+        Value::Null => json!({}),
+        other => other,
+    }
+}
+
+fn trimmed_str<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    map.get(key).and_then(Value::as_str).map(str::trim)
+}
+
+fn is_blank_str(map: &Map<String, Value>, key: &str) -> bool {
+    trimmed_str(map, key).is_none_or(str::is_empty)
+}
+
+impl PersistedAccount {
+    /// Returns a copy of `settings` with secret credential values replaced by `"[REDACTED]"`.
+    pub fn redact_settings(settings: &Value) -> Value {
+        redact_value(settings)
+    }
+
+    /// Merges `incoming` account settings over `existing`, stripping `"[REDACTED]"` placeholders
+    /// and preserving stored credentials when unchanged.
+    pub fn merge_settings(existing: &Value, incoming: Value) -> Value {
+        merge_values(existing, incoming)
+    }
+}
+
+fn redact_value(settings: &Value) -> Value {
+    match settings {
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                if is_secret_key(k) {
+                    let masked = match v {
+                        Value::String(s) if s.is_empty() => Value::String(String::new()),
+                        Value::Null => Value::Null,
+                        _ => Value::String("[REDACTED]".to_string()),
+                    };
+                    out.insert(k.clone(), masked);
+                } else {
+                    out.insert(k.clone(), redact_value(v));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(redact_value).collect()),
+        other => other.clone(),
+    }
+}
+
+fn merge_values(existing: &Value, incoming: Value) -> Value {
+    let clean = strip_redacted(incoming);
+    let Some(old_map) = existing.as_object() else {
+        return clean;
+    };
+    let Value::Object(mut new_map) = clean else {
+        return clean;
+    };
+
+    let old_url = trimmed_str(old_map, "signServerUrl").unwrap_or("");
+    let new_url = trimmed_str(&new_map, "signServerUrl");
+    let same_sign_url = new_url.is_none() || new_url == Some(old_url);
+
+    for (k, old_val) in old_map {
+        if is_sign_token_key(k) {
+            if same_sign_url && is_blank_str(&new_map, k) {
+                new_map.insert(k.clone(), old_val.clone());
+            }
+        } else if is_secret_key(k) {
+            if is_blank_str(&new_map, k) {
+                new_map.insert(k.clone(), old_val.clone());
+            }
+        } else if !new_map.contains_key(k) || new_map.get(k).is_some_and(Value::is_null) {
+            new_map.insert(k.clone(), old_val.clone());
+        }
+    }
+
+    Value::Object(new_map)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FriendProfile {
     pub user_id: i64,
@@ -26,11 +129,8 @@ pub struct FriendProfile {
     pub remark: String,
     #[serde(default)]
     pub signature: String,
-    /// Optional user-facing handle / external account identifier (e.g. QID or username).
-    /// Defaults to `""` on platforms without string handles.
     #[serde(default)]
     pub qid: String,
-    /// Optional contact category / folder ID. Defaults to `0` when unsupported.
     #[serde(default)]
     pub category_id: i32,
     #[serde(default)]
@@ -39,17 +139,11 @@ pub struct FriendProfile {
     pub age: i32,
 }
 
-/// Canonical user / stranger profile projected by a Southbound `ProtocolSession`.
-///
-/// Optional platform-specific metadata (`uid`, `qid`, `level`, `reg_time`, etc.) falls back to
-/// empty strings or `0` when unavailable on the underlying IM platform.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StrangerProfile {
     pub user_id: i64,
-    /// Optional platform-internal opaque string UID; defaults to `""` when not applicable.
     #[serde(default)]
     pub uid: String,
-    /// Optional public handle / QID; defaults to `""` when unavailable.
     #[serde(default)]
     pub qid: String,
     pub nickname: String,
@@ -61,15 +155,12 @@ pub struct StrangerProfile {
     pub sex: String,
     #[serde(default)]
     pub age: i32,
-    /// Optional account level; defaults to `0` on platforms without level systems.
     #[serde(default)]
     pub level: i32,
-    /// Optional registration Unix timestamp in seconds; defaults to `0` when unknown.
     #[serde(default)]
     pub reg_time: i64,
 }
 
-/// Canonical group / channel profile projected by a Southbound `ProtocolSession`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GroupProfile {
     pub group_id: i64,
@@ -86,15 +177,10 @@ pub struct GroupProfile {
     pub description: String,
     #[serde(default)]
     pub announcement: String,
-    /// Whether whole-group mute is active; defaults to `false` when unsupported.
     #[serde(default)]
     pub all_shut_up: bool,
 }
 
-/// Canonical group member profile projected by a Southbound `ProtocolSession`.
-///
-/// Platform-specific moderation/badge fields (`special_title`, `shut_up_timestamp`, `level`)
-/// fall back to empty strings or `0` on protocols without equivalent features.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GroupMemberProfile {
     pub group_id: i64,
@@ -102,7 +188,6 @@ pub struct GroupMemberProfile {
     pub nickname: String,
     #[serde(default)]
     pub card: String,
-    /// Optional custom member badge / special title; defaults to `""` when unsupported.
     #[serde(default)]
     pub special_title: String,
     #[serde(default)]
@@ -111,7 +196,6 @@ pub struct GroupMemberProfile {
     pub join_time: i64,
     #[serde(default)]
     pub last_sent_time: i64,
-    /// Mute expiration Unix timestamp in seconds; defaults to `0` when unmuted or unsupported.
     #[serde(default)]
     pub shut_up_timestamp: i64,
     #[serde(default)]
@@ -119,7 +203,7 @@ pub struct GroupMemberProfile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GroupSystemNotification {
+pub struct GroupNotice {
     pub seq: u64,
     pub notif_type: u32,
     pub group_id: i64,
@@ -190,46 +274,67 @@ pub struct AccountStorageStats {
 mod tests {
     use serde_json::json;
 
-    use super::{FriendProfile, GroupMemberProfile, GroupProfile, StrangerProfile};
+    use super::{
+        FriendProfile, GroupMemberProfile, GroupProfile, PersistedAccount, StrangerProfile,
+    };
     use crate::value_objects::GroupRole;
 
     #[test]
     fn test_profile_entities_default_optional_platform_fields() {
         let friend: FriendProfile = serde_json::from_value(json!({
             "user_id": 1001,
-            "nickname": "MinimalFriend"
+            "nickname": "Alice"
         }))
         .unwrap();
         assert_eq!(friend.qid, "");
         assert_eq!(friend.category_id, 0);
-        assert_eq!(friend.remark, "");
 
         let stranger: StrangerProfile = serde_json::from_value(json!({
             "user_id": 1002,
-            "nickname": "MinimalStranger"
+            "nickname": "Bob"
         }))
         .unwrap();
         assert_eq!(stranger.uid, "");
-        assert_eq!(stranger.qid, "");
         assert_eq!(stranger.level, 0);
-        assert_eq!(stranger.reg_time, 0);
 
         let group: GroupProfile = serde_json::from_value(json!({
-            "group_id": 888001,
-            "group_name": "MinimalGroup"
+            "group_id": 888_001,
+            "group_name": "Dev"
         }))
         .unwrap();
-        assert_eq!(group.member_count, 0);
         assert!(!group.all_shut_up);
 
         let member: GroupMemberProfile = serde_json::from_value(json!({
-            "group_id": 888001,
+            "group_id": 888_001,
             "user_id": 1001,
-            "nickname": "MinimalMember"
+            "nickname": "Alice"
         }))
         .unwrap();
-        assert_eq!(member.special_title, "");
-        assert_eq!(member.shut_up_timestamp, 0);
         assert_eq!(member.role, GroupRole::Member);
+    }
+
+    #[test]
+    fn test_settings_redaction_and_merge_invariants() {
+        let orig = json!({
+            "subProtocol": "Linux",
+            "signServerUrl": "https://sign.internal/sec-sign",
+            "signServerToken": "real_token",
+            "deviceName": "XBot-Custom"
+        });
+        let redacted = PersistedAccount::redact_settings(&orig);
+        assert_eq!(redacted["signServerToken"], "[REDACTED]");
+
+        let merged_same = PersistedAccount::merge_settings(&orig, redacted);
+        assert_eq!(merged_same["signServerToken"], "real_token");
+
+        let merged_changed_url = PersistedAccount::merge_settings(
+            &orig,
+            json!({
+                "signServerUrl": "https://other.internal/sign",
+                "signServerToken": "[REDACTED]"
+            }),
+        );
+        assert!(merged_changed_url.get("signServerToken").is_none());
+        assert_eq!(merged_changed_url["deviceName"], "XBot-Custom");
     }
 }

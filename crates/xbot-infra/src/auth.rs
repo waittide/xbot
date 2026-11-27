@@ -673,14 +673,13 @@ impl AuthService {
         self.persisted.lock().unwrap().appearance.clone()
     }
 
-    pub fn set_appearance(&self, next: UiAppearance) -> UiAppearance {
+    pub fn set_appearance(&self, next: UiAppearance) -> Result<UiAppearance, String> {
         let mut cfg = self.persisted.lock().unwrap();
         let mut next_cfg = cfg.clone();
-        next_cfg.appearance = next.clone();
-        if self.save_locked(&next_cfg).is_ok() {
-            *cfg = next_cfg;
-        }
-        cfg.appearance.clone()
+        next_cfg.appearance = next;
+        self.save_locked(&next_cfg)?;
+        *cfg = next_cfg;
+        Ok(cfg.appearance.clone())
     }
 }
 

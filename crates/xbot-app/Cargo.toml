@@ -12,3 +12,6 @@ tokio.workspace = true
 tracing.workspace = true
 xbot-domain = { path = "../xbot-domain" }
 xbot-onebot = { path = "../xbot-onebot" }
+
+[dev-dependencies]
+async-trait.workspace = true

@@ -171,7 +171,7 @@ pub struct OneBotSender {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct AdapterRuntimeStatus {
+pub struct AdapterStatus {
     pub name: String,
     pub kind: String,
     pub status: String,
@@ -180,4 +180,22 @@ pub struct AdapterRuntimeStatus {
     pub last_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum WireFrame {
+    Event {
+        #[serde(alias = "botId")]
+        bot_id: String,
+        event: Value,
+    },
+    Action {
+        #[serde(alias = "botId")]
+        bot_id: String,
+        action: String,
+        params: Value,
+        response: ApiResponse,
+        ms: u64,
+    },
 }

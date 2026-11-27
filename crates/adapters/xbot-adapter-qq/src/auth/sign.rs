@@ -3,12 +3,12 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use prost::Message;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::app_info::{BotAppInfo, BotAppInfoOverride};
 use crate::error::{NtqqError, Result};
+pub use crate::proto::login::SsoSecureInfo;
 
 /// Default local Docker NTQQ SignServer endpoint (`ntqq-sign`).
 pub const DEFAULT_LOCAL_SIGN_URL: &str = "http://127.0.0.1:13006/api/sign";
@@ -50,16 +50,6 @@ pub fn resolve_sign_token(explicit: Option<&str>) -> Option<String> {
 /// Returns `true` when `cmd` is a critical login/authentication SSO command that MUST carry a valid signature.
 pub fn is_critical_sign_command(cmd: &str) -> bool {
     CRITICAL_SIGN_COMMANDS.contains(cmd)
-}
-
-#[derive(Clone, PartialEq, Message)]
-pub struct SsoSecureInfo {
-    #[prost(bytes = "vec", optional, tag = "1")]
-    pub sec_sign: Option<Vec<u8>>,
-    #[prost(bytes = "vec", optional, tag = "2")]
-    pub sec_token: Option<Vec<u8>>,
-    #[prost(bytes = "vec", optional, tag = "3")]
-    pub sec_extra: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -393,6 +383,7 @@ pub fn parse_app_info_json(root: &Value) -> Option<BotAppInfoOverride> {
 }
 
 impl DefaultSignProvider {
+    #[cfg(test)]
     pub fn new(url: impl Into<String>) -> Self {
         Self::with_token(url, None)
     }
@@ -416,14 +407,12 @@ impl DefaultSignProvider {
         Self::with_token(resolve_sign_url(sign_url), resolve_sign_token(sign_token))
     }
 
-    pub fn linux_default(_app_client_version: u16) -> Self {
-        Self::from_config_or_env(None, None)
-    }
-
+    #[cfg(test)]
     pub fn url(&self) -> &str {
         &self.url
     }
 
+    #[cfg(test)]
     pub fn has_token(&self) -> bool {
         self.token.is_some()
     }

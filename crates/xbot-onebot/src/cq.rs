@@ -268,11 +268,16 @@ where
             }
             MessageElement::Dice { .. } => out.push(OneBotSegment::face(358)),
             MessageElement::Rps { .. } => out.push(OneBotSegment::face(359)),
-            MessageElement::Poke { poke_type, poke_id } => {
-                out.push(OneBotSegment::new(
-                    "poke",
-                    [("type", json!(poke_type)), ("id", json!(poke_id))],
-                ));
+            MessageElement::Poke {
+                poke_type,
+                poke_id,
+                target_id,
+            } => {
+                let mut pairs = vec![("type", json!(poke_type)), ("id", json!(poke_id))];
+                if let Some(tid) = target_id {
+                    pairs.push(("qq", Value::String(tid.to_string())));
+                }
+                out.push(OneBotSegment::new("poke", pairs));
             }
             MessageElement::Music {
                 platform,
@@ -434,6 +439,7 @@ where
             "shake" => out.push(MessageElement::Poke {
                 poke_type: 1,
                 poke_id: -1,
+                target_id: None,
             }),
             "poke" => {
                 let poke_type = seg
@@ -444,7 +450,17 @@ where
                     .get_string_lossy("id")
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(-1);
-                out.push(MessageElement::Poke { poke_type, poke_id });
+                let target_id = seg
+                    .get_string_lossy("qq")
+                    .or_else(|| seg.get_string_lossy("user_id"))
+                    .or_else(|| seg.get_string_lossy("target_id"))
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .filter(|&id| id > 0);
+                out.push(MessageElement::Poke {
+                    poke_type,
+                    poke_id,
+                    target_id,
+                });
             }
             "music" => {
                 out.push(MessageElement::Music {

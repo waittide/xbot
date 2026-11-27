@@ -2,7 +2,6 @@ use std::collections::HashMap;
 
 use prost::Message;
 
-pub const NT_LOGIN_SUCCESS: u64 = 0;
 pub const NT_LOGIN_ERROR_PROOF_WATER: u64 = 140_022_008;
 pub const NT_LOGIN_ERROR_NEW_DEVICE: u64 = 140_022_010;
 pub const NT_LOGIN_ERROR_UNUSUAL_DEVICE: u64 = 140_022_011;
@@ -480,12 +479,6 @@ pub struct SilenceState {
 }
 
 #[derive(Clone, PartialEq, Message)]
-pub struct SsoHeartBeatResponse {
-    #[prost(uint64, tag = "3")]
-    pub interval: u64,
-}
-
-#[derive(Clone, PartialEq, Message)]
 pub struct SsoUnregister {
     #[prost(uint32, tag = "1")]
     pub reg_type: u32,
@@ -505,4 +498,14 @@ pub struct KickNtReq {
     pub tips_info: String,
     #[prost(string, tag = "4")]
     pub tips_title: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct SsoSecureInfo {
+    #[prost(bytes = "vec", optional, tag = "1")]
+    pub sec_sign: Option<Vec<u8>>,
+    #[prost(bytes = "vec", optional, tag = "2")]
+    pub sec_token: Option<Vec<u8>>,
+    #[prost(bytes = "vec", optional, tag = "3")]
+    pub sec_extra: Option<Vec<u8>>,
 }

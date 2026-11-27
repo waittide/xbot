@@ -1,10 +1,6 @@
 use md5::{Digest as _, Md5};
-use num_bigint::{BigUint, ToBigUint};
 use sha1::Sha1;
 use sha2::Sha256;
-
-use crate::binary::{BinaryReader, BinaryWriter, Prefix};
-use crate::error::{NtqqError, Result};
 
 const SAMPLE_BLOCK: usize = 10 * 1024 * 1024; // 10 MiB
 const FULL_HASH_LIMIT: usize = 30 * 1024 * 1024; // 30 MiB
@@ -54,7 +50,11 @@ pub fn gtk_csrf(skey: &str) -> i32 {
 }
 
 /// Unpacks WtLogin PoW `TLV 0x546` and computes `TLV 0x547` via SHA-256 hashcash search.
-pub fn solve_pow_tlv546(tlv546: &[u8]) -> Result<Vec<u8>> {
+#[cfg(test)]
+pub fn solve_pow_tlv546(tlv546: &[u8]) -> crate::error::Result<Vec<u8>> {
+    use crate::binary::{BinaryReader, BinaryWriter, Prefix};
+    use crate::error::NtqqError;
+    use num_bigint::{BigUint, ToBigUint};
     let mut r = BinaryReader::new(tlv546);
     let version = r.read_u8()?;
     let typ = r.read_u8()?;

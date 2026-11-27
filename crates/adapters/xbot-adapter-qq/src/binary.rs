@@ -2,17 +2,14 @@ use crate::error::{NtqqError, Result};
 
 /// Length prefix modes used in NTQQ binary framing (`BinaryPacket.cs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
 pub enum Prefix {
     /// 1-byte length = `payload.len()`
     U8Len,
-    /// 1-byte length = `payload.len() + 1`
-    U8WithPrefix,
     /// 2-byte BE length = `payload.len()`
     U16Len,
     /// 2-byte BE length = `payload.len() + 2`
     U16WithPrefix,
-    /// 4-byte BE length = `payload.len()`
-    U32Len,
     /// 4-byte BE length = `payload.len() + 4`
     U32WithPrefix,
 }
@@ -33,14 +30,6 @@ impl BinaryWriter {
             buf: Vec::with_capacity(cap),
             barriers: Vec::new(),
         }
-    }
-
-    pub fn len(&self) -> usize {
-        self.buf.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.buf.is_empty()
     }
 
     pub fn as_slice(&self) -> &[u8] {
@@ -86,10 +75,8 @@ impl BinaryWriter {
     pub fn write_bytes_with_prefix(&mut self, data: &[u8], prefix: Prefix) {
         match prefix {
             Prefix::U8Len => self.write_u8(data.len() as u8),
-            Prefix::U8WithPrefix => self.write_u8((data.len() + 1) as u8),
             Prefix::U16Len => self.write_u16(data.len() as u16),
             Prefix::U16WithPrefix => self.write_u16((data.len() + 2) as u16),
-            Prefix::U32Len => self.write_u32(data.len() as u32),
             Prefix::U32WithPrefix => self.write_u32((data.len() + 4) as u32),
         }
         self.buf.extend_from_slice(data);
@@ -145,10 +132,6 @@ pub struct BinaryReader<'a> {
 impl<'a> BinaryReader<'a> {
     pub fn new(data: &'a [u8]) -> Self {
         Self { data, offset: 0 }
-    }
-
-    pub fn offset(&self) -> usize {
-        self.offset
     }
 
     pub fn remaining(&self) -> usize {
@@ -243,18 +226,12 @@ impl<'a> BinaryReader<'a> {
     pub fn read_bytes_with_prefix(&mut self, prefix: Prefix) -> Result<Vec<u8>> {
         let len = match prefix {
             Prefix::U8Len => self.read_u8()? as usize,
-            Prefix::U8WithPrefix => {
-                let raw = self.read_u8()? as usize;
-                raw.checked_sub(1)
-                    .ok_or_else(|| NtqqError::Packet("u8 WithPrefix < 1".to_string()))?
-            }
             Prefix::U16Len => self.read_u16()? as usize,
             Prefix::U16WithPrefix => {
                 let raw = self.read_u16()? as usize;
                 raw.checked_sub(2)
                     .ok_or_else(|| NtqqError::Packet("u16 WithPrefix < 2".to_string()))?
             }
-            Prefix::U32Len => self.read_u32()? as usize,
             Prefix::U32WithPrefix => {
                 let raw = self.read_u32()? as usize;
                 raw.checked_sub(4)
