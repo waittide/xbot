@@ -2,68 +2,38 @@
 import { ref, watch } from 'vue'
 import { Eye, EyeOff } from 'lucide-vue-next'
 
-const props = withDefaults(
+const model = defineModel<string>({ required: true })
+
+withDefaults(
   defineProps<{
-    modelValue: string
     size?: 'md' | 'sm'
     placeholder?: string
     autocomplete?: string
     mono?: boolean
     disabled?: boolean
   }>(),
-  {
-    size: 'md',
-    placeholder: '',
-    autocomplete: 'off',
-    mono: false,
-    disabled: false,
-  },
+  { size: 'md', placeholder: '', autocomplete: 'off', mono: false, disabled: false },
 )
 
-const emit = defineEmits<{
-  'update:modelValue': [value: string]
-  input: [ev: Event]
-}>()
-
+const emit = defineEmits<{ input: [ev: Event] }>()
 const revealed = ref(false)
-const inputRef = ref<HTMLInputElement | null>(null)
 
-watch(
-  () => props.modelValue,
-  (val) => {
-    if (!val) {
-      revealed.value = false
-    }
-  },
-)
-
-function onInput(ev: Event) {
-  emit('update:modelValue', (ev.target as HTMLInputElement).value)
-  emit('input', ev)
-}
-
-function focus() {
-  inputRef.value?.focus()
-}
-
-defineExpose({ focus })
+watch(model, (v) => {
+  if (!v) revealed.value = false
+})
 </script>
 
 <template>
   <div class="relative">
     <input
-      ref="inputRef"
-      :value="modelValue"
+      v-model="model"
       :type="revealed ? 'text' : 'password'"
       :autocomplete="autocomplete"
       :placeholder="placeholder"
       :disabled="disabled"
       class="md-field"
-      :class="[
-        size === 'sm' ? 'md-field-sm pr-8.5' : 'pr-10',
-        mono ? 'font-mono' : '',
-      ]"
-      @input="onInput"
+      :class="[size === 'sm' ? 'md-field-sm pr-8.5' : 'pr-10', mono && 'font-mono']"
+      @input="emit('input', $event)"
     />
     <button
       type="button"

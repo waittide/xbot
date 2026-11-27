@@ -1,114 +1,44 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { ref } from 'vue'
 import { ChevronDown, ChevronUp } from 'lucide-vue-next'
+
+const model = defineModel<number>({ required: true })
 
 const props = withDefaults(
   defineProps<{
-    modelValue: number | string
     min?: number
     max?: number
     step?: number
     size?: 'md' | 'sm'
-    placeholder?: string
     disabled?: boolean
-    allowEmpty?: boolean
   }>(),
-  {
-    min: undefined,
-    max: undefined,
-    step: 1,
-    size: 'md',
-    placeholder: '',
-    disabled: false,
-    allowEmpty: false,
-  },
+  { min: undefined, max: undefined, step: 1, size: 'md', disabled: false },
 )
 
-const emit = defineEmits<{
-  'update:modelValue': [value: number]
-  'update:textValue': [value: string]
-}>()
-
-const draft = ref(String(props.modelValue ?? ''))
 const focused = ref(false)
 
-watch(
-  () => props.modelValue,
-  (val) => {
-    if (!focused.value) {
-      draft.value = val === undefined || val === null ? '' : String(val)
-    }
-  },
-)
-
-function clampNumber(n: number): number {
-  let out = n
-  if (props.min !== undefined && out < props.min) out = props.min
-  if (props.max !== undefined && out > props.max) out = props.max
-  return out
+function clamp(n: number): number {
+  if (props.min !== undefined && n < props.min) return props.min
+  if (props.max !== undefined && n > props.max) return props.max
+  return n
 }
 
-function commitValue(raw: string, clamp = false) {
-  const cleaned = raw.trim()
-  if (!cleaned) {
-    if (props.allowEmpty) {
-      emit('update:textValue', '')
-      return
-    }
-    if (clamp) {
-      const fallback = clampNumber(props.min ?? 0)
-      draft.value = String(fallback)
-      emit('update:modelValue', fallback)
-      emit('update:textValue', String(fallback))
-    }
-    return
-  }
-
-  const parsed = Number.parseInt(cleaned, 10)
-  if (!Number.isFinite(parsed)) {
-    if (clamp) {
-      draft.value = String(props.modelValue ?? '')
-    }
-    return
-  }
-
-  const finalNum = clamp ? clampNumber(parsed) : parsed
-  if (clamp) {
-    draft.value = String(finalNum)
-  }
-  emit('update:modelValue', finalNum)
-  emit('update:textValue', String(finalNum))
+function stepBy(dir: 1 | -1) {
+  if (props.disabled) return
+  model.value = clamp((Number.isFinite(model.value) ? model.value : (props.min ?? 0)) + dir * props.step)
 }
 
 function onInput(ev: Event) {
-  const raw = (ev.target as HTMLInputElement).value
-  draft.value = raw
-  commitValue(raw, false)
+  const parsed = Number.parseInt((ev.target as HTMLInputElement).value.trim(), 10)
+  if (Number.isFinite(parsed)) model.value = parsed
 }
 
-function onBlur() {
+function onBlur(ev: Event) {
   focused.value = false
-  commitValue(draft.value, true)
-}
-
-function stepBy(deltaFactor: 1 | -1) {
-  if (props.disabled) return
-  const current = Number.parseInt(draft.value.trim(), 10)
-  const base = Number.isFinite(current) ? current : (props.min ?? 0)
-  const next = clampNumber(base + deltaFactor * props.step)
-  draft.value = String(next)
-  emit('update:modelValue', next)
-  emit('update:textValue', String(next))
-}
-
-function onKeydown(ev: KeyboardEvent) {
-  if (ev.key === 'ArrowUp') {
-    ev.preventDefault()
-    stepBy(1)
-  } else if (ev.key === 'ArrowDown') {
-    ev.preventDefault()
-    stepBy(-1)
-  }
+  const parsed = Number.parseInt((ev.target as HTMLInputElement).value.trim(), 10)
+  const next = clamp(Number.isFinite(parsed) ? parsed : (props.min ?? 0))
+  model.value = next
+  ;(ev.target as HTMLInputElement).value = String(next)
 }
 </script>
 
@@ -116,30 +46,29 @@ function onKeydown(ev: KeyboardEvent) {
   <div
     class="md-number-field"
     :class="[
-      size === 'sm' ? 'md-number-field-sm' : '',
-      focused ? 'md-number-field-focused' : '',
-      disabled ? 'opacity-50 cursor-not-allowed' : '',
+      size === 'sm' && 'md-number-field-sm',
+      focused && 'md-number-field-focused',
+      disabled && 'opacity-50 cursor-not-allowed',
     ]"
   >
     <input
-      :value="draft"
+      :value="model"
       type="text"
       inputmode="numeric"
-      :placeholder="placeholder"
       :disabled="disabled"
       class="md-number-input font-mono tabular-nums"
       @focus="focused = true"
       @blur="onBlur"
       @input="onInput"
-      @keydown="onKeydown"
+      @keydown.up.prevent="stepBy(1)"
+      @keydown.down.prevent="stepBy(-1)"
     />
     <div class="md-number-stepper">
       <button
         type="button"
         tabindex="-1"
         class="md-number-step-btn"
-        title="增加"
-        :disabled="disabled || (max !== undefined && Number(draft) >= max)"
+        :disabled="disabled || (max !== undefined && model >= max)"
         @click="stepBy(1)"
       >
         <ChevronUp class="w-3 h-3" />
@@ -148,8 +77,7 @@ function onKeydown(ev: KeyboardEvent) {
         type="button"
         tabindex="-1"
         class="md-number-step-btn border-t border-md-outline-variant/50"
-        title="减少"
-        :disabled="disabled || (min !== undefined && Number(draft) <= min)"
+        :disabled="disabled || (min !== undefined && model <= min)"
         @click="stepBy(-1)"
       >
         <ChevronDown class="w-3 h-3" />

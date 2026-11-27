@@ -64,54 +64,8 @@
 
 html.dark {
   color-scheme: dark;
-
-  --md-sys-color-primary: #a8c7fa;
-  --md-sys-color-on-primary: #062e6f;
-  --md-sys-color-primary-container: #0842a0;
-  --md-sys-color-on-primary-container: #d3e3fd;
-
-  --md-sys-color-secondary: #bec6dc;
-  --md-sys-color-on-secondary: #283141;
-  --md-sys-color-secondary-container: #3e4759;
-  --md-sys-color-on-secondary-container: #dae2f9;
-
-  --md-sys-color-tertiary: #ddbce0;
-  --md-sys-color-on-tertiary: #3f2844;
-  --md-sys-color-tertiary-container: #573e5c;
-  --md-sys-color-on-tertiary-container: #fad8fd;
-
-  --md-sys-color-error: #f2b8b5;
-  --md-sys-color-on-error: #601410;
-  --md-sys-color-error-container: #8c1d18;
-  --md-sys-color-on-error-container: #f9dedc;
-
-  --md-sys-color-ok: #81c995;
-  --md-sys-color-ok-container: #0f5223;
-  --md-sys-color-on-ok-container: #c4eed0;
-
-  --md-sys-color-warn: #fdd663;
-  --md-sys-color-warn-container: #5f3d00;
-  --md-sys-color-on-warn-container: #ffdf99;
-
   --md-sys-color-surface: #0e1116;
-  --md-sys-color-surface-dim: #0b0e13;
-  --md-sys-color-surface-bright: #282c33;
-  --md-sys-color-surface-container-lowest: #090b0f;
-  --md-sys-color-surface-container-low: #15181e;
-  --md-sys-color-surface-container: #191d24;
-  --md-sys-color-surface-container-high: #232730;
-  --md-sys-color-surface-container-highest: #2e333d;
-
   --md-sys-color-on-surface: #e2e5ec;
-  --md-sys-color-surface-variant: #323741;
-  --md-sys-color-on-surface-variant: #c3c6cf;
-  --md-sys-color-outline: #8d9199;
-  --md-sys-color-outline-variant: #3c4049;
-
-  --md-sys-color-inverse-surface: #e2e5ec;
-  --md-sys-color-inverse-on-surface: #2e3035;
-  --md-sys-color-inverse-primary: #0b57d0;
-
   --md-elevation-1:
     0 1px 3px 1px rgb(0 0 0 / 0.35),
     0 1px 2px 0 rgb(0 0 0 / 0.45);
@@ -122,8 +76,6 @@ html.dark {
 
 html.dark.oled {
   --md-sys-color-surface: #000000;
-  --md-sys-color-surface-dim: #000000;
-  --md-sys-color-surface-container-lowest: #000000;
 }
 
 @theme inline {
@@ -498,7 +450,9 @@ html.dark.oled {
    MD3 Fields, Pill Search Bar & Switch
    ========================================================================== */
 
-.md-field {
+.md-field,
+.md-select-trigger,
+.md-number-field {
   width: 100%;
   height: 40px;
   border-radius: 10px;
@@ -506,24 +460,25 @@ html.dark.oled {
   background-color: var(--md-sys-color-surface);
   color: var(--md-sys-color-on-surface);
   font-size: 0.875rem;
+  transition: border-color 150ms cubic-bezier(0.2, 0, 0, 1), box-shadow 150ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.md-field {
   padding-inline: 0.75rem;
-  transition: border-color 150ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.md-field-sm,
+.md-select-trigger-sm,
+.md-number-field-sm {
+  height: 34px;
+  font-size: 0.8125rem;
 }
 
 .md-field-sm {
-  height: 34px;
-  font-size: 0.8125rem;
   padding-inline: 0.625rem;
 }
 
 .md-select-trigger {
-  width: 100%;
-  height: 40px;
-  border-radius: 10px;
-  border: 1px solid var(--md-sys-color-outline-variant);
-  background-color: var(--md-sys-color-surface);
-  color: var(--md-sys-color-on-surface);
-  font-size: 0.875rem;
   padding-inline: 0.75rem 0.625rem;
   display: inline-flex;
   align-items: center;
@@ -531,26 +486,28 @@ html.dark.oled {
   gap: 0.5rem;
   cursor: pointer;
   user-select: none;
-  transition: border-color 150ms cubic-bezier(0.2, 0, 0, 1), box-shadow 150ms cubic-bezier(0.2, 0, 0, 1);
 }
 
 .md-select-trigger-sm {
-  height: 34px;
-  font-size: 0.8125rem;
   padding-inline: 0.625rem 0.5rem;
 }
 
-.md-select-trigger:hover:not(:disabled) {
+.md-field:hover:not(:disabled),
+.md-select-trigger:hover:not(:disabled),
+.md-number-field:hover:not(.opacity-50) {
   border-color: var(--md-sys-color-outline);
 }
 
+.md-field:focus,
 .md-select-trigger:focus-visible,
-.md-select-trigger-open {
+.md-select-trigger-open,
+.md-number-field-focused {
   outline: none;
   border-color: var(--md-sys-color-primary);
   box-shadow: 0 0 0 1px var(--md-sys-color-primary);
 }
 
+.md-field:disabled,
 .md-select-trigger:disabled {
   opacity: 0.5;
   cursor: not-allowed;
@@ -600,29 +557,9 @@ html.dark.oled {
 }
 
 .md-number-field {
-  width: 100%;
-  height: 40px;
-  border-radius: 10px;
-  border: 1px solid var(--md-sys-color-outline-variant);
-  background-color: var(--md-sys-color-surface);
-  color: var(--md-sys-color-on-surface);
   display: flex;
   align-items: stretch;
   overflow: hidden;
-  transition: border-color 150ms cubic-bezier(0.2, 0, 0, 1), box-shadow 150ms cubic-bezier(0.2, 0, 0, 1);
-}
-
-.md-number-field-sm {
-  height: 34px;
-}
-
-.md-number-field:hover:not(.opacity-50) {
-  border-color: var(--md-sys-color-outline);
-}
-
-.md-number-field-focused {
-  border-color: var(--md-sys-color-primary);
-  box-shadow: 0 0 0 1px var(--md-sys-color-primary);
 }
 
 .md-number-input {
@@ -630,13 +567,11 @@ html.dark.oled {
   min-width: 0;
   background: transparent;
   color: inherit;
-  font-size: 0.875rem;
   padding-inline: 0.75rem 0.375rem;
   outline: none;
 }
 
 .md-number-field-sm .md-number-input {
-  font-size: 0.8125rem;
   padding-inline: 0.625rem 0.375rem;
 }
 
@@ -675,21 +610,6 @@ textarea.md-field {
 
 .md-field::placeholder {
   color: color-mix(in oklab, var(--md-sys-color-on-surface-variant) 70%, transparent);
-}
-
-.md-field:hover:not(:disabled) {
-  border-color: var(--md-sys-color-outline);
-}
-
-.md-field:focus {
-  outline: none;
-  border-color: var(--md-sys-color-primary);
-  box-shadow: 0 0 0 1px var(--md-sys-color-primary);
-}
-
-.md-field:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
 }
 
 .md-search {

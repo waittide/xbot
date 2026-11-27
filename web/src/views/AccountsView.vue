@@ -22,7 +22,6 @@ import type {
   ProtocolFieldSpec,
 } from '../api/types'
 import MdDialog from '../components/MdDialog.vue'
-import MdNumberField from '../components/MdNumberField.vue'
 import MdPasswordField from '../components/MdPasswordField.vue'
 import MdSelect, { type SelectOption } from '../components/MdSelect.vue'
 import QqLoginDialog from '../components/QqLoginDialog.vue'
@@ -570,19 +569,11 @@ onMounted(async () => {
                   @update:model-value="formSettings[field.key] = $event"
                 />
 
-                <MdNumberField
-                  v-else-if="field.fieldType === 'number'"
-                  :model-value="String(formSettings[field.key] ?? '')"
-                  :placeholder="field.placeholder"
-                  size="sm"
-                  allow-empty
-                  @update:text-value="formSettings[field.key] = $event"
-                />
-
                 <input
                   v-else
                   v-model="formSettings[field.key]"
                   type="text"
+                  :inputmode="field.fieldType === 'number' ? 'numeric' : undefined"
                   :placeholder="field.placeholder"
                   class="md-field md-field-sm font-mono"
                 />
