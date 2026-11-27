@@ -10,7 +10,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio_stream::wrappers::BroadcastStream;
 use xbot_adapter_qq::{PasswordStartRequest, PasswordStepResult, QrStartRequest, ReadyQqAccount};
@@ -26,7 +27,6 @@ pub(crate) fn routes() -> Router<Arc<WebAppState>> {
     Router::new()
         .route("/api/protocols", get(get_protocols))
         .route("/api/accounts", get(get_accounts).post(post_create_account))
-        .route("/api/accounts/sandbox", post(post_create_sandbox))
         .route("/api/accounts/qq/qrcode/start", post(post_qq_qrcode_start))
         .route(
             "/api/accounts/qq/qrcode/{session_id}",
@@ -120,83 +120,75 @@ async fn mount_ready_qq(
         .ok_or_else(|| "failed to mount authenticated QQ account".to_string())
 }
 
-struct QqLoginOverrides<'a> {
-    nickname: &'a mut Option<String>,
-    auto_connect: &'a mut Option<bool>,
-    sub_protocol: &'a mut Option<String>,
-    sign_server_url: &'a mut Option<String>,
-    sign_server_token: &'a mut Option<String>,
-    device_name: &'a mut Option<String>,
-    use_ipv6: &'a mut Option<bool>,
-}
+const QQ_SETTING_KEYS: [&str; 5] = [
+    "subProtocol",
+    "signServerUrl",
+    "signServerToken",
+    "deviceName",
+    "useIpv6",
+];
 
-fn hydrate_qq_login(
+fn hydrate_qq_login<T: Serialize + DeserializeOwned>(
     orchestrator: &BotOrchestrator,
     bot_id: Option<i64>,
-    ovr: QqLoginOverrides<'_>,
+    req: &mut T,
 ) {
-    if ovr.sign_server_token.as_deref() == Some("[REDACTED]") {
-        *ovr.sign_server_token = None;
-    }
-    let Some(id) = bot_id.filter(|&n| n > 0) else {
+    let Ok(Value::Object(mut doc)) = serde_json::to_value(&*req) else {
         return;
     };
-    let Some((saved_nick, saved_auto, saved_settings)) = orchestrator.saved_account(id, "qq")
-    else {
-        return;
-    };
+    if doc.get("signServerToken").and_then(Value::as_str) == Some("[REDACTED]") {
+        doc.remove("signServerToken");
+    }
 
-    if ovr.nickname.as_deref().is_none_or(|s| s.trim().is_empty()) && !saved_nick.trim().is_empty()
+    if let Some(id) = bot_id.filter(|&n| n > 0)
+        && let Some((saved_nick, saved_auto, saved_settings)) = orchestrator.saved_account(id, "qq")
     {
-        *ovr.nickname = Some(saved_nick);
-    }
-    if ovr.auto_connect.is_none() {
-        *ovr.auto_connect = Some(saved_auto);
+        if doc
+            .get("nickname")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+            && !saved_nick.trim().is_empty()
+        {
+            doc.insert("nickname".into(), Value::String(saved_nick));
+        }
+        if doc.get("autoConnect").is_none_or(Value::is_null) {
+            doc.insert("autoConnect".into(), Value::Bool(saved_auto));
+        }
+
+        let mut incoming = Map::new();
+        for key in QQ_SETTING_KEYS {
+            if let Some(val) = doc.get(key) {
+                let keep = match val {
+                    Value::String(s) => key == "signServerUrl" || !s.trim().is_empty(),
+                    Value::Bool(_) => true,
+                    _ => false,
+                };
+                if keep {
+                    incoming.insert(key.into(), val.clone());
+                }
+            }
+        }
+
+        let merged = PersistedAccount::merge_settings(&saved_settings, Value::Object(incoming));
+        for key in QQ_SETTING_KEYS {
+            let valid = merged.get(key).filter(|v| match v {
+                Value::String(s) => key == "signServerUrl" || !s.trim().is_empty(),
+                Value::Bool(_) => true,
+                _ => false,
+            });
+            match valid {
+                Some(v) => {
+                    doc.insert(key.into(), v.clone());
+                }
+                None => {
+                    doc.remove(key);
+                }
+            }
+        }
     }
 
-    let mut incoming = Map::new();
-    if let Some(sp) = ovr.sub_protocol.as_deref().filter(|s| !s.trim().is_empty()) {
-        incoming.insert("subProtocol".into(), Value::String(sp.to_string()));
-    }
-    if let Some(url) = ovr.sign_server_url.as_deref() {
-        incoming.insert("signServerUrl".into(), Value::String(url.to_string()));
-    }
-    if let Some(tok) = ovr
-        .sign_server_token
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        incoming.insert("signServerToken".into(), Value::String(tok.to_string()));
-    }
-    if let Some(dev) = ovr.device_name.as_deref().filter(|s| !s.trim().is_empty()) {
-        incoming.insert("deviceName".into(), Value::String(dev.to_string()));
-    }
-    if let Some(v6) = *ovr.use_ipv6 {
-        incoming.insert("useIpv6".into(), Value::Bool(v6));
-    }
-
-    let merged = PersistedAccount::merge_settings(&saved_settings, Value::Object(incoming));
-    if let Some(map) = merged.as_object() {
-        *ovr.sub_protocol = map
-            .get("subProtocol")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(ToString::to_string);
-        *ovr.sign_server_url = map
-            .get("signServerUrl")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        *ovr.sign_server_token = map
-            .get("signServerToken")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(ToString::to_string);
-        *ovr.device_name = map
-            .get("deviceName")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(ToString::to_string);
-        *ovr.use_ipv6 = map.get("useIpv6").and_then(Value::as_bool);
+    if let Ok(updated) = serde_json::from_value(Value::Object(doc)) {
+        *req = updated;
     }
 }
 
@@ -215,19 +207,7 @@ async fn post_qq_qrcode_start(
             .into_response();
     }
 
-    hydrate_qq_login(
-        &st.orchestrator,
-        req.bot_id,
-        QqLoginOverrides {
-            nickname: &mut req.nickname,
-            auto_connect: &mut req.auto_connect,
-            sub_protocol: &mut req.sub_protocol,
-            sign_server_url: &mut req.sign_server_url,
-            sign_server_token: &mut req.sign_server_token,
-            device_name: &mut req.device_name,
-            use_ipv6: &mut req.use_ipv6,
-        },
-    );
+    hydrate_qq_login(&st.orchestrator, req.bot_id, &mut req);
 
     match st.qq_login.start_qr_login(req).await {
         Ok(res) => Json(json!({
@@ -385,19 +365,7 @@ async fn post_qq_password_start(
     State(st): State<Arc<WebAppState>>,
     Json(mut req): Json<PasswordStartRequest>,
 ) -> Response {
-    hydrate_qq_login(
-        &st.orchestrator,
-        Some(req.uin),
-        QqLoginOverrides {
-            nickname: &mut req.nickname,
-            auto_connect: &mut req.auto_connect,
-            sub_protocol: &mut req.sub_protocol,
-            sign_server_url: &mut req.sign_server_url,
-            sign_server_token: &mut req.sign_server_token,
-            device_name: &mut req.device_name,
-            use_ipv6: &mut req.use_ipv6,
-        },
-    );
+    hydrate_qq_login(&st.orchestrator, Some(req.uin), &mut req);
     match st.qq_login.start_password_login(req).await {
         Ok(step) => reply_pwd_step(&st, step).await,
         Err(err) => (
@@ -461,27 +429,6 @@ async fn get_qq_password_poll(
         )
             .into_response(),
     }
-}
-
-#[derive(Deserialize)]
-struct LegacySandboxReq {
-    #[serde(alias = "uin")]
-    bot_id: Option<i64>,
-    nickname: Option<String>,
-}
-
-async fn post_create_sandbox(
-    State(st): State<Arc<WebAppState>>,
-    Json(req): Json<LegacySandboxReq>,
-) -> Response {
-    let cmd = CreateAccountCommand {
-        protocol: "sandbox".to_string(),
-        bot_id: req.bot_id,
-        nickname: req.nickname,
-        auto_connect: true,
-        settings: json!({}),
-    };
-    post_create_account(State(st), Json(cmd)).await
 }
 
 async fn post_connect_account(State(st): State<Arc<WebAppState>>, Path(id): Path<i64>) -> Response {
@@ -634,7 +581,6 @@ async fn get_debug_actions() -> Json<Value> {
 
 #[derive(Deserialize)]
 struct DebugInvokeReq {
-    #[serde(alias = "uin")]
     bot_id: String,
     action: String,
     #[serde(default)]
@@ -676,7 +622,6 @@ async fn post_debug_invoke(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SimulateEventReq {
-    #[serde(alias = "uin")]
     bot_id: String,
     message_type: String,
     group_id: Option<i64>,
@@ -748,7 +693,7 @@ mod tests {
     use xbot_app::{BotOrchestrator, CreateAccountCommand, LifecycleCmd, ProtocolRegistry};
     use xbot_infra::FileAccountRepository;
 
-    use super::{QqLoginOverrides, hydrate_qq_login};
+    use super::hydrate_qq_login;
 
     #[tokio::test]
     async fn test_hydrate_qq_relogin_requests_inherit_existing_account_settings() {
@@ -783,19 +728,7 @@ mod tests {
             sign_server_token: Some("[REDACTED]".to_string()),
             ..Default::default()
         };
-        hydrate_qq_login(
-            &orchestrator,
-            qr_req.bot_id,
-            QqLoginOverrides {
-                nickname: &mut qr_req.nickname,
-                auto_connect: &mut qr_req.auto_connect,
-                sub_protocol: &mut qr_req.sub_protocol,
-                sign_server_url: &mut qr_req.sign_server_url,
-                sign_server_token: &mut qr_req.sign_server_token,
-                device_name: &mut qr_req.device_name,
-                use_ipv6: &mut qr_req.use_ipv6,
-            },
-        );
+        hydrate_qq_login(&orchestrator, qr_req.bot_id, &mut qr_req);
         assert_eq!(qr_req.nickname.as_deref(), Some("SavedQQ"));
         assert_eq!(qr_req.sub_protocol.as_deref(), Some("MacOs"));
         assert_eq!(
@@ -817,19 +750,7 @@ mod tests {
             sign_server_token: Some("[REDACTED]".to_string()),
             ..Default::default()
         };
-        hydrate_qq_login(
-            &orchestrator,
-            Some(pwd_req.uin),
-            QqLoginOverrides {
-                nickname: &mut pwd_req.nickname,
-                auto_connect: &mut pwd_req.auto_connect,
-                sub_protocol: &mut pwd_req.sub_protocol,
-                sign_server_url: &mut pwd_req.sign_server_url,
-                sign_server_token: &mut pwd_req.sign_server_token,
-                device_name: &mut pwd_req.device_name,
-                use_ipv6: &mut pwd_req.use_ipv6,
-            },
-        );
+        hydrate_qq_login(&orchestrator, Some(pwd_req.uin), &mut pwd_req);
         assert_eq!(
             pwd_req.sign_server_url.as_deref(),
             Some("https://new-signer.internal/api/sign")

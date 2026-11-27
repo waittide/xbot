@@ -245,7 +245,6 @@ async fn get_storage_info(State(st): State<Arc<WebAppState>>) -> Json<Value> {
 #[serde(rename_all = "camelCase")]
 struct StorageCleanupReq {
     scope: String,
-    #[serde(alias = "uin")]
     bot_id: Option<String>,
     category: Option<String>,
 }

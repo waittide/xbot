@@ -472,30 +472,23 @@ impl BotOrchestrator {
         .abort_handle()
     }
 
-    async fn mount_record(
-        self: &Arc<Self>,
-        rec: PersistedAccount,
-    ) -> Result<Arc<ManagedBot>, String> {
-        let bot_id = rec.bot_id;
-        let session = self
-            .registry
-            .create_session(
-                &rec.protocol,
-                bot_id,
-                rec.nickname.clone(),
-                rec.settings.clone(),
-            )
-            .map_err(|e| e.to_string())?;
-
-        let store = self.repo.open_store(bot_id).map_err(|e| e.to_string())?;
-        let ob_cfg: OneBotConfig = self
-            .repo
+    fn load_gateway_config(&self, bot_id: i64) -> OneBotConfig {
+        self.repo
             .load_gateway_cfg(bot_id)
             .ok()
             .flatten()
             .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
 
+    async fn build_managed_bot(
+        self: &Arc<Self>,
+        rec: PersistedAccount,
+        session: Arc<dyn ProtocolSession>,
+        store: Arc<dyn MessageStorePort>,
+        ob_cfg: OneBotConfig,
+    ) -> Arc<ManagedBot> {
+        let bot_id = rec.bot_id;
         let onebot = OneBotRuntime::with_status_notifier(
             Arc::clone(&session),
             Arc::clone(&store),
@@ -513,7 +506,7 @@ impl BotOrchestrator {
         }
 
         let event_abort = self.spawn_event_listener(bot_id, &session);
-        let managed = Arc::new(ManagedBot {
+        Arc::new(ManagedBot {
             bot_id,
             protocol: rec.protocol,
             auto_connect: rec.auto_connect,
@@ -523,7 +516,27 @@ impl BotOrchestrator {
             store,
             last_error: StdRwLock::new(None),
             event_abort,
-        });
+        })
+    }
+
+    async fn mount_record(
+        self: &Arc<Self>,
+        rec: PersistedAccount,
+    ) -> Result<Arc<ManagedBot>, String> {
+        let bot_id = rec.bot_id;
+        let session = self
+            .registry
+            .create_session(
+                &rec.protocol,
+                bot_id,
+                rec.nickname.clone(),
+                rec.settings.clone(),
+            )
+            .map_err(|e| e.to_string())?;
+
+        let store = self.repo.open_store(bot_id).map_err(|e| e.to_string())?;
+        let ob_cfg = self.load_gateway_config(bot_id);
+        let managed = self.build_managed_bot(rec, session, store, ob_cfg).await;
         self.bots.insert(bot_id, Arc::clone(&managed));
         Ok(managed)
     }
@@ -661,89 +674,37 @@ impl BotOrchestrator {
             settings: PersistedAccount::merge_settings(&existing_settings, settings),
         };
 
-        if self.bots.contains_key(&bot_id) {
+        let (store, ob_cfg) = if self.bots.contains_key(&bot_id) {
             if let Err(e) = self.repo.save_account(&persisted) {
                 let _ = session.set_online(false).await;
                 return Err(e.to_string());
             }
-
             let (_, old_bot) = self
                 .bots
                 .remove(&bot_id)
                 .expect("bot existed under lifecycle_lock");
-            let ob_cfg = old_bot.onebot.get_config().await;
-            let store = Arc::clone(&old_bot.store);
+            let cfg = old_bot.onebot.get_config().await;
+            let st = Arc::clone(&old_bot.store);
             Self::teardown_bot(old_bot).await;
-
-            let onebot = OneBotRuntime::with_status_notifier(
-                Arc::clone(&session),
-                Arc::clone(&store),
-                ob_cfg.clone(),
-                self.debug_tx.clone(),
-                self.adapter_notifier(),
-            );
-            let _ = onebot.apply_config(ob_cfg).await;
-
-            let event_abort = self.spawn_event_listener(bot_id, &session);
-            let managed = Arc::new(ManagedBot {
-                bot_id,
-                protocol: persisted.protocol,
-                auto_connect: persisted.auto_connect,
-                settings: persisted.settings,
-                session,
-                onebot,
-                store,
-                last_error: StdRwLock::new(None),
-                event_abort,
-            });
-            self.bots.insert(bot_id, Arc::clone(&managed));
-            self.broadcast_state();
-            return Ok(self.summarize_bot(&managed));
-        }
-
-        let store = match self.repo.open_store(bot_id) {
-            Ok(s) => s,
-            Err(e) => {
+            (st, cfg)
+        } else {
+            let st = match self.repo.open_store(bot_id) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = session.set_online(false).await;
+                    return Err(e.to_string());
+                }
+            };
+            if let Err(e) = self.repo.save_account(&persisted) {
                 let _ = session.set_online(false).await;
                 return Err(e.to_string());
             }
+            (st, self.load_gateway_config(bot_id))
         };
 
-        let ob_cfg: OneBotConfig = self
-            .repo
-            .load_gateway_cfg(bot_id)
-            .ok()
-            .flatten()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
-
-        let onebot = OneBotRuntime::with_status_notifier(
-            Arc::clone(&session),
-            Arc::clone(&store),
-            ob_cfg.clone(),
-            self.debug_tx.clone(),
-            self.adapter_notifier(),
-        );
-        let _ = onebot.apply_config(ob_cfg).await;
-
-        let event_abort = self.spawn_event_listener(bot_id, &session);
-        let managed = Arc::new(ManagedBot {
-            bot_id,
-            protocol: persisted.protocol.clone(),
-            auto_connect: persisted.auto_connect,
-            settings: persisted.settings.clone(),
-            session,
-            onebot,
-            store,
-            last_error: StdRwLock::new(None),
-            event_abort,
-        });
-
-        if let Err(e) = self.repo.save_account(&persisted) {
-            Self::teardown_bot(managed).await;
-            return Err(e.to_string());
-        }
-
+        let managed = self
+            .build_managed_bot(persisted, session, store, ob_cfg)
+            .await;
         self.bots.insert(bot_id, Arc::clone(&managed));
         self.broadcast_state();
         Ok(self.summarize_bot(&managed))

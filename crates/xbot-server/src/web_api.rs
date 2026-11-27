@@ -37,7 +37,6 @@ fn build_cors_layer() -> Option<CorsLayer> {
                 header::CONTENT_TYPE,
                 header::AUTHORIZATION,
                 HeaderName::from_static("x-xbot-token"),
-                HeaderName::from_static("x-snowluma-token"),
             ])
             .allow_credentials(true),
     )

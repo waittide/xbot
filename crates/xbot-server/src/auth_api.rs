@@ -27,11 +27,10 @@ pub(crate) fn protected_routes() -> Router<Arc<WebAppState>> {
         .route("/api/auth/state", get(get_auth_state))
         .route("/api/auth/check-strength", post(post_check_strength))
         .route("/api/auth/change-password", post(post_change_password))
-        .route("/api/auth/totp", get(get_totp_status))
         .route("/api/auth/totp/begin", post(post_totp_begin))
         .route("/api/auth/totp/confirm", post(post_totp_confirm))
         .route("/api/auth/totp/disable", post(post_totp_disable))
-        .route("/api/ui", get(get_ui_prefs).post(post_ui_prefs))
+        .route("/api/ui", post(post_ui_prefs))
 }
 
 pub(crate) async fn require_web_auth(
@@ -81,12 +80,10 @@ pub(crate) async fn require_web_auth(
 }
 
 fn extract_token(headers: &HeaderMap) -> Option<String> {
-    for hdr_name in ["x-xbot-token", "x-snowluma-token"] {
-        if let Some(t) = headers.get(hdr_name).and_then(|v| v.to_str().ok())
-            && !t.trim().is_empty()
-        {
-            return Some(t.trim().to_string());
-        }
+    if let Some(t) = headers.get("x-xbot-token").and_then(|v| v.to_str().ok())
+        && !t.trim().is_empty()
+    {
+        return Some(t.trim().to_string());
     }
     if let Some(auth) = headers
         .get(header::AUTHORIZATION)
@@ -267,10 +264,6 @@ async fn post_change_password(
     }
 }
 
-async fn get_totp_status(State(st): State<Arc<WebAppState>>) -> Json<Value> {
-    Json(json!({ "enabled": st.auth.totp_status() }))
-}
-
 async fn post_totp_begin(State(st): State<Arc<WebAppState>>) -> Json<Value> {
     let (secret, otpauth_url, svg) = st.auth.begin_totp();
     Json(json!({
@@ -323,10 +316,6 @@ async fn post_totp_disable(
         )
             .into_response(),
     }
-}
-
-async fn get_ui_prefs(State(st): State<Arc<WebAppState>>) -> Json<Value> {
-    Json(json!({ "appearance": st.auth.get_appearance() }))
 }
 
 #[derive(Deserialize)]
