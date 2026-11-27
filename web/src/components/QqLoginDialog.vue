@@ -245,71 +245,48 @@ const qrStatusBadge = computed(() => {
   }
 })
 
+function isSubProto(v: unknown): v is QqSubProtocol {
+  return v === 'Linux' || v === 'MacOs' || v === 'Windows'
+}
+
+function buildClientSettings() {
+  return {
+    subProtocol: clientOpts.subProtocol,
+    signServerUrl: clientOpts.signServerUrl.trim(),
+    signServerToken: clientOpts.signServerToken.trim() || undefined,
+    deviceName: clientOpts.deviceName.trim() || 'XBot-Linux',
+    useIpv6: clientOpts.useIpv6,
+  }
+}
+
 function syncProtocolDefaults(): void {
-  clientOpts.subProtocol = 'Linux'
-  clientOpts.signServerUrl = ''
-  clientOpts.signServerToken = ''
-  clientOpts.deviceName = 'XBot-Linux'
-  clientOpts.useIpv6 = false
-  clientOpts.autoConnect = true
-
   const qqProto = appStore.protocols.find((p) => p.id === 'qq')
-  if (qqProto) {
-    const subField = qqProto.fields.find((f) => f.key === 'subProtocol')
-    const signField = qqProto.fields.find((f) => f.key === 'signServerUrl')
-    const signTokenField = qqProto.fields.find((f) => f.key === 'signServerToken')
-    const devField = qqProto.fields.find((f) => f.key === 'deviceName')
-    if (
-      subField?.defaultValue === 'Linux' ||
-      subField?.defaultValue === 'MacOs' ||
-      subField?.defaultValue === 'Windows'
-    ) {
-      clientOpts.subProtocol = subField.defaultValue
-    }
-    clientOpts.signServerUrl = signField?.defaultValue || ''
-    clientOpts.signServerToken = signTokenField?.defaultValue || ''
-    if (devField?.defaultValue) {
-      clientOpts.deviceName = devField.defaultValue
-    }
-  }
-
-  if (typeof props.presetAutoConnect === 'boolean') {
-    clientOpts.autoConnect = props.presetAutoConnect
-  }
-
+  const fieldDefault = (k: string) => qqProto?.fields.find((f) => f.key === k)?.defaultValue || ''
+  const defSub = fieldDefault('subProtocol')
   const saved = props.presetSettings
-  if (saved) {
-    if (
-      saved.subProtocol === 'Linux' ||
-      saved.subProtocol === 'MacOs' ||
-      saved.subProtocol === 'Windows'
-    ) {
-      clientOpts.subProtocol = saved.subProtocol
-    }
-    if (typeof saved.signServerUrl === 'string') {
-      clientOpts.signServerUrl = saved.signServerUrl
-    }
-    if (typeof saved.deviceName === 'string' && saved.deviceName.trim()) {
-      clientOpts.deviceName = saved.deviceName
-    }
-    if (typeof saved.useIpv6 === 'boolean') {
-      clientOpts.useIpv6 = saved.useIpv6
-    }
-  }
 
-  if (
-    props.presetBotId &&
-    Number.isFinite(props.presetBotId) &&
-    props.presetBotId > 0
-  ) {
-    const idStr = String(props.presetBotId)
-    clientOpts.botIdInput = idStr
-    pwdForm.uinInput = idStr
-  } else {
-    clientOpts.botIdInput = ''
-    pwdForm.uinInput = ''
-  }
+  clientOpts.subProtocol = isSubProto(saved?.subProtocol)
+    ? saved.subProtocol
+    : isSubProto(defSub)
+      ? defSub
+      : 'Linux'
+  clientOpts.signServerUrl =
+    typeof saved?.signServerUrl === 'string' ? saved.signServerUrl : fieldDefault('signServerUrl')
+  clientOpts.signServerToken = fieldDefault('signServerToken')
+  clientOpts.deviceName =
+    (typeof saved?.deviceName === 'string' && saved.deviceName.trim()) ||
+    fieldDefault('deviceName') ||
+    'XBot-Linux'
+  clientOpts.useIpv6 = typeof saved?.useIpv6 === 'boolean' ? saved.useIpv6 : false
+  clientOpts.autoConnect =
+    typeof props.presetAutoConnect === 'boolean' ? props.presetAutoConnect : true
 
+  const idStr =
+    props.presetBotId && Number.isFinite(props.presetBotId) && props.presetBotId > 0
+      ? String(props.presetBotId)
+      : ''
+  clientOpts.botIdInput = idStr
+  pwdForm.uinInput = idStr
   clientOpts.nickname = props.presetNickname || ''
 }
 
@@ -412,12 +389,8 @@ async function startQrLogin(): Promise<void> {
     const payload: QqQrStartRequest = {
       botId: parsedBotId,
       nickname: clientOpts.nickname.trim() || undefined,
-      subProtocol: clientOpts.subProtocol,
-      signServerUrl: clientOpts.signServerUrl.trim(),
-      signServerToken: clientOpts.signServerToken.trim() || undefined,
-      deviceName: clientOpts.deviceName.trim() || 'XBot-Linux',
-      useIpv6: clientOpts.useIpv6,
       autoConnect: clientOpts.autoConnect,
+      ...buildClientSettings(),
     }
     const res = await apiFetch<QqQrStartResponse>('/api/accounts/qq/qrcode/start', {
       method: 'POST',
@@ -592,12 +565,8 @@ async function submitPasswordStart(): Promise<void> {
       uin: parsedUin,
       password: pwdForm.password,
       nickname: clientOpts.nickname.trim() || undefined,
-      subProtocol: clientOpts.subProtocol,
-      signServerUrl: clientOpts.signServerUrl.trim(),
-      signServerToken: clientOpts.signServerToken.trim() || undefined,
-      deviceName: clientOpts.deviceName.trim() || 'XBot-Linux',
-      useIpv6: clientOpts.useIpv6,
       autoConnect: clientOpts.autoConnect,
+      ...buildClientSettings(),
     }
     const res = await apiFetch<QqPasswordStepResponse>(
       '/api/accounts/qq/password/start',
@@ -680,13 +649,7 @@ async function submitCreateOffline(): Promise<void> {
         botId: parsedBotId,
         nickname: clientOpts.nickname.trim() || undefined,
         autoConnect: false,
-        settings: {
-          subProtocol: clientOpts.subProtocol,
-          signServerUrl: clientOpts.signServerUrl.trim(),
-          signServerToken: clientOpts.signServerToken.trim() || undefined,
-          deviceName: clientOpts.deviceName.trim() || 'XBot-Linux',
-          useIpv6: clientOpts.useIpv6,
-        },
+        settings: buildClientSettings(),
       }),
     })
     await refreshAccountsAndConnections()
@@ -701,34 +664,16 @@ async function submitCreateOffline(): Promise<void> {
 
 watch(
   () => props.open,
-  (isOpen) => {
-    if (!isOpen) {
-      stopAllPolling()
-    } else {
-      syncProtocolDefaults()
-    }
-  },
+  (isOpen) => (isOpen ? syncProtocolDefaults() : stopAllPolling()),
 )
 
 watch(
-  () => [
-    props.presetBotId,
-    props.presetNickname,
-    props.presetAutoConnect,
-    props.presetSettings,
-  ],
-  () => {
-    syncProtocolDefaults()
-  },
+  () => [props.presetBotId, props.presetNickname, props.presetAutoConnect, props.presetSettings],
+  syncProtocolDefaults,
 )
 
-onMounted(() => {
-  syncProtocolDefaults()
-})
-
-onUnmounted(() => {
-  stopAllPolling()
-})
+onMounted(syncProtocolDefaults)
+onUnmounted(stopAllPolling)
 </script>
 
 <template>
@@ -748,12 +693,7 @@ onUnmounted(() => {
           <p v-if="presetNickname" class="md-caption mt-0.5">{{ presetNickname }}</p>
         </div>
 
-        <button
-          type="button"
-          class="md-icon-btn md-icon-btn-sm"
-          title="关闭"
-          @click="handleClose"
-        >
+        <button type="button" class="md-icon-btn md-icon-btn-sm" title="关闭" @click="handleClose">
           <X class="w-4 h-4" />
         </button>
       </div>
@@ -761,32 +701,20 @@ onUnmounted(() => {
       <!-- MD3 Primary Tabs -->
       <div class="md-tabs" role="tablist">
         <button
+          v-for="tab in ([
+            { id: 'qrcode', label: '扫码登录', show: true },
+            { id: 'password', label: '密码登录', show: true },
+            { id: 'offline', label: '离线预建', show: !presetBotId },
+          ] as const)"
+          v-show="tab.show"
+          :key="tab.id"
           type="button"
           role="tab"
           class="md-tab"
-          :class="activeMode === 'qrcode' ? 'md-tab-active' : ''"
-          @click="switchMode('qrcode')"
+          :class="activeMode === tab.id && 'md-tab-active'"
+          @click="switchMode(tab.id)"
         >
-          扫码登录
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="md-tab"
-          :class="activeMode === 'password' ? 'md-tab-active' : ''"
-          @click="switchMode('password')"
-        >
-          密码登录
-        </button>
-        <button
-          v-if="!presetBotId"
-          type="button"
-          role="tab"
-          class="md-tab"
-          :class="activeMode === 'offline' ? 'md-tab-active' : ''"
-          @click="switchMode('offline')"
-        >
-          离线预建
+          {{ tab.label }}
         </button>
       </div>
 

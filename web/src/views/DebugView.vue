@@ -483,36 +483,19 @@ onUnmounted(() => {
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="md-tabs">
         <button
+          v-for="tab in ([
+            { id: 'tester', label: '动作测试' },
+            { id: 'composer', label: '消息构建' },
+            { id: 'wiretap', label: `实时抓包 (${filteredWireFrames.length})` },
+            { id: 'logs', label: '实时日志' },
+          ] as const)"
+          :key="tab.id"
           type="button"
           class="md-tab"
-          :class="activeTab === 'tester' ? 'md-tab-active' : ''"
-          @click="switchTab('tester')"
+          :class="activeTab === tab.id && 'md-tab-active'"
+          @click="switchTab(tab.id)"
         >
-          动作测试
-        </button>
-        <button
-          type="button"
-          class="md-tab"
-          :class="activeTab === 'composer' ? 'md-tab-active' : ''"
-          @click="switchTab('composer')"
-        >
-          消息构建
-        </button>
-        <button
-          type="button"
-          class="md-tab"
-          :class="activeTab === 'wiretap' ? 'md-tab-active' : ''"
-          @click="switchTab('wiretap')"
-        >
-          实时抓包 ({{ filteredWireFrames.length }})
-        </button>
-        <button
-          type="button"
-          class="md-tab"
-          :class="activeTab === 'logs' ? 'md-tab-active' : ''"
-          @click="switchTab('logs')"
-        >
-          实时日志
+          {{ tab.label }}
         </button>
       </div>
 
@@ -733,47 +716,34 @@ onUnmounted(() => {
         <div class="flex flex-wrap items-center gap-2">
           <div class="md-segmented">
             <button
+              v-for="opt in ([
+                { id: 'selected', label: '当前实例' },
+                { id: 'all', label: '全部' },
+              ] as const)"
+              :key="opt.id"
               type="button"
               class="md-segmented-item"
-              :class="wireBotFilter === 'selected' ? 'md-segmented-active' : ''"
-              @click="wireBotFilter = 'selected'"
+              :class="wireBotFilter === opt.id && 'md-segmented-active'"
+              @click="wireBotFilter = opt.id"
             >
-              当前实例
-            </button>
-            <button
-              type="button"
-              class="md-segmented-item"
-              :class="wireBotFilter === 'all' ? 'md-segmented-active' : ''"
-              @click="wireBotFilter = 'all'"
-            >
-              全部
+              {{ opt.label }}
             </button>
           </div>
 
           <div class="md-segmented">
             <button
+              v-for="opt in ([
+                { id: 'all', label: '全部' },
+                { id: 'event', label: 'Event' },
+                { id: 'action', label: 'Action' },
+              ] as const)"
+              :key="opt.id"
               type="button"
               class="md-segmented-item"
-              :class="wireKindFilter === 'all' ? 'md-segmented-active' : ''"
-              @click="wireKindFilter = 'all'"
+              :class="wireKindFilter === opt.id && 'md-segmented-active'"
+              @click="wireKindFilter = opt.id"
             >
-              全部
-            </button>
-            <button
-              type="button"
-              class="md-segmented-item"
-              :class="wireKindFilter === 'event' ? 'md-segmented-active' : ''"
-              @click="wireKindFilter = 'event'"
-            >
-              Event
-            </button>
-            <button
-              type="button"
-              class="md-segmented-item"
-              :class="wireKindFilter === 'action' ? 'md-segmented-active' : ''"
-              @click="wireKindFilter = 'action'"
-            >
-              Action
+              {{ opt.label }}
             </button>
           </div>
         </div>

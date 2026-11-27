@@ -4,8 +4,9 @@ import { AlertCircle, ChevronDown, ChevronUp, Trash2 } from 'lucide-vue-next'
 import type { AdapterRuntimeStatus } from '../api/types'
 import { formatAdapterStatus, formatClockTime } from '../utils/format'
 
+const enabled = defineModel<boolean>('enabled', { required: true })
+
 const props = defineProps<{
-  enabled: boolean
   name: string
   endpoint: string
   roleBadge?: string
@@ -13,47 +14,23 @@ const props = defineProps<{
   expanded: boolean
 }>()
 
-const emit = defineEmits<{
-  'update:enabled': [value: boolean]
-  toggle: []
-  remove: []
-}>()
+const emit = defineEmits<{ toggle: []; remove: [] }>()
 
-const statusMeta = computed(() =>
-  formatAdapterStatus(props.runtimeStatus, props.enabled),
-)
+const meta = computed(() => formatAdapterStatus(props.runtimeStatus, enabled.value))
 </script>
 
 <template>
   <div>
     <div class="md-list-row">
       <div class="flex items-center gap-3 min-w-0">
-        <input
-          :checked="enabled"
-          type="checkbox"
-          class="md-switch"
-          @change="emit('update:enabled', ($event.target as HTMLInputElement).checked)"
-        />
-        <button
-          type="button"
-          class="text-left min-w-0 cursor-pointer"
-          @click="emit('toggle')"
-        >
+        <input v-model="enabled" type="checkbox" class="md-switch" />
+        <button type="button" class="text-left min-w-0 cursor-pointer" @click="emit('toggle')">
           <div class="flex flex-wrap items-center gap-2">
             <span class="md-body font-mono font-medium truncate">{{ name }}</span>
-            <span v-if="roleBadge" class="md-badge md-badge-neutral font-mono">
-              {{ roleBadge }}
-            </span>
-            <span
-              class="md-badge"
-              :class="statusMeta.cls"
-              :title="statusMeta.summary"
-            >
-              <span
-                class="w-1.5 h-1.5 rounded-full"
-                :class="statusMeta.dotCls"
-              />
-              {{ statusMeta.label }}
+            <span v-if="roleBadge" class="md-badge md-badge-neutral font-mono">{{ roleBadge }}</span>
+            <span class="md-badge" :class="meta.cls" :title="meta.summary">
+              <span class="w-1.5 h-1.5 rounded-full" :class="meta.dotCls" />
+              {{ meta.label }}
             </span>
           </div>
           <div class="md-caption font-mono truncate">{{ endpoint }}</div>
@@ -87,14 +64,9 @@ const statusMeta = computed(() =>
     >
       <div class="flex items-start gap-2 min-w-0">
         <AlertCircle class="w-3.5 h-3.5 shrink-0 mt-0.5" />
-        <span class="font-mono break-all leading-relaxed">
-          {{ runtimeStatus.lastError }}
-        </span>
+        <span class="font-mono break-all leading-relaxed">{{ runtimeStatus.lastError }}</span>
       </div>
-      <span
-        v-if="runtimeStatus.lastErrorAt"
-        class="font-mono opacity-80 shrink-0 tabular-nums"
-      >
+      <span v-if="runtimeStatus.lastErrorAt" class="font-mono opacity-80 shrink-0 tabular-nums">
         {{ formatClockTime(runtimeStatus.lastErrorAt) }}
       </span>
     </div>
