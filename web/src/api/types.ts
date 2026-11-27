@@ -16,20 +16,14 @@ export interface PasswordRuleCheck {
   passed: boolean
 }
 
-export interface ProtocolFieldOption {
-  value: string
-  label: string
-}
-
 export interface ProtocolFieldSpec {
   key: string
   label: string
-  fieldType: 'text' | 'password' | 'number' | 'boolean' | 'select' | string
+  fieldType: 'text' | 'password' | 'number' | string
   required: boolean
   placeholder: string
   defaultValue: string
   help: string
-  options?: ProtocolFieldOption[]
 }
 
 export interface ProtocolDescriptor {

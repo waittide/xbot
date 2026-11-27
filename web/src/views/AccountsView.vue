@@ -15,12 +15,7 @@ import {
   X,
 } from 'lucide-vue-next'
 import { apiFetch } from '../api/client'
-import type {
-  AccountSummary,
-  ProtocolDescriptor,
-  ProtocolFieldOption,
-  ProtocolFieldSpec,
-} from '../api/types'
+import type { AccountSummary, ProtocolDescriptor } from '../api/types'
 import MdDialog from '../components/MdDialog.vue'
 import MdPasswordField from '../components/MdPasswordField.vue'
 import MdSelect, { type SelectOption } from '../components/MdSelect.vue'
@@ -36,9 +31,8 @@ import { botStatusBadge } from '../utils/format'
 const route = useRoute()
 const router = useRouter()
 
-const filterProtocol = ref<string>('all')
+const filterProtocol = ref('all')
 const busyBotId = ref<string | null>(null)
-
 const createOpen = ref(false)
 const creating = ref(false)
 const createForm = reactive({
@@ -47,13 +41,13 @@ const createForm = reactive({
   nickname: '',
   autoConnect: true,
 })
-const formSettings = reactive<Record<string, string | boolean>>({})
+const formSettings = reactive<Record<string, string>>({})
 
 const qqReloginTarget = ref<AccountSummary | null>(null)
 const deleteTarget = ref<AccountSummary | null>(null)
 const deleting = ref(false)
 
-const protocolCounts = computed<Record<string, number>>(() => {
+const protocolCounts = computed(() => {
   const counts: Record<string, number> = {}
   for (const acc of appStore.accounts) {
     counts[acc.protocol] = (counts[acc.protocol] || 0) + 1
@@ -67,104 +61,57 @@ const selectedProtocol = computed<ProtocolDescriptor | undefined>(() =>
 
 const protocolFilterOptions = computed<SelectOption[]>(() => [
   { value: 'all', label: `全部协议 (${appStore.accounts.length})` },
-  ...appStore.protocols.map((proto) => ({
-    value: proto.id,
-    label: `${proto.displayName} (${protocolCounts.value[proto.id] || 0})`,
+  ...appStore.protocols.map((p) => ({
+    value: p.id,
+    label: `${p.displayName} (${protocolCounts.value[p.id] || 0})`,
   })),
 ])
 
 const protocolCreateOptions = computed<SelectOption[]>(() =>
-  appStore.protocols.map((proto) => ({
-    value: proto.id,
-    label: proto.displayName,
-    badge: proto.implemented ? proto.badge || undefined : '开发中',
-    badgeClass: proto.implemented ? 'md-badge-tonal' : 'md-badge-warn',
+  appStore.protocols.map((p) => ({
+    value: p.id,
+    label: p.displayName,
+    badge: p.implemented ? p.badge || undefined : '开发中',
+    badgeClass: p.implemented ? 'md-badge-tonal' : 'md-badge-warn',
   })),
 )
 
 const nicknamePlaceholder = computed(() => {
   const proto = selectedProtocol.value
   if (!proto) return '例如 Bot-1'
-  const nextIndex = (protocolCounts.value[proto.id] || 0) + 1
-  const prefix = proto.id.charAt(0).toUpperCase() + proto.id.slice(1)
-  return `例如 ${prefix}-${nextIndex}`
+  const prefix = proto.id[0]!.toUpperCase() + proto.id.slice(1)
+  return `例如 ${prefix}-${(protocolCounts.value[proto.id] || 0) + 1}`
 })
 
-const filteredAccounts = computed(() => {
-  if (filterProtocol.value === 'all') return appStore.accounts
-  return appStore.accounts.filter((a) => a.protocol === filterProtocol.value)
-})
-
-function isBooleanField(field: ProtocolFieldSpec): boolean {
-  return (
-    field.fieldType === 'boolean' ||
-    field.fieldType === 'bool' ||
-    field.fieldType === 'switch'
-  )
-}
-
-function resolveSelectOptions(field: ProtocolFieldSpec): ProtocolFieldOption[] {
-  if (field.options && field.options.length > 0) {
-    return field.options
-  }
-  if (field.placeholder.includes('/')) {
-    return field.placeholder
-      .split('/')
-      .map((s) => s.trim())
-      .filter(Boolean)
-      .map((val) => ({ value: val, label: val }))
-  }
-  return []
-}
-
-function isFieldSelect(field: ProtocolFieldSpec): boolean {
-  return field.fieldType === 'select' && resolveSelectOptions(field).length > 0
-}
+const filteredAccounts = computed(() =>
+  filterProtocol.value === 'all'
+    ? appStore.accounts
+    : appStore.accounts.filter((a) => a.protocol === filterProtocol.value),
+)
 
 function syncProtocolDefaults(protoId: string) {
-  for (const k of Object.keys(formSettings)) {
-    delete formSettings[k]
-  }
+  for (const k of Object.keys(formSettings)) delete formSettings[k]
   const proto = appStore.protocols.find((p) => p.id === protoId)
   if (!proto) return
-  for (const f of proto.fields) {
-    if (isBooleanField(f)) {
-      const def = f.defaultValue.trim().toLowerCase()
-      formSettings[f.key] = def === 'true' || def === '1' || def === 'yes'
-    } else {
-      formSettings[f.key] = f.defaultValue || ''
-    }
-  }
+  for (const f of proto.fields) formSettings[f.key] = f.defaultValue || ''
   createForm.autoConnect = Boolean(proto.implemented)
 }
 
-watch(
-  () => createForm.protocol,
-  (next) => {
-    syncProtocolDefaults(next)
-  },
-)
+watch(() => createForm.protocol, syncProtocolDefaults)
 
-function defaultCreateProtocolId(): string {
-  if (
-    filterProtocol.value !== 'all' &&
-    appStore.protocols.some((p) => p.id === filterProtocol.value)
-  ) {
-    return filterProtocol.value
-  }
-  return (
+function openCreateDialog(protocolId?: string) {
+  const requested = appStore.protocols.find((p) => p.id === protocolId)?.id
+  const filtered =
+    filterProtocol.value !== 'all'
+      ? appStore.protocols.find((p) => p.id === filterProtocol.value)?.id
+      : undefined
+  const targetProto =
+    requested ||
+    filtered ||
     appStore.protocols.find((p) => p.implemented && p.id !== 'sandbox')?.id ||
     appStore.protocols[0]?.id ||
     'qq'
-  )
-}
 
-function openCreateDialog(protocolId?: string) {
-  const validRequested =
-    protocolId && appStore.protocols.some((p) => p.id === protocolId)
-      ? protocolId
-      : undefined
-  const targetProto = validRequested || defaultCreateProtocolId()
   createForm.protocol = targetProto
   createForm.botIdInput = ''
   createForm.nickname = ''
@@ -184,31 +131,24 @@ function consumeCreateQuery() {
 
 async function submitCreateAccount() {
   const proto = selectedProtocol.value
-  const serializedSettings: Record<string, unknown> = {}
+  const settings: Record<string, unknown> = {}
 
-  if (proto) {
-    for (const f of proto.fields) {
-      const rawVal = formSettings[f.key]
-      if (isBooleanField(f)) {
-        serializedSettings[f.key] = Boolean(rawVal)
-        continue
-      }
-      const trimmed = String(rawVal ?? '').trim()
-      if (f.required && !trimmed) {
-        pushToast(`请填写必填字段：${f.label}`, 'error')
+  for (const f of proto?.fields || []) {
+    const val = (formSettings[f.key] || '').trim()
+    if (f.required && !val) {
+      pushToast(`请填写必填字段：${f.label}`, 'error')
+      return
+    }
+    if (f.fieldType === 'number') {
+      if (!val) continue
+      const n = Number(val)
+      if (!Number.isFinite(n)) {
+        pushToast(`字段「${f.label}」必须为有效数字`, 'error')
         return
       }
-      if (f.fieldType === 'number') {
-        if (!trimmed) continue
-        const n = Number(trimmed)
-        if (!Number.isFinite(n)) {
-          pushToast(`字段「${f.label}」必须为有效数字`, 'error')
-          return
-        }
-        serializedSettings[f.key] = n
-      } else {
-        serializedSettings[f.key] = trimmed
-      }
+      settings[f.key] = n
+    } else {
+      settings[f.key] = val
     }
   }
 
@@ -231,7 +171,7 @@ async function submitCreateAccount() {
         botId: parsedBotId,
         nickname: createForm.nickname.trim() || undefined,
         autoConnect: proto && !proto.implemented ? false : createForm.autoConnect,
-        settings: serializedSettings,
+        settings,
       }),
     })
     await refreshAccountsAndConnections()
@@ -250,10 +190,7 @@ async function toggleConnect(acc: AccountSummary) {
   try {
     await apiFetch(`/api/accounts/${acc.botId}/${action}`, { method: 'POST' })
     await refreshAccountsAndConnections()
-    pushToast(
-      action === 'connect' ? `#${acc.botId} 已上线` : `#${acc.botId} 已下线`,
-      'success',
-    )
+    pushToast(`#${acc.botId} ${action === 'connect' ? '已上线' : '已下线'}`, 'success')
   } catch (e) {
     await refreshAccountsAndConnections()
     pushToast(e instanceof Error ? e.message : '切换连接状态失败', 'error')
@@ -278,13 +215,7 @@ async function confirmDelete() {
   }
 }
 
-watch(
-  () => route.query.create,
-  (val) => {
-    if (val) consumeCreateQuery()
-  },
-)
-
+watch(() => route.query.create, (val) => val && consumeCreateQuery())
 onMounted(async () => {
   await ensureAccountsLoaded()
   consumeCreateQuery()
@@ -293,7 +224,6 @@ onMounted(async () => {
 
 <template>
   <div class="space-y-5">
-    <!-- Protocol Filter Dropdown & Primary Action -->
     <div class="flex flex-wrap items-center justify-between gap-2.5">
       <div class="flex items-center gap-2">
         <label for="accounts-protocol-filter" class="md-caption shrink-0">协议</label>
@@ -315,18 +245,13 @@ onMounted(async () => {
         >
           <RefreshCw class="w-4 h-4" />
         </button>
-        <button
-          type="button"
-          class="md-btn-filled md-btn-sm"
-          @click="openCreateDialog()"
-        >
+        <button type="button" class="md-btn-filled md-btn-sm" @click="openCreateDialog()">
           <Plus class="w-4 h-4" />
           <span>新建实例</span>
         </button>
       </div>
     </div>
 
-    <!-- Empty State -->
     <section v-if="filteredAccounts.length === 0" class="md-pane p-10 text-center space-y-2.5">
       <Bot class="w-9 h-9 text-md-primary mx-auto opacity-80" />
       <div class="md-title">
@@ -346,7 +271,6 @@ onMounted(async () => {
       </div>
     </section>
 
-    <!-- Accounts Grid -->
     <section v-else class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
       <div
         v-for="acc in filteredAccounts"
@@ -445,7 +369,6 @@ onMounted(async () => {
       </div>
     </section>
 
-    <!-- Create Instance Dialog -->
     <MdDialog
       :open="createOpen"
       size="lg"
@@ -455,162 +378,121 @@ onMounted(async () => {
     >
       <div class="flex items-center justify-between gap-3">
         <h3 class="md-title-lg">新建实例</h3>
-        <button
-          type="button"
-          class="md-icon-btn md-icon-btn-sm"
-          title="关闭"
-          @click="createOpen = false"
-        >
+        <button type="button" class="md-icon-btn md-icon-btn-sm" title="关闭" @click="createOpen = false">
           <X class="w-4 h-4" />
         </button>
       </div>
 
-        <!-- Protocol Dropdown Selector -->
-        <div class="space-y-2">
-          <label for="create-protocol-select" class="md-label text-md-on-surface-variant block">
-            选择协议
-          </label>
+      <div class="space-y-2">
+        <label for="create-protocol-select" class="md-label text-md-on-surface-variant block">
+          选择协议
+        </label>
+        <MdSelect
+          id="create-protocol-select"
+          v-model="createForm.protocol"
+          :options="protocolCreateOptions"
+        />
+        <p v-if="selectedProtocol?.summary" class="md-caption leading-relaxed">
+          {{ selectedProtocol.summary }}
+        </p>
+        <div
+          v-if="selectedProtocol && !selectedProtocol.implemented"
+          class="rounded-xl bg-md-warn-container text-md-on-warn-container px-3.5 py-2.5 flex items-start gap-2 text-xs"
+        >
+          <AlertCircle class="w-4 h-4 shrink-0 mt-0.5" />
+          <span class="leading-relaxed">
+            该协议适配器尚在开发中，当前可预先保存实例与北向网关配置，待适配器就绪后即可连接上线。
+          </span>
+        </div>
+      </div>
 
-          <MdSelect
-            id="create-protocol-select"
-            v-model="createForm.protocol"
-            :options="protocolCreateOptions"
-          />
+      <QqLoginDialog
+        v-if="createForm.protocol === 'qq'"
+        embedded
+        @close="createOpen = false"
+        @completed="createOpen = false"
+      />
 
-          <p v-if="selectedProtocol?.summary" class="md-caption leading-relaxed">
-            {{ selectedProtocol.summary }}
-          </p>
-
-          <div
-            v-if="selectedProtocol && !selectedProtocol.implemented"
-            class="rounded-xl bg-md-warn-container text-md-on-warn-container px-3.5 py-2.5 flex items-start gap-2 text-xs"
-          >
-            <AlertCircle class="w-4 h-4 shrink-0 mt-0.5" />
-            <span class="leading-relaxed">
-              该协议适配器尚在开发中，当前可预先保存实例与北向网关配置，待适配器就绪后即可连接上线。
-            </span>
+      <form v-else class="space-y-4" @submit.prevent="submitCreateAccount">
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div class="space-y-1">
+            <label class="md-label text-md-on-surface-variant block">实例 ID（可选）</label>
+            <input
+              v-model="createForm.botIdInput"
+              type="text"
+              inputmode="numeric"
+              placeholder="留空自动分配"
+              class="md-field font-mono"
+            />
+          </div>
+          <div class="space-y-1">
+            <label class="md-label text-md-on-surface-variant block">昵称（可选）</label>
+            <input
+              v-model="createForm.nickname"
+              type="text"
+              :placeholder="nicknamePlaceholder"
+              class="md-field"
+            />
           </div>
         </div>
 
-        <QqLoginDialog
-          v-if="createForm.protocol === 'qq'"
-          embedded
-          @close="createOpen = false"
-          @completed="createOpen = false"
-        />
+        <div
+          v-if="selectedProtocol && selectedProtocol.fields.length > 0"
+          class="md-pane p-4 space-y-3"
+        >
+          <div v-for="field in selectedProtocol.fields" :key="field.key" class="space-y-1">
+            <label class="md-label flex items-center gap-1">
+              <span>{{ field.label }}</span>
+              <span v-if="field.required" class="text-md-error">*</span>
+            </label>
 
-        <form v-else class="space-y-4" @submit.prevent="submitCreateAccount">
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div class="space-y-1">
-              <label class="md-label text-md-on-surface-variant block">实例 ID（可选）</label>
-              <input
-                v-model="createForm.botIdInput"
-                type="text"
-                inputmode="numeric"
-                placeholder="留空自动分配"
-                class="md-field font-mono"
-              />
-            </div>
-            <div class="space-y-1">
-              <label class="md-label text-md-on-surface-variant block">昵称（可选）</label>
-              <input
-                v-model="createForm.nickname"
-                type="text"
-                :placeholder="nicknamePlaceholder"
-                class="md-field"
-              />
-            </div>
-          </div>
-
-          <div
-            v-if="selectedProtocol && selectedProtocol.fields.length > 0"
-            class="md-pane p-4 space-y-3"
-          >
-            <div
-              v-for="field in selectedProtocol.fields"
-              :key="field.key"
-              class="space-y-1"
-            >
-              <label
-                v-if="isBooleanField(field)"
-                class="md-pane-high px-3.5 py-2.5 flex items-center justify-between gap-3 cursor-pointer"
-              >
-                <div class="min-w-0">
-                  <div class="md-label">{{ field.label }}</div>
-                  <p v-if="field.help" class="md-caption mt-0.5">{{ field.help }}</p>
-                </div>
-                <input
-                  v-model="formSettings[field.key]"
-                  type="checkbox"
-                  class="md-switch"
-                />
-              </label>
-
-              <template v-else>
-                <label class="md-label flex items-center gap-1">
-                  <span>{{ field.label }}</span>
-                  <span v-if="field.required" class="text-md-error">*</span>
-                </label>
-
-                <MdSelect
-                  v-if="isFieldSelect(field)"
-                  :model-value="String(formSettings[field.key] ?? '')"
-                  :options="resolveSelectOptions(field)"
-                  size="sm"
-                  @update:model-value="formSettings[field.key] = $event"
-                />
-
-                <MdPasswordField
-                  v-else-if="field.fieldType === 'password'"
-                  :model-value="String(formSettings[field.key] ?? '')"
-                  size="sm"
-                  mono
-                  :placeholder="field.placeholder"
-                  @update:model-value="formSettings[field.key] = $event"
-                />
-
-                <input
-                  v-else
-                  v-model="formSettings[field.key]"
-                  type="text"
-                  :inputmode="field.fieldType === 'number' ? 'numeric' : undefined"
-                  :placeholder="field.placeholder"
-                  class="md-field md-field-sm font-mono"
-                />
-
-                <p v-if="field.help" class="md-caption">{{ field.help }}</p>
-              </template>
-            </div>
-          </div>
-
-          <label
-            class="md-list-row md-pane"
-            :class="selectedProtocol && !selectedProtocol.implemented ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'"
-          >
-            <div>
-              <div class="md-body font-medium">创建后自动连接</div>
-              <div class="md-caption">进程重启时自动恢复该实例连接</div>
-            </div>
-            <input
-              v-model="createForm.autoConnect"
-              type="checkbox"
-              class="md-switch"
-              :disabled="Boolean(selectedProtocol && !selectedProtocol.implemented)"
+            <MdPasswordField
+              v-if="field.fieldType === 'password'"
+              :model-value="formSettings[field.key] || ''"
+              size="sm"
+              mono
+              :placeholder="field.placeholder"
+              @update:model-value="formSettings[field.key] = $event"
             />
-          </label>
 
-          <div class="flex items-center justify-end gap-2">
-            <button type="button" class="md-btn-text" @click="createOpen = false">
-              取消
-            </button>
-            <button type="submit" class="md-btn-filled" :disabled="creating">
-              {{ creating ? '创建中...' : '创建' }}
-            </button>
+            <input
+              v-else
+              v-model="formSettings[field.key]"
+              type="text"
+              :inputmode="field.fieldType === 'number' ? 'numeric' : undefined"
+              :placeholder="field.placeholder"
+              class="md-field md-field-sm font-mono"
+            />
+
+            <p v-if="field.help" class="md-caption">{{ field.help }}</p>
           </div>
-        </form>
+        </div>
+
+        <label
+          class="md-list-row md-pane"
+          :class="selectedProtocol && !selectedProtocol.implemented ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'"
+        >
+          <div>
+            <div class="md-body font-medium">创建后自动连接</div>
+            <div class="md-caption">进程重启时自动恢复该实例连接</div>
+          </div>
+          <input
+            v-model="createForm.autoConnect"
+            type="checkbox"
+            class="md-switch"
+            :disabled="Boolean(selectedProtocol && !selectedProtocol.implemented)"
+          />
+        </label>
+
+        <div class="flex items-center justify-end gap-2">
+          <button type="button" class="md-btn-text" @click="createOpen = false">取消</button>
+          <button type="submit" class="md-btn-filled" :disabled="creating">
+            {{ creating ? '创建中...' : '创建' }}
+          </button>
+        </div>
+      </form>
     </MdDialog>
 
-    <!-- Standalone QQ Re-Login Dialog -->
     <QqLoginDialog
       v-if="qqReloginTarget"
       :open="true"
@@ -622,7 +504,6 @@ onMounted(async () => {
       @completed="qqReloginTarget = null"
     />
 
-    <!-- Confirm Delete Dialog -->
     <MdDialog
       :open="Boolean(deleteTarget)"
       :persistent="deleting"
@@ -637,20 +518,10 @@ onMounted(async () => {
           及其网关监听器。
         </p>
         <div class="flex items-center justify-end gap-2">
-          <button
-            type="button"
-            class="md-btn-text"
-            :disabled="deleting"
-            @click="deleteTarget = null"
-          >
+          <button type="button" class="md-btn-text" :disabled="deleting" @click="deleteTarget = null">
             取消
           </button>
-          <button
-            type="button"
-            class="md-btn-danger"
-            :disabled="deleting"
-            @click="confirmDelete"
-          >
+          <button type="button" class="md-btn-danger" :disabled="deleting" @click="confirmDelete">
             {{ deleting ? '移除中...' : '确认移除' }}
           </button>
         </div>
