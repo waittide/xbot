@@ -219,8 +219,12 @@ function collectFormParams(meta = currentAction.value): Record<string, unknown> 
     const str = String(val ?? '').trim()
     if (!str) continue
     if (isNumericParamType(p.type)) {
-      const n = Number.parseInt(str, 10)
-      out[p.name] = Number.isFinite(n) ? n : str
+      if (/^-?\d+$/.test(str)) {
+        const n = Number(str)
+        out[p.name] = Number.isSafeInteger(n) ? n : str
+      } else {
+        out[p.name] = str
+      }
     } else if (
       isStructuredParamType(p.type) &&
       (p.type === 'json' || str.startsWith('[') || str.startsWith('{'))
@@ -369,19 +373,25 @@ async function sendFromComposer() {
     pushToast('请先选择实例', 'error')
     return
   }
-  const targetNum = Number.parseInt(composerTargetId.value.trim(), 10)
-  if (!Number.isFinite(targetNum) || targetNum <= 0) {
+  const rawTarget = composerTargetId.value.trim()
+  const validTarget =
+    composerTargetType.value === 'group'
+      ? /^-?[1-9]\d{0,18}$/.test(rawTarget)
+      : /^[1-9]\d{0,18}$/.test(rawTarget)
+  if (!validTarget) {
     pushToast('请输入有效的群号或用户 ID', 'error')
     return
   }
+  const asNum = Number(rawTarget)
+  const targetId: number | string = Number.isSafeInteger(asNum) ? asNum : rawTarget
   sendingComposer.value = true
   try {
     const action =
       composerTargetType.value === 'group' ? 'send_group_msg' : 'send_private_msg'
     const params =
       composerTargetType.value === 'group'
-        ? { group_id: targetNum, message: segments.value }
-        : { user_id: targetNum, message: segments.value }
+        ? { group_id: targetId, message: segments.value }
+        : { user_id: targetId, message: segments.value }
     invokeResult.value = await apiFetch('/api/debug/invoke', {
       method: 'POST',
       body: JSON.stringify({

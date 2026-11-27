@@ -25,36 +25,6 @@ fn now_secs() -> i64 {
         .as_secs() as i64
 }
 
-fn opt_uint(params: &Value, key: &str) -> Result<Option<i64>, OneBotError> {
-    let Some(v) = params.get(key) else {
-        return Ok(None);
-    };
-    if v.is_null() || v.as_str() == Some("") {
-        return Ok(None);
-    }
-    let n = match v {
-        Value::Number(num) => num
-            .as_i64()
-            .or_else(|| num.as_f64().map(|f| f.trunc() as i64)),
-        Value::String(s) => s.trim().parse::<i64>().ok(),
-        _ => None,
-    }
-    .ok_or_else(|| OneBotError::BadParam(key.to_string(), "expected positive integer".into()))?;
-
-    if n < 1 {
-        return Err(OneBotError::BadParam(
-            key.to_string(),
-            "must be >= 1".into(),
-        ));
-    }
-    Ok(Some(n))
-}
-
-fn req_uint(params: &Value, key: &str) -> Result<i64, OneBotError> {
-    opt_uint(params, key)?
-        .ok_or_else(|| OneBotError::BadParam(key.to_string(), "missing required uint".into()))
-}
-
 fn opt_int(params: &Value, key: &str) -> Result<Option<i64>, OneBotError> {
     let Some(v) = params.get(key) else {
         return Ok(None);
@@ -78,6 +48,36 @@ fn opt_int(params: &Value, key: &str) -> Result<Option<i64>, OneBotError> {
             "expected integer".into(),
         )),
     }
+}
+
+fn opt_uint(params: &Value, key: &str) -> Result<Option<i64>, OneBotError> {
+    match opt_int(params, key)? {
+        Some(n) if n < 1 => Err(OneBotError::BadParam(
+            key.to_string(),
+            "must be >= 1".into(),
+        )),
+        other => Ok(other),
+    }
+}
+
+fn req_uint(params: &Value, key: &str) -> Result<i64, OneBotError> {
+    opt_uint(params, key)?
+        .ok_or_else(|| OneBotError::BadParam(key.to_string(), "missing required uint".into()))
+}
+
+fn opt_id(params: &Value, key: &str) -> Result<Option<i64>, OneBotError> {
+    match opt_int(params, key)? {
+        Some(0) => Err(OneBotError::BadParam(
+            key.to_string(),
+            "must be non-zero".into(),
+        )),
+        other => Ok(other),
+    }
+}
+
+fn req_id(params: &Value, key: &str) -> Result<i64, OneBotError> {
+    opt_id(params, key)?
+        .ok_or_else(|| OneBotError::BadParam(key.to_string(), "missing required id".into()))
 }
 
 fn req_msg_id(params: &Value, key: &str) -> Result<i32, OneBotError> {
@@ -780,7 +780,7 @@ impl Engine {
 
             "send_msg" => {
                 let msg_type = opt_str(params, "message_type").unwrap_or_default();
-                let group_id = opt_uint(params, "group_id")?;
+                let group_id = opt_id(params, "group_id")?;
                 let user_id = opt_uint(params, "user_id")?;
                 let is_group = if msg_type == "group" {
                     true
@@ -801,7 +801,7 @@ impl Engine {
                 }
                 self.send_segments(
                     if is_group {
-                        Some(req_uint(params, "group_id")?)
+                        Some(req_id(params, "group_id")?)
                     } else {
                         None
                     },
@@ -824,7 +824,7 @@ impl Engine {
                 self.send_segments(None, Some(user_id), &segs).await
             }
             "send_group_msg" => {
-                let group_id = req_uint(params, "group_id")?;
+                let group_id = req_id(params, "group_id")?;
                 let msg_val = params.get("message").ok_or_else(|| {
                     OneBotError::BadParam("message".into(), "missing message".into())
                 })?;
@@ -850,7 +850,7 @@ impl Engine {
                 Ok(Value::Null)
             }
             "send_group_forward_msg" => {
-                let group_id = req_uint(params, "group_id")?;
+                let group_id = req_id(params, "group_id")?;
                 let raw = params
                     .get("messages")
                     .or_else(|| params.get("message"))
@@ -868,7 +868,7 @@ impl Engine {
                 self.send_forward(None, Some(user_id), &segs).await
             }
             "send_forward_msg" => {
-                let group_id = opt_uint(params, "group_id")?;
+                let group_id = opt_id(params, "group_id")?;
                 let user_id = opt_uint(params, "user_id")?;
                 if group_id.is_none() && user_id.is_none() {
                     return Err(OneBotError::BadParam(
@@ -884,7 +884,7 @@ impl Engine {
                 self.send_forward(group_id, user_id, &segs).await
             }
             "upload_forward_msg" | "upload_foward_msg" => {
-                let group_id = opt_uint(params, "group_id")?;
+                let group_id = opt_id(params, "group_id")?;
                 let user_id = opt_uint(params, "user_id")?;
                 let raw = params
                     .get("messages")
@@ -928,7 +928,7 @@ impl Engine {
                         })
                         .unwrap_or(raw_id)
                 } else {
-                    if let Ok(Some(gid)) = opt_uint(params, "group_id") {
+                    if let Ok(Some(gid)) = opt_id(params, "group_id") {
                         session_hint = Some((true, gid));
                     } else if let Ok(Some(uid)) = opt_uint(params, "user_id") {
                         session_hint = Some((false, uid));
@@ -1004,7 +1004,7 @@ impl Engine {
                 self.send_segments(None, Some(user_id), &segs).await
             }
             "forward_group_single_msg" => {
-                let group_id = req_uint(params, "group_id")?;
+                let group_id = req_id(params, "group_id")?;
                 let mid = req_msg_id(params, "message_id")?;
                 let row = self
                     .store
@@ -1016,7 +1016,7 @@ impl Engine {
                 self.send_segments(Some(group_id), None, &segs).await
             }
             "get_group_msg_history" => {
-                let group_id = req_uint(params, "group_id")?;
+                let group_id = req_id(params, "group_id")?;
                 let count = opt_int(params, "count")?.unwrap_or(20).clamp(1, 200) as usize;
                 let reverse = get_bool(params, "reverse_order", true)?;
                 let StoreRead::History(messages) = self.store.read(StoreQuery::History {
@@ -1115,9 +1115,9 @@ impl Engine {
                 let group_id = if normalized == "friend_poke" {
                     None
                 } else if normalized == "group_poke" {
-                    Some(req_uint(params, "group_id")?)
+                    Some(req_id(params, "group_id")?)
                 } else {
-                    opt_uint(params, "group_id")?
+                    opt_id(params, "group_id")?
                 };
                 self.session
                     .execute(SessionCmd::Social(SocialOp::Poke { user_id, group_id }))
@@ -1241,7 +1241,7 @@ impl Engine {
                 Ok(Value::Array(items))
             }
             "get_group_info" => {
-                let group_id = req_uint(params, "group_id")?;
+                let group_id = req_id(params, "group_id")?;
                 let no_cache = get_bool(params, "no_cache", false)?;
                 let QueryResult::Groups(list) = self
                     .session
@@ -1272,7 +1272,7 @@ impl Engine {
                 }))
             }
             "get_group_member_list" => {
-                let group_id = req_uint(params, "group_id")?;
+                let group_id = req_id(params, "group_id")?;
                 let no_cache = get_bool(params, "no_cache", false)?;
                 let QueryResult::GroupMembers(members) = self
                     .session
@@ -1307,7 +1307,7 @@ impl Engine {
                 Ok(Value::Array(items))
             }
             "get_group_member_info" => {
-                let group_id = req_uint(params, "group_id")?;
+                let group_id = req_id(params, "group_id")?;
                 let user_id = req_uint(params, "user_id")?;
                 let no_cache = get_bool(params, "no_cache", false)?;
                 let QueryResult::GroupMembers(members) = self
@@ -1347,7 +1347,7 @@ impl Engine {
                 }))
             }
             "get_group_honor_info" => {
-                let group_id = req_uint(params, "group_id")?;
+                let group_id = req_id(params, "group_id")?;
                 Ok(json!({
                     "group_id": group_id,
                     "talkative_list": [],
@@ -1391,7 +1391,7 @@ impl Engine {
                 }))
             }
             "set_group_kick" => {
-                let group_id = req_uint(params, "group_id")?;
+                let group_id = req_id(params, "group_id")?;
                 let user_id = req_uint(params, "user_id")?;
                 let reject_add = get_bool(params, "reject_add_request", false)?;
                 self.session
@@ -1406,7 +1406,7 @@ impl Engine {
                 Ok(Value::Null)
             }
             "set_group_ban" => {
-                let group_id = req_uint(params, "group_id")?;
+                let group_id = req_id(params, "group_id")?;
                 let user_id = req_uint(params, "user_id")?;
                 let duration_secs = opt_int(params, "duration")?.unwrap_or(1800).max(0) as u32;
                 self.session
@@ -1421,7 +1421,7 @@ impl Engine {
                 Ok(Value::Null)
             }
             "set_group_whole_ban" => {
-                let group_id = req_uint(params, "group_id")?;
+                let group_id = req_id(params, "group_id")?;
                 let enable = get_bool(params, "enable", true)?;
                 self.session
                     .execute(SessionCmd::Group {
@@ -1432,7 +1432,7 @@ impl Engine {
                 Ok(Value::Null)
             }
             "set_group_admin" => {
-                let group_id = req_uint(params, "group_id")?;
+                let group_id = req_id(params, "group_id")?;
                 let user_id = req_uint(params, "user_id")?;
                 let enable = get_bool(params, "enable", true)?;
                 self.session
@@ -1444,7 +1444,7 @@ impl Engine {
                 Ok(Value::Null)
             }
             "set_group_card" => {
-                let group_id = req_uint(params, "group_id")?;
+                let group_id = req_id(params, "group_id")?;
                 let user_id = req_uint(params, "user_id")?;
                 let card = opt_str(params, "card").unwrap_or_default();
                 self.session
@@ -1456,7 +1456,7 @@ impl Engine {
                 Ok(Value::Null)
             }
             "set_group_name" => {
-                let group_id = req_uint(params, "group_id")?;
+                let group_id = req_id(params, "group_id")?;
                 let name = req_str(params, "group_name")?;
                 self.session
                     .execute(SessionCmd::Group {
@@ -1467,7 +1467,7 @@ impl Engine {
                 Ok(Value::Null)
             }
             "set_group_special_title" => {
-                let group_id = req_uint(params, "group_id")?;
+                let group_id = req_id(params, "group_id")?;
                 let user_id = req_uint(params, "user_id")?;
                 let title = opt_str(params, "special_title").unwrap_or_default();
                 self.session
@@ -1479,7 +1479,7 @@ impl Engine {
                 Ok(Value::Null)
             }
             "set_group_leave" => {
-                let group_id = req_uint(params, "group_id")?;
+                let group_id = req_id(params, "group_id")?;
                 self.session
                     .execute(SessionCmd::Group {
                         group_id,
@@ -1687,5 +1687,43 @@ mod tests {
         assert_eq!(reply_seg_id, m1_id.to_string());
 
         eng.stop().await;
+
+        // Verify negative group_id (e.g. Telegram supergroup) and >53-bit string user_id
+        let tg_sess: Arc<dyn ProtocolSession> =
+            SandboxSession::new(1_234_567_890_123_456_789, "TG-Bot".into(), -100_123_456_789);
+        tg_sess.set_online(true).await.unwrap();
+        let tg_store: Arc<dyn MessageStorePort> =
+            Arc::new(SqliteMessageStore::open_in_memory().unwrap());
+        let (dbg_tx, _) = broadcast::channel(16);
+        let tg_eng = Engine::new(tg_sess, tg_store, &OneBotConfig::default(), dbg_tx);
+
+        let neg_grp = tg_eng
+            .invoke(
+                "send_group_msg",
+                json!({ "group_id": "-100123456789", "message": "hi supergroup" }),
+                None,
+            )
+            .await;
+        assert_eq!(neg_grp.retcode, 0);
+
+        let neg_info = tg_eng
+            .invoke(
+                "get_group_info",
+                json!({ "group_id": -100_123_456_789i64 }),
+                None,
+            )
+            .await;
+        assert_eq!(neg_info.retcode, 0);
+        assert_eq!(neg_info.data["group_id"], -100_123_456_789i64);
+
+        let snow_priv = tg_eng
+            .invoke(
+                "send_private_msg",
+                json!({ "user_id": "1234567890123456789", "message": "hi snowflake" }),
+                None,
+            )
+            .await;
+        assert_eq!(snow_priv.retcode, 0);
+        tg_eng.stop().await;
     }
 }

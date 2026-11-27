@@ -336,38 +336,34 @@ async fn get_avatar(State(st): State<Arc<WebAppState>>, Path(id): Path<String>) 
     }
 
     if let Ok(id_i64) = id.parse::<i64>()
-        && id_i64 > 0
-        && st.orchestrator.saved_account(id_i64, "qq").is_some()
+        && let Some(avatar_url) = st.orchestrator.avatar_url(id_i64)
         && st.avatar_cache.len() < MAX_AVATAR_CACHE_ENTRIES
-    {
-        let qlogo_url = format!("https://q1.qlogo.cn/g?b=qq&nk={id_i64}&s=640");
-        if let Ok(resp) = st
+        && let Ok(resp) = st
             .http_client
-            .get(&qlogo_url)
+            .get(&avatar_url)
             .timeout(Duration::from_secs(3))
             .send()
             .await
-            && resp.status().is_success()
+        && resp.status().is_success()
+    {
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| s.starts_with("image/") && !s.contains("svg"))
+            .unwrap_or("image/jpeg")
+            .to_string();
+        if let Ok(bytes) = resp.bytes().await
+            && !bytes.is_empty()
+            && bytes.len() <= 2 * 1024 * 1024
         {
-            let ct = resp
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|s| s.starts_with("image/") && !s.contains("svg"))
-                .unwrap_or("image/jpeg")
-                .to_string();
-            if let Ok(bytes) = resp.bytes().await
-                && !bytes.is_empty()
-                && bytes.len() <= 2 * 1024 * 1024
-            {
-                let vec_bytes = bytes.to_vec();
-                if st.avatar_cache.len() < MAX_AVATAR_CACHE_ENTRIES {
-                    st.avatar_cache
-                        .insert(id.clone(), (ct.clone(), vec_bytes.clone()));
-                }
-                return (StatusCode::OK, [(header::CONTENT_TYPE, ct)], vec_bytes).into_response();
+            let vec_bytes = bytes.to_vec();
+            if st.avatar_cache.len() < MAX_AVATAR_CACHE_ENTRIES {
+                st.avatar_cache
+                    .insert(id.clone(), (ct.clone(), vec_bytes.clone()));
             }
+            return (StatusCode::OK, [(header::CONTENT_TYPE, ct)], vec_bytes).into_response();
         }
     }
 

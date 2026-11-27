@@ -15,18 +15,22 @@ pub struct PersistedAccount {
 }
 
 fn is_secret_key(key: &str) -> bool {
-    matches!(
-        key,
-        "signServerToken"
-            | "sign_server_token"
-            | "signToken"
-            | "sign_token"
-            | "secret"
-            | "token"
-            | "accessToken"
-            | "access_token"
-            | "password"
-    )
+    let lower = key.to_ascii_lowercase();
+    [
+        "token",
+        "secret",
+        "password",
+        "apikey",
+        "api_key",
+        "apihash",
+        "api_hash",
+        "aeskey",
+        "aes_key",
+        "privatekey",
+        "private_key",
+    ]
+    .iter()
+    .any(|pat| lower.contains(pat))
 }
 
 fn is_sign_token_key(key: &str) -> bool {
@@ -336,5 +340,22 @@ mod tests {
         );
         assert!(merged_changed_url.get("signServerToken").is_none());
         assert_eq!(merged_changed_url["deviceName"], "XBot-Custom");
+
+        let multi_proto = json!({
+            "botToken": "discord_tok",
+            "appSecret": "wechat_sec",
+            "encodingAesKey": "wechat_aes",
+            "apiKey": "tg_key",
+            "publicKey": "ed25519_pub"
+        });
+        let redacted_mp = PersistedAccount::redact_settings(&multi_proto);
+        assert_eq!(redacted_mp["botToken"], "[REDACTED]");
+        assert_eq!(redacted_mp["appSecret"], "[REDACTED]");
+        assert_eq!(redacted_mp["encodingAesKey"], "[REDACTED]");
+        assert_eq!(redacted_mp["apiKey"], "[REDACTED]");
+        assert_eq!(redacted_mp["publicKey"], "ed25519_pub");
+        let merged_mp = PersistedAccount::merge_settings(&multi_proto, redacted_mp);
+        assert_eq!(merged_mp["botToken"], "discord_tok");
+        assert_eq!(merged_mp["encodingAesKey"], "wechat_aes");
     }
 }

@@ -152,14 +152,15 @@ async function submitCreateAccount() {
     }
   }
 
-  let parsedBotId: number | undefined
-  if (createForm.botIdInput.trim()) {
-    const num = Number.parseInt(createForm.botIdInput.trim(), 10)
-    if (!Number.isFinite(num) || num <= 0) {
-      pushToast('实例 ID 必须为正整数（留空自动分配）', 'error')
+  let parsedBotId: number | string | undefined
+  const rawBotId = createForm.botIdInput.trim()
+  if (rawBotId) {
+    if (!/^[1-9]\d{0,18}$/.test(rawBotId) || BigInt(rawBotId) > BigInt('9223372036854775807')) {
+      pushToast('实例 ID 必须为 64 位以内的正整数（留空自动分配）', 'error')
       return
     }
-    parsedBotId = num
+    const asNum = Number(rawBotId)
+    parsedBotId = Number.isSafeInteger(asNum) ? asNum : rawBotId
   }
 
   creating.value = true

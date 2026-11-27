@@ -57,7 +57,7 @@ impl ProtocolFactory for SandboxFactory {
                 v.as_i64()
                     .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
             })
-            .filter(|&g| g > 0)
+            .filter(|&g| g != 0)
             .unwrap_or(888_001);
         Ok(SandboxSession::new(bot_id, nickname, default_group))
     }
@@ -291,6 +291,7 @@ impl SandboxSession {
             nickname: nick,
             online: self.online.load(Ordering::SeqCst),
             uptime_secs: self.uptime(),
+            avatar_url: None,
         }
     }
 

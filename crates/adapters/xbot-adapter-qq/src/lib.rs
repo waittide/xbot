@@ -293,6 +293,8 @@ impl QqSession {
             nickname: nick,
             online: cur.as_ref().is_some_and(|c| c.is_online()),
             uptime_secs: cur.map_or(0, |c| c.uptime_secs()),
+            avatar_url: (self.bot_id > 0)
+                .then(|| format!("https://q1.qlogo.cn/g?b=qq&nk={}&s=640", self.bot_id)),
         }
     }
 

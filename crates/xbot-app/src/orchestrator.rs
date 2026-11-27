@@ -64,12 +64,35 @@ pub struct AccountStorageRow {
 #[serde(rename_all = "camelCase")]
 pub struct CreateAccountCommand {
     pub protocol: String,
+    #[serde(default, deserialize_with = "de_opt_i64")]
     pub bot_id: Option<i64>,
     pub nickname: Option<String>,
     #[serde(default = "default_true")]
     pub auto_connect: bool,
     #[serde(default)]
     pub settings: Value,
+}
+
+fn de_opt_i64<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<Value>::deserialize(deserializer)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .ok_or_else(|| serde::de::Error::custom("invalid 64-bit integer"))
+            .map(Some),
+        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<i64>()
+            .map(Some)
+            .map_err(|_| serde::de::Error::custom("invalid 64-bit integer")),
+        _ => Err(serde::de::Error::custom(
+            "expected integer or numeric string",
+        )),
+    }
 }
 
 fn default_true() -> bool {
@@ -198,6 +221,10 @@ impl BotOrchestrator {
             bot.auto_connect,
             bot.settings.clone(),
         ))
+    }
+
+    pub fn avatar_url(&self, bot_id: i64) -> Option<String> {
+        self.bots.get(&bot_id)?.session.state().avatar_url
     }
 
     pub async fn manage(
@@ -924,6 +951,7 @@ mod tests {
                 nickname: self.nickname.clone(),
                 online: self.online.load(Ordering::SeqCst),
                 uptime_secs: 0,
+                avatar_url: None,
             }
         }
 

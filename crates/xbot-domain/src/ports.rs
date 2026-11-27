@@ -44,6 +44,7 @@ pub struct SessionState {
     pub nickname: String,
     pub online: bool,
     pub uptime_secs: i64,
+    pub avatar_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]

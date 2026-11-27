@@ -55,7 +55,7 @@ pub(crate) async fn require_web_auth(
             && !path.starts_with("/api/config/")
             && !path.starts_with("/api/debug/")
             && !path.starts_with("/api/logs/export")
-            && !path.starts_with("/api/accounts/qq/");
+            && !path.starts_with("/api/accounts/");
         let allowed = method == Method::HEAD
             || method == Method::OPTIONS
             || is_safe_bootstrap_get
