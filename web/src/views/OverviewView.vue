@@ -16,7 +16,6 @@ import {
   appStore,
   ensureAccountsLoaded,
   refreshAccountsAndConnections,
-  refreshConnectionsOnly,
 } from '../stores/app'
 import {
   botStatusBadge,
@@ -70,10 +69,7 @@ async function handleRefreshAll() {
 
 onMounted(async () => {
   await Promise.all([ensureAccountsLoaded(), fetchTelemetry()])
-  pollTimer = window.setInterval(() => {
-    void fetchTelemetry()
-    void refreshConnectionsOnly()
-  }, 5000)
+  pollTimer = window.setInterval(fetchTelemetry, 5000)
 })
 
 onUnmounted(() => {

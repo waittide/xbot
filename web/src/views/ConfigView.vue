@@ -21,7 +21,6 @@ import {
   ensureAccountsLoaded,
   pushToast,
   refreshAccountsAndConnections,
-  refreshConnectionsOnly,
 } from '../stores/app'
 import { formatBotOptionLabel } from '../utils/format'
 
@@ -81,8 +80,6 @@ const expandedKeys = reactive<Record<string, boolean>>({})
 const unsavedPrompt = ref<UnsavedPrompt | null>(null)
 
 let allowLeaveOnce = false
-let connPollTimer: number | null = null
-let postSaveTimer: number | null = null
 
 const botSelectOptions = computed<SelectOption[]>(() =>
   appStore.accounts.map((acc) => ({ value: acc.botId, label: formatBotOptionLabel(acc) })),
@@ -117,10 +114,7 @@ async function loadConfig(botId: string) {
   }
   loading.value = true
   try {
-    const [res] = await Promise.all([
-      apiFetch<{ config: OneBotConfig }>(`/api/config/${botId}`),
-      refreshConnectionsOnly(),
-    ])
+    const res = await apiFetch<{ config: OneBotConfig }>(`/api/config/${botId}`)
     config.value = res.config
     savedSnapshot.value = JSON.stringify(res.config)
   } catch (e) {
@@ -145,8 +139,6 @@ async function saveConfig(): Promise<boolean> {
     if (res.config) config.value = res.config
     savedSnapshot.value = JSON.stringify(config.value)
     await refreshAccountsAndConnections()
-    if (postSaveTimer !== null) window.clearTimeout(postSaveTimer)
-    postSaveTimer = window.setTimeout(() => void refreshConnectionsOnly(), 900)
     if (res.errors?.length) {
       pushToast(`部分节点启动失败：${res.errors.join('; ')}`, 'error')
     } else {
@@ -267,14 +259,11 @@ onMounted(async () => {
     selectedBotId.value = initId
     await loadConfig(initId)
   }
-  connPollTimer = window.setInterval(() => void refreshConnectionsOnly(), 3000)
 })
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('beforeunload', onBeforeUnload)
-  if (connPollTimer !== null) window.clearInterval(connPollTimer)
-  if (postSaveTimer !== null) window.clearTimeout(postSaveTimer)
 })
 </script>
 

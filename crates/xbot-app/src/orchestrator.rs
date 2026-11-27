@@ -391,6 +391,18 @@ impl BotOrchestrator {
             .send(json!({ "resource": "connections", "data": snap.connections }));
     }
 
+    fn adapter_notifier(self: &Arc<Self>) -> Arc<dyn Fn() + Send + Sync> {
+        let weak = Arc::downgrade(self);
+        Arc::new(move || {
+            if let Some(orch) = weak.upgrade() {
+                let connections = orch.snapshot().connections;
+                let _ = orch
+                    .state_tx
+                    .send(json!({ "resource": "connections", "data": connections }));
+            }
+        })
+    }
+
     fn spawn_event_listener(
         self: &Arc<Self>,
         bot_id: i64,
@@ -457,11 +469,12 @@ impl BotOrchestrator {
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
 
-        let onebot = OneBotRuntime::new(
+        let onebot = OneBotRuntime::with_status_notifier(
             Arc::clone(&session),
             Arc::clone(&store),
             ob_cfg.clone(),
             self.debug_tx.clone(),
+            self.adapter_notifier(),
         );
         let apply_errors = onebot.apply_config(ob_cfg).await;
         if !apply_errors.is_empty() {
@@ -635,11 +648,12 @@ impl BotOrchestrator {
             let store = Arc::clone(&old_bot.store);
             Self::teardown_bot(old_bot).await;
 
-            let onebot = OneBotRuntime::new(
+            let onebot = OneBotRuntime::with_status_notifier(
                 Arc::clone(&session),
                 Arc::clone(&store),
                 ob_cfg.clone(),
                 self.debug_tx.clone(),
+                self.adapter_notifier(),
             );
             let _ = onebot.apply_config(ob_cfg).await;
 
@@ -676,11 +690,12 @@ impl BotOrchestrator {
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
 
-        let onebot = OneBotRuntime::new(
+        let onebot = OneBotRuntime::with_status_notifier(
             Arc::clone(&session),
             Arc::clone(&store),
             ob_cfg.clone(),
             self.debug_tx.clone(),
+            self.adapter_notifier(),
         );
         let _ = onebot.apply_config(ob_cfg).await;
 
@@ -1236,6 +1251,58 @@ mod tests {
         assert_eq!(summary.settings["signServerToken"], "[REDACTED]");
         let (_, _, raw_saved) = orch.saved_account(700_000_001, "mock").unwrap();
         assert_eq!(raw_saved["signServerToken"], "secret_bearer_tok_123");
+
+        orch.manage(LifecycleCmd::ShutdownAll).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_reverse_ws_adapter_pushes_live_connection_status_events() {
+        let (_repo, orch) = setup_orchestrator();
+        orch.manage(LifecycleCmd::Create(CreateAccountCommand {
+            protocol: "mock".into(),
+            bot_id: Some(80011),
+            nickname: Some("WsLiveBot".into()),
+            auto_connect: true,
+            settings: json!({}),
+        }))
+        .await
+        .unwrap();
+
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let (mut state_rx, _) = orch.streams();
+
+        let mut cfg = xbot_onebot::OneBotConfig::default();
+        cfg.networks.ws_clients.push(xbot_onebot::WsClientConfig {
+            name: "rev-live".into(),
+            enabled: true,
+            url: format!("ws://127.0.0.1:{closed_port}/ws"),
+            role: xbot_onebot::WsRole::Api,
+            reconnect_interval_ms: 1_000,
+            max_payload_bytes: 1024 * 1024,
+            access_token: String::new(),
+            message_format: xbot_onebot::MessageFormat::Array,
+            report_self_message: false,
+        });
+        orch.gateway(80011, GatewayOp::SetConfig(cfg))
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(msg) = state_rx.recv().await
+                    && msg["resource"] == "connections"
+                    && msg["data"]
+                        .as_array()
+                        .is_some_and(|arr| arr.iter().any(|c| c["adapters"][0]["status"] == "down"))
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("SSE stream should receive live `down` transition when WS connect fails");
 
         orch.manage(LifecycleCmd::ShutdownAll).await.unwrap();
     }

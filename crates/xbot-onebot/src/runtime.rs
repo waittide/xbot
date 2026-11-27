@@ -4,7 +4,7 @@ use serde_json::Value;
 use tokio::sync::{RwLock, broadcast};
 use xbot_domain::{MessageStorePort, ProtocolSession};
 
-use crate::adapters::AdapterManager;
+use crate::adapters::{AdapterManager, StatusNotifier};
 use crate::config::OneBotConfig;
 use crate::engine::Engine;
 use crate::types::{AdapterStatus, ApiResponse, WireFrame};
@@ -22,11 +22,21 @@ impl OneBotRuntime {
         initial_config: OneBotConfig,
         debug_tx: broadcast::Sender<WireFrame>,
     ) -> Arc<Self> {
+        Self::with_status_notifier(session, store, initial_config, debug_tx, Arc::new(|| {}))
+    }
+
+    pub fn with_status_notifier(
+        session: Arc<dyn ProtocolSession>,
+        store: Arc<dyn MessageStorePort>,
+        initial_config: OneBotConfig,
+        debug_tx: broadcast::Sender<WireFrame>,
+        on_status_change: StatusNotifier,
+    ) -> Arc<Self> {
         let engine = Engine::new(session, store, &initial_config, debug_tx);
         Arc::new(Self {
             config: RwLock::new(initial_config),
             engine,
-            adapters: AdapterManager::new(),
+            adapters: AdapterManager::new(on_status_change),
         })
     }
 
@@ -405,7 +415,17 @@ mod tests {
             ..Default::default()
         };
 
-        let rt = OneBotRuntime::new(Arc::clone(&session), store, cfg.clone(), dbg_tx);
+        let notify_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_cl = Arc::clone(&notify_hits);
+        let rt = OneBotRuntime::with_status_notifier(
+            Arc::clone(&session),
+            store,
+            cfg.clone(),
+            dbg_tx,
+            Arc::new(move || {
+                hits_cl.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }),
+        );
         let errs = rt.apply_config(cfg).await;
         assert!(errs.is_empty(), "ws bind errors: {errs:?}");
 
@@ -454,6 +474,7 @@ mod tests {
         assert_eq!(rev_json["retcode"], 0);
         assert_eq!(rev_json["echo"], "rev-bin-1");
         assert_eq!(rev_json["data"]["user_id"], 100_861_002);
+        assert!(notify_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
 
         rt.shutdown().await;
     }

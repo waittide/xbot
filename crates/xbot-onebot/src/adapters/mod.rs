@@ -16,6 +16,27 @@ use crate::engine::Engine;
 use crate::types::AdapterStatus;
 use util::now_unix_ms;
 
+pub type StatusNotifier = Arc<dyn Fn() + Send + Sync>;
+
+pub(super) fn set_adapter_status(
+    statuses: &DashMap<String, AdapterStatus>,
+    notify: &StatusNotifier,
+    key: String,
+    next: AdapterStatus,
+) {
+    let changed = match statuses.insert(key, next.clone()) {
+        Some(prev) => {
+            prev.status != next.status
+                || prev.detail != next.detail
+                || prev.last_error != next.last_error
+        }
+        None => true,
+    };
+    if changed {
+        notify();
+    }
+}
+
 struct RunningPool {
     shutdowns: Vec<broadcast::Sender<()>>,
     tasks: JoinSet<()>,
@@ -23,19 +44,21 @@ struct RunningPool {
 
 pub struct AdapterManager {
     statuses: Arc<DashMap<String, AdapterStatus>>,
+    on_change: StatusNotifier,
     running: Mutex<RunningPool>,
 }
 
 impl Default for AdapterManager {
     fn default() -> Self {
-        Self::new()
+        Self::new(Arc::new(|| {}))
     }
 }
 
 impl AdapterManager {
-    pub fn new() -> Self {
+    pub fn new(on_change: StatusNotifier) -> Self {
         Self {
             statuses: Arc::new(DashMap::new()),
+            on_change,
             running: Mutex::new(RunningPool {
                 shutdowns: Vec::new(),
                 tasks: JoinSet::new(),
@@ -128,6 +151,7 @@ impl AdapterManager {
                 Arc::clone(engine),
                 hc.clone(),
                 Arc::clone(&self.statuses),
+                Arc::clone(&self.on_change),
                 shut_rx,
                 &mut guard.tasks,
             );
@@ -199,6 +223,7 @@ impl AdapterManager {
                 Arc::clone(engine),
                 wc.clone(),
                 Arc::clone(&self.statuses),
+                Arc::clone(&self.on_change),
                 shut_rx,
                 &mut guard.tasks,
             );

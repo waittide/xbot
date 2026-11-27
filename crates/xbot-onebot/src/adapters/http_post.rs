@@ -9,6 +9,7 @@ use tokio::sync::{Semaphore, broadcast};
 use tokio::task::JoinSet;
 
 use super::util::now_unix_ms;
+use super::{StatusNotifier, set_adapter_status};
 use crate::config::HttpClientConfig;
 use crate::converter::shape_event_for_adapter;
 use crate::engine::Engine;
@@ -50,6 +51,7 @@ pub fn spawn_http_post(
     engine: Arc<Engine>,
     cfg: HttpClientConfig,
     statuses: Arc<DashMap<String, AdapterStatus>>,
+    on_change: StatusNotifier,
     mut shutdown: broadcast::Receiver<()>,
     outer_tasks: &mut JoinSet<()>,
 ) {
@@ -101,6 +103,7 @@ pub fn spawn_http_post(
                     let client = client.clone();
                     let cfg = cfg.clone();
                     let statuses = Arc::clone(&statuses);
+                    let on_change = Arc::clone(&on_change);
                     let key = key.clone();
                     let eng = Arc::clone(&engine);
 
@@ -122,7 +125,9 @@ pub fn spawn_http_post(
 
                         match req.body(body_bytes).send().await {
                             Ok(resp) if resp.status().is_success() => {
-                                statuses.insert(
+                                set_adapter_status(
+                                    &statuses,
+                                    &on_change,
                                     key,
                                     AdapterStatus {
                                         name: cfg.name,
@@ -147,7 +152,9 @@ pub fn spawn_http_post(
                             }
                             Ok(resp) => {
                                 let err_msg = format!("HTTP {}", resp.status());
-                                statuses.insert(
+                                set_adapter_status(
+                                    &statuses,
+                                    &on_change,
                                     key,
                                     AdapterStatus {
                                         name: cfg.name,
@@ -160,7 +167,9 @@ pub fn spawn_http_post(
                                 );
                             }
                             Err(e) => {
-                                statuses.insert(
+                                set_adapter_status(
+                                    &statuses,
+                                    &on_change,
                                     key,
                                     AdapterStatus {
                                         name: cfg.name,

@@ -12,6 +12,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use super::util::now_unix_ms;
+use super::{StatusNotifier, set_adapter_status};
 use crate::config::WsClientConfig;
 use crate::converter::{make_heartbeat_event, make_lifecycle_event, shape_event_for_adapter};
 use crate::engine::Engine;
@@ -23,6 +24,7 @@ pub fn spawn_ws_client(
     engine: Arc<Engine>,
     cfg: WsClientConfig,
     statuses: Arc<DashMap<String, AdapterStatus>>,
+    on_change: StatusNotifier,
     mut shutdown: broadcast::Receiver<()>,
     tasks: &mut JoinSet<()>,
 ) {
@@ -46,7 +48,9 @@ pub fn spawn_ws_client(
             let mut req = match cfg.url.as_str().into_client_request() {
                 Ok(r) => r,
                 Err(e) => {
-                    statuses.insert(
+                    set_adapter_status(
+                        &statuses,
+                        &on_change,
                         key.clone(),
                         AdapterStatus {
                             name: cfg.name.clone(),
@@ -87,7 +91,9 @@ pub fn spawn_ws_client(
 
             match conn_res {
                 Ok((ws_stream, _)) => {
-                    statuses.insert(
+                    set_adapter_status(
+                        &statuses,
+                        &on_change,
                         key.clone(),
                         AdapterStatus {
                             name: cfg.name.clone(),
@@ -229,7 +235,9 @@ pub fn spawn_ws_client(
                     if should_exit {
                         break;
                     }
-                    statuses.insert(
+                    set_adapter_status(
+                        &statuses,
+                        &on_change,
                         key.clone(),
                         AdapterStatus {
                             name: cfg.name.clone(),
@@ -242,7 +250,9 @@ pub fn spawn_ws_client(
                     );
                 }
                 Err(e) => {
-                    statuses.insert(
+                    set_adapter_status(
+                        &statuses,
+                        &on_change,
                         key.clone(),
                         AdapterStatus {
                             name: cfg.name.clone(),
