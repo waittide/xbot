@@ -1,5 +1,10 @@
 # XBot
 
+[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-stable%20%C2%B7%20edition%202024-orange.svg)](Cargo.toml)
+[![Vue](https://img.shields.io/badge/web-Vue%203%20%2B%20Vite%20%2B%20Tailwind-42b883.svg)](web)
+[![Docker](https://img.shields.io/badge/ghcr.io-xbot-2496ed.svg)](https://github.com/waittide/xbot/pkgs/container/xbot)
+
 **XBot** 是一个采用 **Rust (Edition 2024)** 与 **DDD（领域驱动设计）+ 六边形架构（Ports & Adapters）** 实现的标准 **OneBot v11 北向网关**，配套基于 **Vue 3 + Tailwind CSS v4** 构建的 **Google Material Design 3 (Material You)** Web 管理控制台（`web/`）。
 
 项目将对外标准接口与底层即时通讯协议彻底解耦：
@@ -87,7 +92,26 @@
 
 ## 快速开始
 
-### 1. 构建前端控制台 (`web/`)
+### 使用 Docker（推荐）
+
+多架构镜像（`linux/amd64`、`linux/arm64`）由 GitHub Actions 自动构建并推送到 GHCR：`main` 分支滚动发布 `dev`（每次推送更新并附 `sha-<提交>` 标签），打语义化标签发布对应版本号并更新 `latest`。
+
+```bash
+# 工作数据落在宿主机 ./data（自动维护 config/ 与 data/）；容器以 uid/gid 1000 运行，首次挂载需先授权
+mkdir -p ./data && sudo chown -R 1000:1000 ./data
+
+docker run -d --name xbot \
+  -p 5099:5099 \
+  -e TZ=Asia/Shanghai \
+  -v "$PWD/data:/data" \
+  ghcr.io/waittide/xbot:latest
+```
+
+仓库根目录提供了等价的 `docker-compose.yml`，执行 `docker compose up -d` 即可启动（首次未设置 `XBOT_WEB_PASSWORD` 时可通过 `docker compose logs -f` 查看初始密码）；将 `image` 替换为 `build: .` 即可改为从源码本地构建。若在控制台启用了独立的 OneBot v11 HTTP / 正向 WS 端口，请将对应网关监听地址设为 `0.0.0.0` 并在容器中一并映射该端口。启动时会自动自检工作目录可写权限，属主不匹配时将直接提示需要执行的 `chown` 命令。
+
+### 从源码构建
+
+#### 1. 构建前端控制台 (`web/`)
 
 ```bash
 cd web
@@ -96,7 +120,7 @@ pnpm run build
 cd ..
 ```
 
-### 2. 编译并启动 XBot 服务端
+#### 2. 编译并启动 XBot 服务端
 
 ```bash
 # 可通过环境变量或 CLI 参数指定初始管理员密码、监听地址与目录

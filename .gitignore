@@ -1,4 +1,6 @@
 /target
+/build
+/dist
 /data
 /config
 /web/node_modules
