@@ -4,7 +4,8 @@ mod ops_api;
 mod state;
 pub mod web_api;
 
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dashmap::DashMap;
@@ -26,6 +27,7 @@ pub struct ServerOptions {
 
 pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
     let log_hub = LogHub::init_global();
+    ensure_work_dir(&opts.work_dir)?;
     let config_dir = opts.work_dir.join("config");
     let data_dir = opts.work_dir.join("data");
 
@@ -81,7 +83,7 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
+        wait_shutdown_signal().await;
         tracing::info!("Shutting down XBot instances and OneBot v11 adapters...");
     })
     .await
@@ -89,4 +91,112 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
 
     let _ = orchestrator.manage(LifecycleCmd::ShutdownAll).await;
     Ok(())
+}
+
+/// 启动自检：确保工作目录及其下的 `config/`、`data/` 存在且当前运行用户可写。
+///
+/// 容器部署最常见的问题是挂载宿主机目录后属主与容器内运行用户（镜像固定为 uid/gid 1000）不一致；
+/// 提前通过真实写入探针检测，可在进入 SQLite 或配置持久化前直接给出明确的授权提示。
+fn ensure_work_dir(work_dir: &Path) -> Result<(), String> {
+    ensure_writable_dir(work_dir)?;
+    ensure_writable_dir(&work_dir.join("config"))?;
+    ensure_writable_dir(&work_dir.join("data"))?;
+    Ok(())
+}
+
+fn ensure_writable_dir(dir: &Path) -> Result<(), String> {
+    const HINT: &str = concat!(
+        "容器部署请确认挂载目录的属主与容器内运行用户一致（镜像内为 uid/gid 1000）：\n",
+        "  mkdir -p <宿主机目录> && sudo chown -R 1000:1000 <宿主机目录>",
+    );
+
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("无法创建数据目录 {}: {e}\n{HINT}", dir.display()))?;
+
+    let probe = dir.join(".write-probe");
+    fs::write(&probe, b"")
+        .map_err(|e| format!("数据目录 {} 不可写: {e}\n{HINT}", dir.display()))?;
+    let _ = fs::remove_file(&probe);
+    Ok(())
+}
+
+/// 等待任一停机信号（Ctrl+C / Unix SIGTERM）。
+async fn wait_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(e) => {
+                tracing::warn!("failed to install SIGTERM handler: {e}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("xbot_work_dir_{tag}_{}", rand::random::<u64>()))
+    }
+
+    #[test]
+    fn ensure_work_dir_creates_dirs_without_leftover_probe() {
+        let dir = temp_path("create");
+        ensure_work_dir(&dir).unwrap();
+        assert!(dir.join("config").is_dir());
+        assert!(dir.join("data").is_dir());
+        assert!(!dir.join(".write-probe").exists());
+        assert!(!dir.join("config/.write-probe").exists());
+        assert!(!dir.join("data/.write-probe").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ensure_work_dir_rejects_path_taken_by_file() {
+        let path = temp_path("file");
+        fs::write(&path, b"x").unwrap();
+
+        let err = ensure_work_dir(&path).unwrap_err();
+        assert!(err.contains("无法创建数据目录"), "{err}");
+        assert!(err.contains("chown"), "{err}");
+
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_work_dir_rejects_readonly_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_path("readonly");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let res = ensure_work_dir(&dir);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        // root 忽略权限位写入仍会成功，非 root 下必须报不可写与 chown 提示
+        if let Err(err) = res {
+            assert!(err.contains("不可写"), "{err}");
+            assert!(err.contains("chown"), "{err}");
+        }
+    }
 }
