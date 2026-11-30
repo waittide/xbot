@@ -1,0 +1,38 @@
+# XBot 单容器部署示例。
+#
+#   docker compose up -d       # 启动
+#   docker compose logs -f     # 看日志（未设 XBOT_WEB_PASSWORD 时由此查看初始密码）
+#   docker compose pull        # 升级到最新镜像
+#
+# 所有状态（config/ 与 data/，含账号配置、OneBot 网关配置、SQLite 消息库）均落在挂载目录中，
+# 迁移或备份只需搬这一个目录。
+
+services:
+  xbot:
+    image: ghcr.io/waittide/xbot:latest
+    # 想从源码本地构建时，注释掉上面的 image，改用：
+    # build: .
+    container_name: xbot
+    restart: unless-stopped
+    ports:
+      # Web 控制台端口（左侧宿主机端口可按需修改）
+      - "5099:5099"
+      # 若在控制台中开启了独立的 OneBot v11 HTTP / 正向 WS 监听端口，请将网关监听地址设为 0.0.0.0 并在此映射：
+      # - "3000:3000"
+      # - "3001:3001"
+    environment:
+      # 容器内工作数据根目录，需与下面挂载点的右侧一致
+      XBOT_DATA_DIR: /data
+      TZ: Asia/Shanghai
+      # 可选：首次初始化时的管理员强密码（未设置时自动生成并打印在容器日志中）
+      # XBOT_WEB_PASSWORD: "YourStrongPassword123!"
+      # 可选：QQ 南向适配器全局默认签名服务地址与 Token
+      # XBOT_QQ_SIGN_URL: "http://ntqq-sign:13006/api/sign"
+      # XBOT_QQ_SIGN_TOKEN: ""
+    volumes:
+      # 宿主机目录:容器内数据目录 —— 只改冒号左边，就能把数据放到任意位置
+      - ./data:/data
+    # 容器内以 uid/gid 1000 运行，首次挂载宿主机目录需先授权：
+    #   mkdir -p ./data && sudo chown -R 1000:1000 ./data
+    # 不想授权也可以直接以 root 运行（省事但安全性略低）：
+    # user: "0:0"
