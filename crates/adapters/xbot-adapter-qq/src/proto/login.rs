@@ -5,6 +5,9 @@ use prost::Message;
 pub const NT_LOGIN_ERROR_PROOF_WATER: u64 = 140_022_008;
 pub const NT_LOGIN_ERROR_NEW_DEVICE: u64 = 140_022_010;
 pub const NT_LOGIN_ERROR_UNUSUAL_DEVICE: u64 = 140_022_011;
+pub const NT_LOGIN_ERROR_EXPIRE_TICKET: u64 = 140_022_014;
+pub const NT_LOGIN_ERROR_KICKED_TICKET: u64 = 140_022_015;
+pub const NT_LOGIN_ERROR_ILLEGAL_TICKET: u64 = 140_022_016;
 
 #[derive(Clone, PartialEq, Message)]
 pub struct QrExtInfo {
@@ -476,16 +479,6 @@ pub struct SsoHeartBeatRequest {
 pub struct SilenceState {
     #[prost(uint32, tag = "1")]
     pub local_silence: u32,
-}
-
-#[derive(Clone, PartialEq, Message)]
-pub struct SsoUnregister {
-    #[prost(uint32, tag = "1")]
-    pub reg_type: u32,
-    #[prost(message, optional, tag = "2")]
-    pub device_info: Option<DeviceInfo>,
-    #[prost(uint32, tag = "3")]
-    pub user_trigger: u32,
 }
 
 #[derive(Clone, PartialEq, Message)]

@@ -109,13 +109,6 @@ impl MsfTransport {
             .unwrap_or(5_000_000)
     }
 
-    pub async fn send_raw(&self, frame: Vec<u8>) -> Result<()> {
-        self.outbound_tx
-            .send(frame)
-            .await
-            .map_err(|_| NtqqError::Closed("writer task closed".to_string()))
-    }
-
     pub fn dispatch_packet(&self, pkt: SsoPacket) -> Option<SsoPacket> {
         if let Some((_, waiter)) = self.pending.remove(&pkt.sequence) {
             let _ = waiter.send(pkt);

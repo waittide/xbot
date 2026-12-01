@@ -50,7 +50,11 @@ use crate::transport::{MSF_HOST_IPV4, MSF_HOST_IPV6, MsfTransport, TransportEven
 const MAX_FORWARD_CACHE: usize = 1_024;
 const MAX_MEDIA_UUID_CACHE: usize = 4_096;
 const HIGHWAY_SESSION_TTL: Duration = Duration::from_secs(30 * 60);
-const AUTO_RECONNECT_BACKOFF_SECS: [u64; 5] = [2, 5, 10, 20, 30];
+const AUTO_RECONNECT_BACKOFF_SECS: [u64; 6] = [2, 5, 10, 20, 30, 60];
+const DEFAULT_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const DEFAULT_SSO_HEARTBEAT_EVERY: u32 = 27; // 27 * 10s = 270s
+const MAX_CONSECUTIVE_ALIVE_FAILURES: u32 = 3;
+const MAX_CONSECUTIVE_SSO_HB_FAILURES: u32 = 2;
 
 fn now_secs() -> i64 {
     SystemTime::now()
@@ -76,6 +80,8 @@ pub struct NtqqClient {
     manual_stop: AtomicBool,
     reconnecting: AtomicBool,
     reconnect_cancel: Notify,
+    alive_interval: Duration,
+    sso_heartbeat_every: u32,
     event_tx: broadcast::Sender<DomainEvent>,
     uid_by_uin: DashMap<i64, String>,
     uin_by_uid: DashMap<String, i64>,
@@ -127,6 +133,58 @@ impl NtqqClient {
             manual_stop: AtomicBool::new(false),
             reconnecting: AtomicBool::new(false),
             reconnect_cancel: Notify::new(),
+            alive_interval: DEFAULT_ALIVE_INTERVAL,
+            sso_heartbeat_every: DEFAULT_SSO_HEARTBEAT_EVERY,
+            event_tx,
+            uid_by_uin: DashMap::new(),
+            uin_by_uid: DashMap::new(),
+            friends: DashMap::new(),
+            groups: DashMap::new(),
+            group_members: DashMap::new(),
+            forward_cache: DashMap::new(),
+            media_uuid_by_file: DashMap::new(),
+            highway_session: Mutex::new(None),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn with_heartbeat_timing(
+        config: BotConfig,
+        keystore: BotKeystore,
+        event_tx: broadcast::Sender<DomainEvent>,
+        alive_interval: Duration,
+        sso_heartbeat_every: u32,
+    ) -> Arc<Self> {
+        let app_info = BotAppInfo::for_protocol(config.protocol);
+        let sign_provider: Arc<dyn BotSignProvider> =
+            Arc::new(DefaultSignProvider::from_config_with_global(
+                config.sign_url.as_deref(),
+                config.sign_token.as_deref(),
+                config.global_sign.clone(),
+            ));
+
+        Arc::new(Self {
+            config,
+            app_info: RwLock::new(app_info),
+            app_info_synced: AtomicBool::new(false),
+            app_info_sync_lock: Mutex::new(()),
+            keystore: RwLock::new(keystore),
+            sign_provider,
+            http_client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .build()
+                .unwrap_or_default(),
+            online: AtomicBool::new(false),
+            connected_at: AtomicI64::new(0),
+            transport_lock: Mutex::new(()),
+            transport: Mutex::new(None),
+            push_tx: Mutex::new(None),
+            data_dir: RwLock::new(None),
+            manual_stop: AtomicBool::new(false),
+            reconnecting: AtomicBool::new(false),
+            reconnect_cancel: Notify::new(),
+            alive_interval,
+            sso_heartbeat_every: sso_heartbeat_every.max(1),
             event_tx,
             uid_by_uin: DashMap::new(),
             uin_by_uid: DashMap::new(),
@@ -224,6 +282,7 @@ impl NtqqClient {
         if let Some(ovr) = self.sign_provider.fetch_app_info().await {
             let mut info = self.app_info.write().await;
             ovr.apply_to(&mut info);
+            self.app_info_synced.store(true, Ordering::Release);
             tracing::info!(
                 current_version = %info.current_version,
                 app_client_version = info.app_client_version,
@@ -231,8 +290,11 @@ impl NtqqClient {
                 qua = %info.qua,
                 "Synced Linux BotAppInfo from SignServer /appinfo"
             );
+        } else {
+            tracing::warn!(
+                "Failed to sync Linux BotAppInfo from SignServer /appinfo; keeping fallback version and will retry on next connect"
+            );
         }
-        self.app_info_synced.store(true, Ordering::Release);
     }
 
     pub fn emit_event(&self, event: DomainEvent) {
@@ -328,7 +390,6 @@ impl NtqqClient {
 
         let mut shut_push = tr.subscribe_shutdown();
         let mut shut_disp = tr.subscribe_shutdown();
-        let mut shut_alive = tr.subscribe_shutdown();
 
         *self.transport.lock().await = Some(Arc::clone(&tr));
         *self.push_tx.lock().await = Some(msg_push_tx);
@@ -361,7 +422,15 @@ impl NtqqClient {
                                 ctx_disp.handle_inbound_frame(&tr_disp, &frame).await;
                             }
                             Some(TransportEvent::Closed(reason)) => {
-                                ctx_disp.handle_disconnect(reason, true).await;
+                                let is_current = ctx_disp
+                                    .transport
+                                    .lock()
+                                    .await
+                                    .as_ref()
+                                    .is_some_and(|cur| Arc::ptr_eq(cur, &tr_disp));
+                                if is_current {
+                                    ctx_disp.handle_disconnect(reason, true).await;
+                                }
                                 break;
                             }
                             None => break,
@@ -371,23 +440,14 @@ impl NtqqClient {
             }
         });
 
-        // Start 2-second TCP Alive heartbeat
-        let ctx_alive = Arc::clone(self);
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(2));
-            loop {
-                tokio::select! {
-                    _ = shut_alive.recv() => break,
-                    _ = ticker.tick() => {
-                        if ctx_alive.send_alive_once().await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-
         Ok(())
+    }
+
+    async fn close_transport_only(&self) {
+        if let Some(tr) = self.transport.lock().await.take() {
+            tr.close();
+        }
+        *self.push_tx.lock().await = None;
     }
 
     async fn handle_disconnect(self: &Arc<Self>, reason: &str, allow_auto_reconnect: bool) {
@@ -451,6 +511,13 @@ impl NtqqClient {
                             error = %e,
                             "NTQQ auto-reconnect attempt failed"
                         );
+                        if client.manual_stop.load(Ordering::SeqCst) {
+                            tracing::info!(
+                                uin,
+                                "Stopping NTQQ auto-reconnect because session requires manual re-login or was stopped"
+                            );
+                            break;
+                        }
                     }
                 }
             }
@@ -570,7 +637,7 @@ impl NtqqClient {
         }
     }
 
-    async fn send_alive_once(&self) -> Result<()> {
+    async fn send_alive_checked(&self) -> Result<()> {
         let tr = self
             .transport
             .lock()
@@ -583,7 +650,9 @@ impl NtqqClient {
             .read()
             .await
             .seal_outbound(self.config.protocol, OutboundFrame::Alive { seq })?;
-        tr.send_raw(frame).await
+        tr.request(seq, "Heartbeat.Alive", frame, Duration::from_secs(10))
+            .await?;
+        Ok(())
     }
 
     pub async fn send_packet(
@@ -826,11 +895,27 @@ impl NtqqClient {
         self.ensure_app_info_synced().await;
         self.connect_transport().await?;
 
-        if has_d2 && self.register_online(true).await.is_ok() {
-            return Ok(());
+        if has_d2 {
+            match self.register_online(true).await {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    tracing::warn!(
+                        uin = bot_id,
+                        error = %e,
+                        "NTQQ D2 SsoInfoSync online failed; falling back to EasyLogin on a fresh connection"
+                    );
+                    self.close_transport_only().await;
+                }
+            }
         }
 
         if has_a1 {
+            if let Err(e) = self.connect_transport().await {
+                self.handle_disconnect("reconnect transport for easy login failed", false)
+                    .await;
+                return Err(e);
+            }
+
             if let Err(e) = self.key_exchange().await {
                 self.handle_disconnect("key exchange failed", false).await;
                 return Err(e);
@@ -902,11 +987,31 @@ impl NtqqClient {
                     return Ok(());
                 }
                 EasyLoginOutcome::UnusualDevice => {
+                    self.manual_stop.store(true, Ordering::SeqCst);
+                    self.reconnect_cancel.notify_waiters();
                     self.handle_disconnect("unusual device check", false).await;
                     return Err(NtqqError::Auth(
                         "QQ 触发非常用设备安全校验 (LOGIN_ERROR_UNUSUAL_DEVICE)，请在控制台通过扫码或密码验证重新登录"
                             .to_string(),
                     ));
+                }
+                EasyLoginOutcome::TicketInvalidated {
+                    code,
+                    title,
+                    message,
+                } => {
+                    self.manual_stop.store(true, Ordering::SeqCst);
+                    self.reconnect_cancel.notify_waiters();
+                    self.handle_disconnect("ticket invalidated", false).await;
+                    let detail = match (title.trim().is_empty(), message.trim().is_empty()) {
+                        (false, false) => format!("{title} - {message}"),
+                        (false, true) => title,
+                        (true, false) => message,
+                        (true, true) => "登录票据已失效或被服务端吊销".to_string(),
+                    };
+                    return Err(NtqqError::Auth(format!(
+                        "QQ 会话票据已被服务端吊销/失效 (EasyLogin {code}: {detail})，无法自动续登，请在控制台重新扫码或密码登录"
+                    )));
                 }
             }
         }
@@ -942,11 +1047,20 @@ impl NtqqClient {
 
         if !already_online && let Some(tr) = self.transport.lock().await.clone() {
             let ctx_hb = Arc::clone(self);
+            let tr_hb = Arc::clone(&tr);
             let mut shut_hb = tr.subscribe_shutdown();
+            let alive_interval = self.alive_interval;
+            let sso_hb_every = self.sso_heartbeat_every;
             tokio::spawn(async move {
-                let mut ticker = tokio::time::interval(Duration::from_secs(270));
-
+                let mut ticker = tokio::time::interval(alive_interval);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                // Consume the immediate t=0 tick so the first Alive runs after one full interval.
                 ticker.tick().await;
+
+                let mut alive_ticks: u32 = 0;
+                let mut alive_failures: u32 = 0;
+                let mut sso_hb_failures: u32 = 0;
+
                 loop {
                     tokio::select! {
                         _ = shut_hb.recv() => break,
@@ -954,13 +1068,108 @@ impl NtqqClient {
                             if !ctx_hb.is_online() {
                                 break;
                             }
-                            let _ = ctx_hb
-                                .send_packet(
-                                    "trpc.qq_new_tech.status_svc.StatusService.SsoHeartBeat",
-                                    build_sso_heartbeat(),
-                                    EncryptType::EncryptD2Key,
-                                )
-                                .await;
+                            let is_current = ctx_hb
+                                .transport
+                                .lock()
+                                .await
+                                .as_ref()
+                                .is_some_and(|cur| Arc::ptr_eq(cur, &tr_hb));
+                            if !is_current {
+                                break;
+                            }
+
+                            match ctx_hb.send_alive_checked().await {
+                                Ok(()) => {
+                                    alive_failures = 0;
+                                }
+                                Err(NtqqError::Sso { code, extra, .. }) => {
+                                    tracing::warn!(
+                                        uin,
+                                        code,
+                                        extra = %extra,
+                                        "Heartbeat.Alive rejected by server; disconnecting to reconnect"
+                                    );
+                                    ctx_hb
+                                        .handle_disconnect(
+                                            &format!("Heartbeat.Alive rejected (ret={code})"),
+                                            true,
+                                        )
+                                        .await;
+                                    break;
+                                }
+                                Err(e) => {
+                                    alive_failures += 1;
+                                    tracing::warn!(
+                                        uin,
+                                        failures = alive_failures,
+                                        error = %e,
+                                        "Heartbeat.Alive failed"
+                                    );
+                                    if matches!(e, NtqqError::Closed(_))
+                                        || alive_failures >= MAX_CONSECUTIVE_ALIVE_FAILURES
+                                    {
+                                        ctx_hb
+                                            .handle_disconnect(
+                                                &format!("Heartbeat.Alive failed: {e}"),
+                                                true,
+                                            )
+                                            .await;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
+
+                            alive_ticks = alive_ticks.wrapping_add(1);
+                            if alive_ticks.is_multiple_of(sso_hb_every) {
+                                match ctx_hb
+                                    .send_packet(
+                                        "trpc.qq_new_tech.status_svc.StatusService.SsoHeartBeat",
+                                        build_sso_heartbeat(ctx_hb.config.protocol),
+                                        EncryptType::EncryptD2Key,
+                                    )
+                                    .await
+                                {
+                                    Ok(_) => {
+                                        sso_hb_failures = 0;
+                                    }
+                                    Err(NtqqError::Sso { code, extra, .. }) => {
+                                        tracing::warn!(
+                                            uin,
+                                            code,
+                                            extra = %extra,
+                                            "SsoHeartBeat rejected by server; disconnecting to reconnect"
+                                        );
+                                        ctx_hb
+                                            .handle_disconnect(
+                                                &format!("SsoHeartBeat rejected (ret={code})"),
+                                                true,
+                                            )
+                                            .await;
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        sso_hb_failures += 1;
+                                        tracing::warn!(
+                                            uin,
+                                            failures = sso_hb_failures,
+                                            error = %e,
+                                            "SsoHeartBeat failed"
+                                        );
+                                        if matches!(e, NtqqError::Closed(_))
+                                            || sso_hb_failures >= MAX_CONSECUTIVE_SSO_HB_FAILURES
+                                        {
+                                            ctx_hb
+                                                .handle_disconnect(
+                                                    &format!("SsoHeartBeat failed: {e}"),
+                                                    true,
+                                                )
+                                                .await;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -982,27 +1191,12 @@ impl NtqqClient {
         Ok(())
     }
 
+    /// Gracefully closes the local MSF TCP transport and stops auto-reconnect without sending
+    /// `StatusService.UnRegister`, preserving server-side D2/A2/A1 session tickets across
+    /// process restarts, container updates, and manual disconnect/reconnect cycles.
     pub async fn shutdown(self: &Arc<Self>) {
         self.manual_stop.store(true, Ordering::SeqCst);
         self.reconnect_cancel.notify_waiters();
-        if self.is_online() {
-            let app_info = self.app_info_snapshot().await;
-            let req = self
-                .keystore
-                .read()
-                .await
-                .encode_auth(self.config.protocol, &app_info, AuthEncode::Unregister)
-                .unwrap_or_default();
-            let _ = tokio::time::timeout(
-                Duration::from_secs(2),
-                self.send_packet(
-                    "trpc.qq_new_tech.status_svc.StatusService.UnRegister",
-                    req,
-                    EncryptType::EncryptD2Key,
-                ),
-            )
-            .await;
-        }
         self.handle_disconnect("manual shutdown", false).await;
     }
 

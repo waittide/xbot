@@ -58,7 +58,6 @@ pub enum AuthEncode<'a> {
         succ_sig: &'a [u8],
     },
     InfoSync,
-    Unregister,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -206,7 +205,6 @@ impl BotKeystore {
                 self.build_new_device_login_request(protocol, app_info, succ_sig)
             }
             AuthEncode::InfoSync => Ok(self.build_sso_info_sync(protocol, app_info)),
-            AuthEncode::Unregister => Ok(self.build_unregister(app_info)),
         }
     }
 

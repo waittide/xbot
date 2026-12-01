@@ -14,14 +14,15 @@ use crate::crypto::tea::tea_encrypt;
 use crate::error::{NtqqError, Result};
 use crate::proto::login::{
     CurAppState, DeviceInfo, KeyExchangeRequest, KeyExchangeRequestBuf, KeyExchangeResponse,
-    KeyExchangeResponseSecret, NT_LOGIN_ERROR_NEW_DEVICE, NT_LOGIN_ERROR_PROOF_WATER,
+    KeyExchangeResponseSecret, NT_LOGIN_ERROR_EXPIRE_TICKET, NT_LOGIN_ERROR_ILLEGAL_TICKET,
+    NT_LOGIN_ERROR_KICKED_TICKET, NT_LOGIN_ERROR_NEW_DEVICE, NT_LOGIN_ERROR_PROOF_WATER,
     NT_LOGIN_ERROR_UNUSUAL_DEVICE, NormalConfig, NtLoginAccountInfo, NtLoginAppInfo,
     NtLoginClientInfo, NtLoginCommon, NtLoginCookie, NtLoginEasyLoginReqBody,
     NtLoginEasyLoginRspBody, NtLoginErrorInfo, NtLoginForwardRequest, NtLoginHead, NtLoginIframe,
     NtLoginPasswordLoginNewDeviceReqBody, NtLoginPasswordLoginNewDeviceRspBody,
     NtLoginPasswordLoginReqBody, NtLoginPasswordLoginRspBody, NtLoginSdkInfo, NtLoginTickets,
     NtLoginUserInfo, OnlineBusinessInfo, RegisterInfo, SilenceState, SsoC2cMsgCookie,
-    SsoC2cSyncInfo, SsoHeartBeatRequest, SsoInfoSyncRequest, SsoSyncInfoResponse, SsoUnregister,
+    SsoC2cSyncInfo, SsoHeartBeatRequest, SsoInfoSyncRequest, SsoSyncInfoResponse,
 };
 
 pub const NT_ECDH_SERVER_PUB_HEX: &str = "049D1423332735980EDABE7E9EA451B3395B6F35250DB8FC56F25889F628CBAE3E8E73077914071EEEBC108F4E0170057792BB17AA303AF652313D17C1AC815E79";
@@ -33,6 +34,11 @@ pub const NEW_DEVICE_QR_BASE_URL: &str = "https://oidb.tim.qq.com/v3/oidbinterfa
 pub enum EasyLoginOutcome {
     Success,
     UnusualDevice,
+    TicketInvalidated {
+        code: u64,
+        title: String,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -269,10 +275,10 @@ pub fn parse_sso_info_sync(raw: &[u8]) -> Result<()> {
     }
 }
 
-pub fn build_sso_heartbeat() -> Vec<u8> {
+pub fn build_sso_heartbeat(protocol: Protocols) -> Vec<u8> {
     SsoHeartBeatRequest {
         typ: 1,
-        silence_state: Some(SilenceState { local_silence: 0 }),
+        silence_state: (!protocol.is_pc()).then_some(SilenceState { local_silence: 1 }),
     }
     .encode_to_vec()
 }
@@ -524,6 +530,18 @@ impl BotKeystore {
             if err.err_code == NT_LOGIN_ERROR_UNUSUAL_DEVICE && rsp.sec_protect.is_some() {
                 return Ok(EasyLoginOutcome::UnusualDevice);
             }
+            if matches!(
+                err.err_code,
+                NT_LOGIN_ERROR_EXPIRE_TICKET
+                    | NT_LOGIN_ERROR_KICKED_TICKET
+                    | NT_LOGIN_ERROR_ILLEGAL_TICKET
+            ) {
+                return Ok(EasyLoginOutcome::TicketInvalidated {
+                    code: err.err_code,
+                    title: err.tips_title,
+                    message: err.tips_content,
+                });
+            }
             return Err(NtqqError::Auth(format!(
                 "EasyLogin error ({}): {} - {}",
                 err.err_code, err.tips_title, err.tips_content
@@ -741,21 +759,6 @@ impl BotKeystore {
                 app_status: 0,
                 silence_status: 0,
             }),
-        }
-        .encode_to_vec()
-    }
-
-    pub(crate) fn build_unregister(&self, app_info: &BotAppInfo) -> Vec<u8> {
-        SsoUnregister {
-            reg_type: 1,
-            device_info: Some(DeviceInfo {
-                dev_name: self.device_name.clone(),
-                dev_type: app_info.kernel.clone(),
-                os_ver: String::new(),
-                brand: String::new(),
-                vendor_os_name: app_info.vendor_os.clone(),
-            }),
-            user_trigger: 1,
         }
         .encode_to_vec()
     }

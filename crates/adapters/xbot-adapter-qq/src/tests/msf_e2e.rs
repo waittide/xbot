@@ -177,6 +177,18 @@ async fn handle_mock_msf_conn(
 
         let parsed = parse_client_outbound_frame(&frame, &current_d2_key);
         if parsed.protocol == 13 {
+            let sso_rsp =
+                build_inbound_sso_response(parsed.sequence, 0, "", &parsed.command, &[], false);
+            let svc_rsp = build_inbound_service_response(
+                13,
+                EncryptType::NoEncrypt,
+                77889900,
+                &current_d2_key,
+                &sso_rsp,
+            );
+            if stream.write_all(&svc_rsp).await.is_err() {
+                break;
+            }
             continue;
         }
 
@@ -1374,6 +1386,388 @@ async fn test_large_group_id_0x2dc_bounded_zlib_media_sandbox_and_concurrent_qr_
     let mut states = vec![s1, s2];
     states.sort();
     assert_eq!(states, vec!["waitingForConfirm", "waitingForScan"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_shutdown_skips_unregister_appinfo_retries_140022015_and_heartbeat_disconnect() {
+    use crate::proto::login::NT_LOGIN_ERROR_KICKED_TICKET;
+
+    let dir = temp_test_dir("session_resilience");
+    let http_addr = spawn_mock_http_server(Arc::new(AtomicUsize::new(0))).await;
+
+    // 1. Shutdown MUST NOT send StatusService.UnRegister, preserving server-side D2 session across restarts
+    let unregister_seen = Arc::new(AtomicUsize::new(0));
+    let info_sync_seen = Arc::new(AtomicUsize::new(0));
+    let msf_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let msf_addr = msf_listener.local_addr().unwrap().to_string();
+    let d2_key = *b"RESILIENT_D2KEY!";
+    {
+        let unreg = Arc::clone(&unregister_seen);
+        let syncs = Arc::clone(&info_sync_seen);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = msf_listener.accept().await {
+                let unreg = Arc::clone(&unreg);
+                let syncs = Arc::clone(&syncs);
+                tokio::spawn(async move {
+                    loop {
+                        let mut len_buf = [0u8; 4];
+                        if stream.read_exact(&mut len_buf).await.is_err() {
+                            break;
+                        }
+                        let total = u32::from_be_bytes(len_buf) as usize;
+                        let mut frame = vec![0u8; total];
+                        frame[..4].copy_from_slice(&len_buf);
+                        if stream.read_exact(&mut frame[4..]).await.is_err() {
+                            break;
+                        }
+                        let parsed = parse_client_outbound_frame(&frame, &d2_key);
+                        if parsed.command == "trpc.qq_new_tech.status_svc.StatusService.UnRegister"
+                        {
+                            unreg.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let (proto, enc, rsp_body) = match parsed.command.as_str() {
+                            "Heartbeat.Alive" => (13, EncryptType::NoEncrypt, Vec::new()),
+                            "trpc.msg.register_proxy.RegisterProxy.SsoInfoSync" => {
+                                syncs.fetch_add(1, Ordering::SeqCst);
+                                let rsp = SsoSyncInfoResponse {
+                                    register_response: Some(RegisterResponse {
+                                        msg: "register success".to_string(),
+                                    }),
+                                }
+                                .encode_to_vec();
+                                (12, EncryptType::EncryptD2Key, rsp)
+                            }
+                            _ => (12, EncryptType::EncryptD2Key, Vec::new()),
+                        };
+                        let sso_rsp = build_inbound_sso_response(
+                            parsed.sequence,
+                            0,
+                            "",
+                            &parsed.command,
+                            &rsp_body,
+                            false,
+                        );
+                        let svc_rsp =
+                            build_inbound_service_response(proto, enc, 661001, &d2_key, &sso_rsp);
+                        if stream.write_all(&svc_rsp).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    let mut ks = BotKeystore::with_device_name(Some("XBot-Restart"));
+    ks.uin = 661001;
+    ks.uid = "u_661001".to_string();
+    ks.sigs.d2 = b"persisted_d2".to_vec();
+    ks.sigs.a2 = b"persisted_a2".to_vec();
+    ks.sigs.d2_key = d2_key.to_vec();
+    ks.save(&dir, Some(661001)).unwrap();
+
+    let sess = QqSession::with_data_dir(
+        661001,
+        "RestartBot".to_string(),
+        QqAdapterSettings {
+            sign_server_url: format!("http://{http_addr}/sign"),
+            msf_endpoint: Some(msf_addr),
+            ..Default::default()
+        },
+        dir.clone(),
+    );
+    sess.set_online(true).await.unwrap();
+    assert!(sess.state().online);
+    sess.set_online(false).await.unwrap();
+    assert!(!sess.state().online);
+    assert_eq!(
+        unregister_seen.load(Ordering::SeqCst),
+        0,
+        "shutdown must not send StatusService.UnRegister"
+    );
+
+    // Reconnecting after shutdown seamlessly reuses D2 via SsoInfoSync
+    sess.set_online(true).await.unwrap();
+    assert!(sess.state().online);
+    assert_eq!(info_sync_seen.load(Ordering::SeqCst), 2);
+    sess.set_online(false).await.unwrap();
+
+    // 2. ensure_app_info_synced retries if /appinfo transiently failed on startup
+    let appinfo_attempts = Arc::new(AtomicUsize::new(0));
+    let sign_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sign_addr = sign_listener.local_addr().unwrap().to_string();
+    {
+        let attempts = Arc::clone(&appinfo_attempts);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = sign_listener.accept().await {
+                let attempts = Arc::clone(&attempts);
+                tokio::spawn(async move {
+                    let req = read_full_http_request(&mut stream).await;
+                    let first = req.lines().next().unwrap_or("");
+                    if first.contains("appinfo") {
+                        let n = attempts.fetch_add(1, Ordering::SeqCst);
+                        let (status, body) = if n < 4 {
+                            // Fail all candidate paths during the first sync attempt
+                            ("HTTP/1.1 503 Service Unavailable", r#"{"error":"booting"}"#)
+                        } else {
+                            (
+                                "HTTP/1.1 200 OK",
+                                r#"{"Os":"Linux","Kernel":"Linux","VendorOs":"linux","CurrentVersion":"3.2.90-59000","PtVersion":"2.0.0","SsoVersion":19,"PackageName":"com.tencent.qq","Qua":"V1_LNX_NQ_3.2.90_59000_GW_B","AppId":1600001615,"SubAppId":537900000,"AppClientVersion":59000}"#,
+                            )
+                        };
+                        let rsp = format!(
+                            "{status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(rsp.as_bytes()).await;
+                    } else {
+                        let body = r#"{"value":{"sign":"01020304","token":"","extra":""}}"#;
+                        let rsp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(rsp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+    }
+
+    let (ev_tx, _) = tokio::sync::broadcast::channel(8);
+    let sync_client = NtqqClient::new(
+        BotConfig {
+            protocol: Protocols::Linux,
+            sign_url: Some(format!("http://{sign_addr}/api/sign")),
+            ..BotConfig::default()
+        },
+        BotKeystore::with_device_name(Some("XBot-RetrySync")),
+        ev_tx,
+    );
+    // First attempt fails (all candidates return 503) -> must NOT lock fallback version
+    sync_client.ensure_app_info_synced().await;
+    assert_ne!(
+        sync_client.app_info_snapshot().await.current_version,
+        "3.2.90-59000"
+    );
+    // Second attempt succeeds -> updates AppInfo and caches it
+    sync_client.ensure_app_info_synced().await;
+    assert_eq!(
+        sync_client.app_info_snapshot().await.current_version,
+        "3.2.90-59000"
+    );
+    let hits_after_success = appinfo_attempts.load(Ordering::SeqCst);
+    sync_client.ensure_app_info_synced().await;
+    assert_eq!(
+        appinfo_attempts.load(Ordering::SeqCst),
+        hits_after_success,
+        "after a successful /appinfo sync, subsequent calls should be cached no-ops"
+    );
+
+    // 3. D2 SsoInfoSync failure -> fresh TCP reconnect -> EasyLogin 140022015 returns clear error
+    let kicked_conns = Arc::new(AtomicUsize::new(0));
+    let kicked_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let kicked_addr = kicked_listener.local_addr().unwrap().to_string();
+    {
+        let conns = Arc::clone(&kicked_conns);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = kicked_listener.accept().await {
+                conns.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let session_key = [0x44u8; 16];
+                    let session_ticket = b"kicked_kx_ticket".to_vec();
+                    loop {
+                        let mut len_buf = [0u8; 4];
+                        if stream.read_exact(&mut len_buf).await.is_err() {
+                            break;
+                        }
+                        let total = u32::from_be_bytes(len_buf) as usize;
+                        let mut frame = vec![0u8; total];
+                        frame[..4].copy_from_slice(&len_buf);
+                        if stream.read_exact(&mut frame[4..]).await.is_err() {
+                            break;
+                        }
+                        let parsed = parse_client_outbound_frame(&frame, &d2_key);
+                        let (enc, ret_code, rsp_body) = match parsed.command.as_str() {
+                            "trpc.msg.register_proxy.RegisterProxy.SsoInfoSync" => {
+                                (EncryptType::EncryptD2Key, -10001, Vec::new())
+                            }
+                            "trpc.login.ecdh.EcdhService.SsoKeyExchange" => {
+                                let kx_req =
+                                    KeyExchangeRequest::decode(parsed.body.as_slice()).unwrap();
+                                let svr_ecdh = EcdhProvider::new(EllipticCurve::prime256v1());
+                                let shared =
+                                    svr_ecdh.key_exchange(&kx_req.public_key, false).unwrap();
+                                let secret = KeyExchangeResponseSecret {
+                                    session_key: session_key.to_vec(),
+                                    session_ticket: session_ticket.clone(),
+                                    expiration: 3600,
+                                }
+                                .encode_to_vec();
+                                let rsp = KeyExchangeResponse {
+                                    secret: aes_gcm_encrypt(&secret, &shared).unwrap(),
+                                    field2: Vec::new(),
+                                    public_key: svr_ecdh.pack_public(false),
+                                }
+                                .encode_to_vec();
+                                (EncryptType::EncryptEmpty, 0, rsp)
+                            }
+                            "trpc.login.ecdh.EcdhService.SsoNTLoginEasyLogin" => {
+                                let rsp = encode_mock_nt_login_response(
+                                    &session_ticket,
+                                    &session_key,
+                                    "c_kicked",
+                                    Some(NtLoginErrorInfo {
+                                        err_code: NT_LOGIN_ERROR_KICKED_TICKET,
+                                        tips_title: "登录失败".to_string(),
+                                        tips_content: "你的用户身份已失效，请重新登录".to_string(),
+                                        ..Default::default()
+                                    }),
+                                    NtLoginEasyLoginRspBody::default().encode_to_vec(),
+                                );
+                                (EncryptType::EncryptEmpty, 0, rsp)
+                            }
+                            _ => (EncryptType::EncryptEmpty, 0, Vec::new()),
+                        };
+                        let sso_rsp = build_inbound_sso_response(
+                            parsed.sequence,
+                            ret_code,
+                            "",
+                            &parsed.command,
+                            &rsp_body,
+                            false,
+                        );
+                        let svc_rsp =
+                            build_inbound_service_response(12, enc, 661002, &d2_key, &sso_rsp);
+                        if stream.write_all(&svc_rsp).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    let mut ks_kicked = BotKeystore::with_device_name(Some("XBot-Kicked"));
+    ks_kicked.uin = 661002;
+    ks_kicked.sigs.d2 = b"stale_d2".to_vec();
+    ks_kicked.sigs.a2 = b"stale_a2".to_vec();
+    ks_kicked.sigs.d2_key = d2_key.to_vec();
+    ks_kicked.sigs.a1 = b"kicked_a1".to_vec();
+    ks_kicked.save(&dir, Some(661002)).unwrap();
+
+    let sess_kicked = QqSession::with_data_dir(
+        661002,
+        "KickedBot".to_string(),
+        QqAdapterSettings {
+            sign_server_url: format!("http://{http_addr}/sign"),
+            msf_endpoint: Some(kicked_addr),
+            ..Default::default()
+        },
+        dir.clone(),
+    );
+    let err = sess_kicked.set_online(true).await.unwrap_err().to_string();
+    assert!(
+        err.contains("140022015") && err.contains("重新扫码"),
+        "expected clear 140022015 error, got: {err}"
+    );
+    assert_eq!(
+        kicked_conns.load(Ordering::SeqCst),
+        2,
+        "falling back from failed D2 InfoSync to EasyLogin must open a fresh TCP connection"
+    );
+
+    // 4. Server rejecting SsoHeartBeat with non-zero retcode triggers Offline instead of silent hang
+    let hb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hb_addr = hb_listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = hb_listener.accept().await {
+            tokio::spawn(async move {
+                loop {
+                    let mut len_buf = [0u8; 4];
+                    if stream.read_exact(&mut len_buf).await.is_err() {
+                        break;
+                    }
+                    let total = u32::from_be_bytes(len_buf) as usize;
+                    let mut frame = vec![0u8; total];
+                    frame[..4].copy_from_slice(&len_buf);
+                    if stream.read_exact(&mut frame[4..]).await.is_err() {
+                        break;
+                    }
+                    let parsed = parse_client_outbound_frame(&frame, &d2_key);
+                    let (proto, enc, ret_code, rsp_body) = match parsed.command.as_str() {
+                        "Heartbeat.Alive" => (13, EncryptType::NoEncrypt, 0, Vec::new()),
+                        "trpc.msg.register_proxy.RegisterProxy.SsoInfoSync" => {
+                            let rsp = SsoSyncInfoResponse {
+                                register_response: Some(RegisterResponse {
+                                    msg: "register success".to_string(),
+                                }),
+                            }
+                            .encode_to_vec();
+                            (12, EncryptType::EncryptD2Key, 0, rsp)
+                        }
+                        "trpc.qq_new_tech.status_svc.StatusService.SsoHeartBeat" => {
+                            (12, EncryptType::EncryptD2Key, -10008, Vec::new())
+                        }
+                        _ => (12, EncryptType::EncryptD2Key, 0, Vec::new()),
+                    };
+                    let sso_rsp = build_inbound_sso_response(
+                        parsed.sequence,
+                        ret_code,
+                        "session expired",
+                        &parsed.command,
+                        &rsp_body,
+                        false,
+                    );
+                    let svc_rsp =
+                        build_inbound_service_response(proto, enc, 661003, &d2_key, &sso_rsp);
+                    if stream.write_all(&svc_rsp).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let mut ks_hb = BotKeystore::with_device_name(Some("XBot-HB"));
+    ks_hb.uin = 661003;
+    ks_hb.uid = "u_661003".to_string();
+    ks_hb.sigs.d2 = b"hb_d2".to_vec();
+    ks_hb.sigs.a2 = b"hb_a2".to_vec();
+    ks_hb.sigs.d2_key = d2_key.to_vec();
+    let (hb_ev_tx, mut hb_ev_rx) = tokio::sync::broadcast::channel(16);
+    let hb_client = NtqqClient::with_heartbeat_timing(
+        BotConfig {
+            protocol: Protocols::Linux,
+            auto_reconnect: false,
+            sign_url: Some(format!("http://{http_addr}/sign")),
+            msf_endpoint_override: Some(hb_addr),
+            ..BotConfig::default()
+        },
+        ks_hb,
+        hb_ev_tx,
+        Duration::from_millis(30),
+        1,
+    );
+    hb_client.session_or_easy_login(&dir).await.unwrap();
+    assert!(hb_client.is_online());
+
+    let offline_ev = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Ok(ev) = hb_ev_rx.recv().await {
+            if let DomainEvent::Offline { reason, .. } = ev {
+                return reason;
+            }
+        }
+        panic!("event channel closed without Offline event");
+    })
+    .await
+    .expect("rejected SsoHeartBeat should emit Offline event promptly");
+    assert!(
+        offline_ev.contains("SsoHeartBeat"),
+        "expected SsoHeartBeat offline reason, got: {offline_ev}"
+    );
+    assert!(!hb_client.is_online());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
