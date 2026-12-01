@@ -7,6 +7,7 @@ members = [
     "crates/xbot-server",
     "crates/adapters/xbot-adapter-sandbox",
     "crates/adapters/xbot-adapter-qq",
+    "crates/adapters/xbot-adapter-telegram",
 ]
 resolver = "2"
 
@@ -33,7 +34,11 @@ num-traits = "0.2"
 prost = "0.13"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 rand = "0.8"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+grammers-client = { version = "0.12", default-features = false, features = ["proxy", "fs", "markdown", "html"] }
+grammers-mtsender = { version = "0.12", features = ["proxy"] }
+grammers-session = { version = "0.12", default-features = false, features = ["serde"] }
+grammers-tl-types = { version = "0.12", features = ["impl-debug", "impl-from-enum", "impl-from-type"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "socks", "stream"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 scrypt = "0.11"
 serde = { version = "1", features = ["derive"] }
