@@ -10,6 +10,6 @@ pub use auth::{
 };
 pub use file_repo::FileAccountRepository;
 pub use logging::{LogEntry, LogHub};
-pub use settings::{GlobalSettings, GlobalSettingsStore, QqGlobalSettings};
+pub use settings::{GlobalSettings, GlobalSettingsStore, QqGlobalSettings, TelegramGlobalSettings};
 pub use sqlite_store::SqliteMessageStore;
 pub use system::{SystemSnapshot, collect_system_snapshot, dir_size_bytes};

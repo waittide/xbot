@@ -17,6 +17,7 @@ tower-http.workspace = true
 tracing.workspace = true
 xbot-adapter-qq = { path = "../adapters/xbot-adapter-qq" }
 xbot-adapter-sandbox = { path = "../adapters/xbot-adapter-sandbox" }
+xbot-adapter-telegram = { path = "../adapters/xbot-adapter-telegram" }
 xbot-app = { path = "../xbot-app" }
 xbot-domain = { path = "../xbot-domain" }
 xbot-infra = { path = "../xbot-infra" }

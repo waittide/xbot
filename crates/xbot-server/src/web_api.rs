@@ -93,6 +93,9 @@ mod tests {
     use tokio::net::TcpListener;
     use xbot_adapter_qq::{GlobalSignConfig, QqFactory, QqLoginManager};
     use xbot_adapter_sandbox::SandboxFactory;
+    use xbot_adapter_telegram::{
+        GlobalTelegramConfig, TelegramBotFactory, TelegramUserFactory, TelegramUserLoginManager,
+    };
     use xbot_app::{BotOrchestrator, LifecycleCmd, ProtocolRegistry};
     use xbot_infra::{AuthService, FileAccountRepository, GlobalSettingsStore, LogHub};
 
@@ -113,6 +116,7 @@ mod tests {
         let (auth, bootstrap_pwd) = AuthService::load_or_init(&cfg_dir).unwrap();
         let settings = GlobalSettingsStore::load_or_init(&cfg_dir).unwrap();
         let global_sign = Arc::new(StdRwLock::new(GlobalSignConfig::default()));
+        let global_telegram = Arc::new(StdRwLock::new(GlobalTelegramConfig::default()));
         let pwd = bootstrap_pwd.unwrap();
 
         let registry = ProtocolRegistry::new();
@@ -121,8 +125,18 @@ mod tests {
             data_dir.clone(),
             Arc::clone(&global_sign),
         ));
+        registry.register(TelegramBotFactory::new(
+            data_dir.clone(),
+            Arc::clone(&global_telegram),
+        ));
+        registry.register(TelegramUserFactory::new(
+            data_dir.clone(),
+            Arc::clone(&global_telegram),
+        ));
 
         let qq_login = QqLoginManager::with_global_sign(data_dir.clone(), Arc::clone(&global_sign));
+        let tg_login =
+            TelegramUserLoginManager::new(data_dir.clone(), Arc::clone(&global_telegram));
         let repo = Arc::new(FileAccountRepository::new(data_dir, cfg_dir));
         let orchestrator = BotOrchestrator::new(repo, registry);
         let logs = LogHub::new_standalone();
@@ -131,8 +145,10 @@ mod tests {
             auth,
             settings,
             global_sign,
+            global_telegram,
             orchestrator: Arc::clone(&orchestrator),
             qq_login,
+            tg_login,
             logs,
             work_dir: tmp.clone(),
             web_dist: dist_dir,
@@ -193,7 +209,9 @@ mod tests {
             .await
             .unwrap();
         let protos_list = protos_res["list"].as_array().unwrap();
-        assert_eq!(protos_list.len(), 2);
+        assert_eq!(protos_list.len(), 4);
+        assert!(protos_list.iter().any(|p| p["id"] == "telegram-bot"));
+        assert!(protos_list.iter().any(|p| p["id"] == "telegram-user"));
         let qq_proto = protos_list.iter().find(|p| p["id"] == "qq").unwrap();
         assert_eq!(qq_proto["implemented"], true);
         assert_eq!(qq_proto["displayName"], "QQ (NTQQ Linux/PC)");
@@ -402,11 +420,14 @@ mod tests {
         let (auth, bootstrap_pwd) = AuthService::load_or_init(&cfg_dir).unwrap();
         let settings = GlobalSettingsStore::load_or_init(&cfg_dir).unwrap();
         let global_sign = Arc::new(StdRwLock::new(GlobalSignConfig::default()));
+        let global_telegram = Arc::new(StdRwLock::new(GlobalTelegramConfig::default()));
         let pwd = bootstrap_pwd.unwrap();
 
         let registry = ProtocolRegistry::new();
         registry.register(SandboxFactory);
         let qq_login = QqLoginManager::new(data_dir.clone());
+        let tg_login =
+            TelegramUserLoginManager::new(data_dir.clone(), Arc::clone(&global_telegram));
         let repo = Arc::new(FileAccountRepository::new(data_dir, cfg_dir));
         let orchestrator = BotOrchestrator::new(repo, registry);
         let logs = LogHub::new_standalone();
@@ -415,8 +436,10 @@ mod tests {
             auth,
             settings,
             global_sign,
+            global_telegram,
             orchestrator: Arc::clone(&orchestrator),
             qq_login,
+            tg_login,
             logs,
             work_dir: tmp.clone(),
             web_dist: dist_dir,
@@ -611,6 +634,15 @@ mod tests {
         let registry = ProtocolRegistry::new();
         registry.register(SandboxFactory);
         registry.register(QqFactory::new(data_dir.clone()));
+        let global_telegram = Arc::new(StdRwLock::new(GlobalTelegramConfig::default()));
+        registry.register(TelegramBotFactory::new(
+            data_dir.clone(),
+            Arc::clone(&global_telegram),
+        ));
+        registry.register(TelegramUserFactory::new(
+            data_dir.clone(),
+            Arc::clone(&global_telegram),
+        ));
 
         let qq_login = QqLoginManager::with_options(
             data_dir.clone(),
@@ -619,6 +651,8 @@ mod tests {
             Some(closed_msf_addr),
             None,
         );
+        let tg_login =
+            TelegramUserLoginManager::new(data_dir.clone(), Arc::clone(&global_telegram));
         let settings = GlobalSettingsStore::load_or_init(&cfg_dir).unwrap();
         let global_sign = Arc::new(StdRwLock::new(GlobalSignConfig::default()));
         let repo = Arc::new(FileAccountRepository::new(data_dir, cfg_dir));
@@ -629,8 +663,10 @@ mod tests {
             auth,
             settings,
             global_sign,
+            global_telegram,
             orchestrator: Arc::clone(&orchestrator),
             qq_login,
+            tg_login,
             logs,
             work_dir: tmp.clone(),
             web_dist: dist_dir,
@@ -1033,6 +1069,74 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dup_cfg.status(), StatusCode::BAD_REQUEST);
+
+        // 9. Verify Telegram global settings API & telegram-bot/telegram-user registration & login validation
+        let saved_tg: Value = client
+            .post(format!("{base}/api/settings/global"))
+            .header("X-XBot-Token", &token)
+            .json(&json!({
+                "telegram": {
+                    "apiId": 2040,
+                    "apiHash": "b18441a1ff607e10a989891a5462e627",
+                    "proxyUrl": "socks5://127.0.0.1:1080",
+                    "botApiBaseUrl": "https://tg-proxy.example.com/"
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(saved_tg["success"], true);
+        assert_eq!(saved_tg["telegram"]["apiId"], 2040);
+        assert_eq!(saved_tg["telegram"]["apiHash"], "[REDACTED]");
+        assert_eq!(saved_tg["telegram"]["hasApiHash"], true);
+        assert_eq!(saved_tg["telegram"]["effectiveApiSource"], "global");
+        assert_eq!(
+            saved_tg["telegram"]["effectiveBotApiBaseUrl"],
+            "https://tg-proxy.example.com"
+        );
+        {
+            let live = state.global_telegram.read().unwrap();
+            assert_eq!(live.api_id, 2040);
+            assert_eq!(live.api_hash, "b18441a1ff607e10a989891a5462e627");
+        }
+
+        // Create telegram-bot without manual botId -> auto-extracts numeric prefix from botToken & redacts secret
+        let tg_bot_created: Value = client
+            .post(format!("{base}/api/accounts"))
+            .header("X-XBot-Token", &token)
+            .json(&json!({
+                "protocol": "telegram-bot",
+                "nickname": "MyTgBot",
+                "autoConnect": false,
+                "settings": {
+                    "botToken": "7123456789:AAH_super_secret_token"
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(tg_bot_created["success"], true);
+        assert_eq!(tg_bot_created["account"]["botId"], "7123456789");
+        assert_eq!(
+            tg_bot_created["account"]["settings"]["botToken"],
+            "[REDACTED]"
+        );
+
+        // Telegram user phone start rejects invalid phone cleanly with 400
+        let bad_phone = client
+            .post(format!("{base}/api/accounts/telegram/phone/start"))
+            .header("X-XBot-Token", &token)
+            .json(&json!({ "phone": "123" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_phone.status(), StatusCode::BAD_REQUEST);
 
         let _ = orchestrator.manage(LifecycleCmd::ShutdownAll).await;
         let _ = fs::remove_dir_all(&tmp);

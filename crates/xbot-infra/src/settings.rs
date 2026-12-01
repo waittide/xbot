@@ -24,11 +24,37 @@ impl std::fmt::Debug for QqGlobalSettings {
     }
 }
 
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelegramGlobalSettings {
+    #[serde(default)]
+    pub api_id: i32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub api_hash: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub proxy_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bot_api_base_url: String,
+}
+
+impl std::fmt::Debug for TelegramGlobalSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelegramGlobalSettings")
+            .field("api_id", &self.api_id)
+            .field("api_hash", &"[REDACTED]")
+            .field("proxy_url", &self.proxy_url)
+            .field("bot_api_base_url", &self.bot_api_base_url)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GlobalSettings {
     #[serde(default)]
     pub qq: QqGlobalSettings,
+    #[serde(default)]
+    pub telegram: TelegramGlobalSettings,
 }
 
 pub struct GlobalSettingsStore {
@@ -107,6 +133,54 @@ impl GlobalSettingsStore {
         *guard = next.clone();
         Ok(next)
     }
+
+    /// Updates global Telegram settings atomically.
+    ///
+    /// Hash handling invariants:
+    /// - `clear_api_hash == true` clears the stored `api_hash` unconditionally.
+    /// - A non-empty `api_hash` (other than `"[REDACTED]"`) replaces the stored hash.
+    /// - If `api_id` changed to a different positive value (or 0) without supplying a new hash,
+    ///   the old `api_hash` is cleared so mismatched credentials are never paired.
+    /// - Otherwise (same `api_id` + omitted/empty/`"[REDACTED]"`), the existing `api_hash` is preserved.
+    pub fn update_telegram(
+        &self,
+        api_id: i32,
+        api_hash: Option<String>,
+        clear_api_hash: bool,
+        proxy_url: String,
+        bot_api_base_url: String,
+    ) -> Result<GlobalSettings, String> {
+        let mut guard = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = guard.clone();
+
+        let normalized_api_id = api_id.max(0);
+        let api_id_changed = normalized_api_id != next.telegram.api_id;
+        next.telegram.api_id = normalized_api_id;
+
+        if clear_api_hash || normalized_api_id == 0 {
+            next.telegram.api_hash.clear();
+        } else {
+            let incoming_hash = api_hash
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "[REDACTED]");
+            if let Some(h) = incoming_hash {
+                next.telegram.api_hash = h.to_string();
+            } else if api_id_changed {
+                next.telegram.api_hash.clear();
+            }
+        }
+
+        next.telegram.proxy_url = proxy_url.trim().to_string();
+        next.telegram.bot_api_base_url = bot_api_base_url.trim().trim_end_matches('/').to_string();
+
+        let serialized = serde_json::to_string_pretty(&next)
+            .map_err(|e| format!("serialize global settings: {e}"))?;
+        write_file_atomic(&self.config_path, &serialized)?;
+
+        *guard = next.clone();
+        Ok(next)
+    }
 }
 
 #[cfg(test)]
@@ -175,6 +249,47 @@ mod tests {
             .update_qq("https://other-signer.internal/sec-sign".into(), None, true)
             .unwrap();
         assert!(cleared.qq.sign_server_token.is_empty());
+
+        // Telegram global settings persistence, redaction & api_hash invariants
+        let tg = reloaded
+            .update_telegram(
+                123456,
+                Some("  deadbeef0123456789abcdef  ".into()),
+                false,
+                "  socks5://127.0.0.1:1080  ".into(),
+                "  https://tg-proxy.example.com/  ".into(),
+            )
+            .unwrap();
+        assert_eq!(tg.telegram.api_id, 123456);
+        assert_eq!(tg.telegram.api_hash, "deadbeef0123456789abcdef");
+        assert_eq!(tg.telegram.proxy_url, "socks5://127.0.0.1:1080");
+        assert_eq!(tg.telegram.bot_api_base_url, "https://tg-proxy.example.com");
+        assert!(!format!("{:?}", tg.telegram).contains("deadbeef0123456789abcdef"));
+
+        // Same api_id + [REDACTED] preserves api_hash
+        let tg_same = reloaded
+            .update_telegram(
+                123456,
+                Some("[REDACTED]".into()),
+                false,
+                "socks5://127.0.0.1:1080".into(),
+                String::new(),
+            )
+            .unwrap();
+        assert_eq!(tg_same.telegram.api_hash, "deadbeef0123456789abcdef");
+
+        // Changing api_id without new hash clears old hash
+        let tg_diff = reloaded
+            .update_telegram(
+                654321,
+                Some("[REDACTED]".into()),
+                false,
+                String::new(),
+                String::new(),
+            )
+            .unwrap();
+        assert_eq!(tg_diff.telegram.api_id, 654321);
+        assert!(tg_diff.telegram.api_hash.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

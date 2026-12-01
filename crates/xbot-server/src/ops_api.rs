@@ -19,6 +19,11 @@ use xbot_adapter_qq::{
     DEFAULT_LOCAL_SIGN_URL, GlobalSignConfig, SIGN_TOKEN_ENV, SIGN_URL_ENV,
     resolve_global_sign_endpoint,
 };
+use xbot_adapter_telegram::{
+    DEFAULT_BOT_API_BASE_URL, GlobalTelegramConfig, TG_API_HASH_ENV, TG_API_ID_ENV,
+    TG_BOT_API_URL_ENV, TG_PROXY_URL_ENV, resolve_bot_api_base_url, resolve_proxy_url,
+    resolve_telegram_api,
+};
 use xbot_app::StorageOp;
 use xbot_infra::{GlobalSettings, collect_system_snapshot, dir_size_bytes};
 
@@ -64,6 +69,33 @@ fn build_global_settings_response(settings: &GlobalSettings) -> Value {
         .is_some_and(|s| !s.trim().is_empty());
     let has_saved_token = !settings.qq.sign_server_token.trim().is_empty();
 
+    let global_tg = GlobalTelegramConfig {
+        api_id: settings.telegram.api_id,
+        api_hash: settings.telegram.api_hash.clone(),
+        proxy_url: settings.telegram.proxy_url.clone(),
+        bot_api_base_url: settings.telegram.bot_api_base_url.clone(),
+    };
+    let eff_tg_api = resolve_telegram_api(None, None, Some(&global_tg));
+    let eff_tg_proxy = resolve_proxy_url(None, Some(&global_tg));
+    let eff_tg_bot_api = resolve_bot_api_base_url(None, Some(&global_tg));
+    let env_tg_api_id: i32 = std::env::var(TG_API_ID_ENV)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(0);
+    let env_tg_has_api_hash = std::env::var(TG_API_HASH_ENV)
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
+    let env_tg_proxy_url = std::env::var(TG_PROXY_URL_ENV)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let env_tg_bot_api_url = std::env::var(TG_BOT_API_URL_ENV)
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .unwrap_or_default();
+    let has_saved_tg_hash = !settings.telegram.api_hash.trim().is_empty();
+
     json!({
         "qq": {
             "signServerUrl": settings.qq.sign_server_url,
@@ -75,6 +107,25 @@ fn build_global_settings_response(settings: &GlobalSettings) -> Value {
             "envSignServerUrl": env_url,
             "envHasToken": env_has_token,
             "defaultSignServerUrl": DEFAULT_LOCAL_SIGN_URL,
+        },
+        "telegram": {
+            "apiId": settings.telegram.api_id,
+            "hasApiHash": has_saved_tg_hash,
+            "apiHash": if has_saved_tg_hash { "[REDACTED]" } else { "" },
+            "proxyUrl": settings.telegram.proxy_url,
+            "botApiBaseUrl": settings.telegram.bot_api_base_url,
+            "effectiveApiId": eff_tg_api.api_id,
+            "effectiveApiSource": eff_tg_api.source,
+            "effectiveHasApiHash": !eff_tg_api.api_hash.is_empty(),
+            "effectiveProxyUrl": eff_tg_proxy.value,
+            "effectiveProxySource": eff_tg_proxy.source,
+            "effectiveBotApiBaseUrl": eff_tg_bot_api.value,
+            "effectiveBotApiSource": eff_tg_bot_api.source,
+            "envApiId": env_tg_api_id,
+            "envHasApiHash": env_tg_has_api_hash,
+            "envProxyUrl": env_tg_proxy_url,
+            "envBotApiBaseUrl": env_tg_bot_api_url,
+            "defaultBotApiBaseUrl": DEFAULT_BOT_API_BASE_URL,
         }
     })
 }
@@ -97,38 +148,103 @@ struct UpdateQqGlobalSettingsReq {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct UpdateTelegramGlobalSettingsReq {
+    #[serde(default)]
+    api_id: i32,
+    #[serde(default)]
+    api_hash: Option<String>,
+    #[serde(default)]
+    clear_api_hash: bool,
+    #[serde(default)]
+    proxy_url: String,
+    #[serde(default)]
+    bot_api_base_url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct UpdateGlobalSettingsReq {
-    qq: UpdateQqGlobalSettingsReq,
+    #[serde(default)]
+    qq: Option<UpdateQqGlobalSettingsReq>,
+    #[serde(default)]
+    telegram: Option<UpdateTelegramGlobalSettingsReq>,
 }
 
 async fn post_global_settings(
     State(st): State<Arc<WebAppState>>,
     Json(req): Json<UpdateGlobalSettingsReq>,
 ) -> Response {
-    match st.settings.update_qq(
-        req.qq.sign_server_url,
-        req.qq.sign_server_token,
-        req.qq.clear_sign_server_token,
-    ) {
-        Ok(updated) => {
-            {
-                let mut live = st.global_sign.write().unwrap_or_else(|e| e.into_inner());
-                live.sign_server_url = updated.qq.sign_server_url.clone();
-                live.sign_server_token = updated.qq.sign_server_token.clone();
-            }
-            let mut body = build_global_settings_response(&updated);
-            if let Some(obj) = body.as_object_mut() {
-                obj.insert("success".into(), json!(true));
-                obj.insert("message".into(), json!("全局设置已保存并立即生效"));
-            }
-            Json(body).into_response()
-        }
-        Err(msg) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "success": false, "message": msg })),
+    if req.qq.is_none() && req.telegram.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "success": false, "message": "未提供需要更新的全局配置项" })),
         )
-            .into_response(),
+            .into_response();
     }
+
+    let mut latest = st.settings.get();
+
+    if let Some(qq_req) = req.qq {
+        match st.settings.update_qq(
+            qq_req.sign_server_url,
+            qq_req.sign_server_token,
+            qq_req.clear_sign_server_token,
+        ) {
+            Ok(updated) => {
+                {
+                    let mut live = st.global_sign.write().unwrap_or_else(|e| e.into_inner());
+                    live.sign_server_url = updated.qq.sign_server_url.clone();
+                    live.sign_server_token = updated.qq.sign_server_token.clone();
+                }
+                latest = updated;
+            }
+            Err(msg) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "success": false, "message": msg })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    if let Some(tg_req) = req.telegram {
+        match st.settings.update_telegram(
+            tg_req.api_id,
+            tg_req.api_hash,
+            tg_req.clear_api_hash,
+            tg_req.proxy_url,
+            tg_req.bot_api_base_url,
+        ) {
+            Ok(updated) => {
+                {
+                    let mut live = st
+                        .global_telegram
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    live.api_id = updated.telegram.api_id;
+                    live.api_hash = updated.telegram.api_hash.clone();
+                    live.proxy_url = updated.telegram.proxy_url.clone();
+                    live.bot_api_base_url = updated.telegram.bot_api_base_url.clone();
+                }
+                latest = updated;
+            }
+            Err(msg) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "success": false, "message": msg })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let mut body = build_global_settings_response(&latest);
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("success".into(), json!(true));
+        obj.insert("message".into(), json!("全局设置已保存并立即生效"));
+    }
+    Json(body).into_response()
 }
 
 async fn get_logs(

@@ -15,6 +15,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio_stream::wrappers::BroadcastStream;
 use xbot_adapter_qq::{PasswordStartRequest, PasswordStepResult, QrStartRequest, ReadyQqAccount};
+use xbot_adapter_telegram::{
+    ReadyTelegramUserAccount, TgLoginStepResult, TgPhoneStartRequest, TgQrStartRequest,
+    extract_bot_id_from_token,
+};
 use xbot_app::{
     AccountSummary, BotOrchestrator, CreateAccountCommand, GatewayOp, GatewayOut, LifecycleCmd,
     UpdateAccountCommand,
@@ -44,6 +48,26 @@ pub(crate) fn routes() -> Router<Arc<WebAppState>> {
         .route(
             "/api/accounts/qq/password/{session_id}/poll",
             get(get_qq_password_poll),
+        )
+        .route(
+            "/api/accounts/telegram/qrcode/start",
+            post(post_tg_qrcode_start),
+        )
+        .route(
+            "/api/accounts/telegram/qrcode/{session_id}",
+            get(get_tg_qrcode_poll),
+        )
+        .route(
+            "/api/accounts/telegram/phone/start",
+            post(post_tg_phone_start),
+        )
+        .route(
+            "/api/accounts/telegram/{session_id}/code",
+            post(post_tg_phone_code),
+        )
+        .route(
+            "/api/accounts/telegram/{session_id}/password",
+            post(post_tg_password),
         )
         .route("/api/accounts/{id}/connect", post(post_connect_account))
         .route(
@@ -76,8 +100,15 @@ async fn get_accounts(State(st): State<Arc<WebAppState>>) -> Json<Value> {
 
 async fn post_create_account(
     State(st): State<Arc<WebAppState>>,
-    Json(cmd): Json<CreateAccountCommand>,
+    Json(mut cmd): Json<CreateAccountCommand>,
 ) -> Response {
+    if cmd.protocol == "telegram-bot"
+        && cmd.bot_id.is_none()
+        && let Some(token) = cmd.settings.get("botToken").and_then(Value::as_str)
+        && let Some(parsed_id) = extract_bot_id_from_token(token)
+    {
+        cmd.bot_id = Some(parsed_id);
+    }
     match st.orchestrator.manage(LifecycleCmd::Create(cmd)).await {
         Ok(Some(acc)) => Json(json!({
             "success": true,
@@ -422,6 +453,282 @@ async fn get_qq_password_poll(
 ) -> Response {
     match st.qq_login.poll_new_device(&session_id).await {
         Ok(step) => reply_pwd_step(&st, step).await,
+        Err(err) => (
+            qq_err_status(&err),
+            Json(json!({
+                "success": false,
+                "sessionId": session_id,
+                "state": "failed",
+                "message": err.to_string(),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+// ---------------- Telegram Personal Account (MTProto) Login Endpoints ----------------
+
+async fn mount_ready_telegram_user(
+    orchestrator: &Arc<BotOrchestrator>,
+    ready: ReadyTelegramUserAccount,
+) -> Result<AccountSummary, String> {
+    let session = ready.as_protocol_session();
+    orchestrator
+        .manage(LifecycleCmd::MountAuth {
+            bot_id: ready.bot_id,
+            nickname: ready.nickname,
+            protocol: "telegram-user".to_string(),
+            auto_connect: ready.auto_connect,
+            settings: ready.settings,
+            session,
+        })
+        .await?
+        .ok_or_else(|| "failed to mount authenticated Telegram user account".to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hydrate_tg_relogin(
+    orchestrator: &BotOrchestrator,
+    bot_id: Option<i64>,
+    nickname: &mut Option<String>,
+    auto_connect: &mut Option<bool>,
+    api_id: &mut Option<i32>,
+    api_hash: &mut Option<String>,
+    proxy_url: &mut Option<String>,
+    device_model: &mut Option<String>,
+) {
+    if api_hash.as_deref() == Some("[REDACTED]") {
+        *api_hash = None;
+    }
+    if let Some(id) = bot_id.filter(|&n| n > 0)
+        && let Some((saved_nick, saved_auto, saved_settings)) =
+            orchestrator.saved_account(id, "telegram-user")
+    {
+        if nickname.as_deref().is_none_or(|s| s.trim().is_empty()) && !saved_nick.trim().is_empty()
+        {
+            *nickname = Some(saved_nick);
+        }
+        if auto_connect.is_none() {
+            *auto_connect = Some(saved_auto);
+        }
+        if let Some(obj) = saved_settings.as_object() {
+            if api_id.is_none()
+                && let Some(n) = obj.get("apiId").and_then(Value::as_i64).filter(|&n| n > 0)
+            {
+                *api_id = Some(n as i32);
+            }
+            if api_hash.as_deref().is_none_or(|s| s.trim().is_empty())
+                && let Some(h) = obj
+                    .get("apiHash")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty() && *s != "[REDACTED]")
+            {
+                *api_hash = Some(h.to_string());
+            }
+            if proxy_url.as_deref().is_none_or(|s| s.trim().is_empty())
+                && let Some(p) = obj
+                    .get("proxyUrl")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            {
+                *proxy_url = Some(p.to_string());
+            }
+            if device_model.as_deref().is_none_or(|s| s.trim().is_empty())
+                && let Some(d) = obj
+                    .get("deviceModel")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            {
+                *device_model = Some(d.to_string());
+            }
+        }
+    }
+}
+
+async fn reply_tg_login_step(st: &Arc<WebAppState>, mut step: TgLoginStepResult) -> Response {
+    if let Some(ready) = step.ready_account.take() {
+        return match mount_ready_telegram_user(&st.orchestrator, ready).await {
+            Ok(summary) => {
+                let mut body = json!({
+                    "success": true,
+                    "sessionId": step.session_id,
+                    "state": "confirmed",
+                    "account": summary,
+                });
+                if let Some(uid) = step.user_id {
+                    body["userId"] = json!(uid);
+                }
+                if let Some(nick) = step.nickname {
+                    body["nickname"] = json!(nick);
+                }
+                if let Some(msg) = step.message {
+                    body["message"] = json!(msg);
+                }
+                Json(body).into_response()
+            }
+            Err(msg) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "success": false,
+                    "sessionId": step.session_id,
+                    "state": "failed",
+                    "message": msg,
+                })),
+            )
+                .into_response(),
+        };
+    }
+
+    let mut body = json!({
+        "success": true,
+        "sessionId": step.session_id,
+        "state": step.state,
+    });
+    if let Some(uid) = step.user_id {
+        body["userId"] = json!(uid);
+    }
+    if let Some(nick) = step.nickname {
+        body["nickname"] = json!(nick);
+    }
+    if let Some(msg) = step.message {
+        body["message"] = json!(msg);
+    }
+    if let Some(hint) = step.password_hint {
+        body["passwordHint"] = json!(hint);
+    }
+    if let Some(qr_url) = step.qr_url {
+        body["qrUrl"] = json!(qr_url);
+    }
+    if let Some(qr_svg) = step.qr_svg {
+        body["qrSvg"] = json!(qr_svg);
+    }
+    Json(body).into_response()
+}
+
+async fn post_tg_qrcode_start(
+    State(st): State<Arc<WebAppState>>,
+    Json(mut req): Json<TgQrStartRequest>,
+) -> Response {
+    hydrate_tg_relogin(
+        &st.orchestrator,
+        req.bot_id,
+        &mut req.nickname,
+        &mut req.auto_connect,
+        &mut req.api_id,
+        &mut req.api_hash,
+        &mut req.proxy_url,
+        &mut req.device_model,
+    );
+    match st.tg_login.start_qr_login(req).await {
+        Ok(res) => Json(json!({
+            "success": true,
+            "sessionId": res.session_id,
+            "qrUrl": res.qr_url,
+            "qrSvg": res.qr_svg,
+            "expiresIn": res.expires_in,
+        }))
+        .into_response(),
+        Err(err) => (
+            qq_err_status(&err),
+            Json(json!({
+                "success": false,
+                "message": err.to_string(),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_tg_qrcode_poll(
+    State(st): State<Arc<WebAppState>>,
+    Path(session_id): Path<String>,
+) -> Response {
+    match st.tg_login.poll_qr_login(&session_id).await {
+        Ok(step) => reply_tg_login_step(&st, step).await,
+        Err(err) => (
+            qq_err_status(&err),
+            Json(json!({
+                "success": false,
+                "sessionId": session_id,
+                "state": "failed",
+                "message": err.to_string(),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_tg_phone_start(
+    State(st): State<Arc<WebAppState>>,
+    Json(mut req): Json<TgPhoneStartRequest>,
+) -> Response {
+    hydrate_tg_relogin(
+        &st.orchestrator,
+        req.bot_id,
+        &mut req.nickname,
+        &mut req.auto_connect,
+        &mut req.api_id,
+        &mut req.api_hash,
+        &mut req.proxy_url,
+        &mut req.device_model,
+    );
+    match st.tg_login.start_phone_login(req).await {
+        Ok(step) => reply_tg_login_step(&st, step).await,
+        Err(err) => (
+            qq_err_status(&err),
+            Json(json!({
+                "success": false,
+                "state": "failed",
+                "message": err.to_string(),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TgCodeReq {
+    code: String,
+}
+
+async fn post_tg_phone_code(
+    State(st): State<Arc<WebAppState>>,
+    Path(session_id): Path<String>,
+    Json(req): Json<TgCodeReq>,
+) -> Response {
+    match st.tg_login.submit_phone_code(&session_id, &req.code).await {
+        Ok(step) => reply_tg_login_step(&st, step).await,
+        Err(err) => (
+            qq_err_status(&err),
+            Json(json!({
+                "success": false,
+                "sessionId": session_id,
+                "state": "failed",
+                "message": err.to_string(),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TgPasswordReq {
+    password: String,
+}
+
+async fn post_tg_password(
+    State(st): State<Arc<WebAppState>>,
+    Path(session_id): Path<String>,
+    Json(req): Json<TgPasswordReq>,
+) -> Response {
+    match st
+        .tg_login
+        .submit_2fa_password(&session_id, &req.password)
+        .await
+    {
+        Ok(step) => reply_tg_login_step(&st, step).await,
         Err(err) => (
             qq_err_status(&err),
             Json(json!({

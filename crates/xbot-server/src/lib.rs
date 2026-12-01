@@ -12,6 +12,9 @@ use dashmap::DashMap;
 use tokio::net::TcpListener;
 use xbot_adapter_qq::{GlobalSignConfig, QqFactory, QqLoginManager};
 use xbot_adapter_sandbox::SandboxFactory;
+use xbot_adapter_telegram::{
+    GlobalTelegramConfig, TelegramBotFactory, TelegramUserFactory, TelegramUserLoginManager,
+};
 use xbot_app::{BotOrchestrator, LifecycleCmd, ProtocolRegistry};
 use xbot_infra::{AuthService, FileAccountRepository, GlobalSettingsStore, LogHub};
 
@@ -33,10 +36,16 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
 
     let (auth, bootstrap_pwd) = AuthService::load_or_init(&config_dir)?;
     let settings = GlobalSettingsStore::load_or_init(&config_dir)?;
-    let init_qq = settings.get().qq;
+    let init_settings = settings.get();
     let global_sign = Arc::new(StdRwLock::new(GlobalSignConfig {
-        sign_server_url: init_qq.sign_server_url,
-        sign_server_token: init_qq.sign_server_token,
+        sign_server_url: init_settings.qq.sign_server_url,
+        sign_server_token: init_settings.qq.sign_server_token,
+    }));
+    let global_telegram = Arc::new(StdRwLock::new(GlobalTelegramConfig {
+        api_id: init_settings.telegram.api_id,
+        api_hash: init_settings.telegram.api_hash,
+        proxy_url: init_settings.telegram.proxy_url,
+        bot_api_base_url: init_settings.telegram.bot_api_base_url,
     }));
 
     let registry = ProtocolRegistry::new();
@@ -45,8 +54,17 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
         data_dir.clone(),
         Arc::clone(&global_sign),
     ));
+    registry.register(TelegramBotFactory::new(
+        data_dir.clone(),
+        Arc::clone(&global_telegram),
+    ));
+    registry.register(TelegramUserFactory::new(
+        data_dir.clone(),
+        Arc::clone(&global_telegram),
+    ));
 
     let qq_login = QqLoginManager::with_global_sign(data_dir.clone(), Arc::clone(&global_sign));
+    let tg_login = TelegramUserLoginManager::new(data_dir.clone(), Arc::clone(&global_telegram));
     let repo = Arc::new(FileAccountRepository::new(data_dir, config_dir));
     let orchestrator = BotOrchestrator::new(repo, registry);
     let _ = orchestrator.manage(LifecycleCmd::RestoreSaved).await;
@@ -78,8 +96,10 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
         auth,
         settings,
         global_sign,
+        global_telegram,
         orchestrator: Arc::clone(&orchestrator),
         qq_login,
+        tg_login,
         logs: log_hub,
         work_dir: opts.work_dir,
         web_dist: opts.web_dist,
