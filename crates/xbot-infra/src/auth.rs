@@ -230,39 +230,17 @@ fn find_matching_recovery_code(codes: &[String], candidate: &str) -> Option<usiz
     matched_idx
 }
 
+pub const MIN_PASSWORD_CHARS: usize = 8;
+
 pub fn check_password_strength(pwd: &str) -> (bool, Vec<PasswordRuleCheck>) {
     let within_max = pwd.len() <= MAX_PASSWORD_BYTES;
-    let rules = vec![
-        PasswordRuleCheck {
-            id: "length",
-            label: "长度至少 10 个字符（不超过 256 字节）",
-            passed: pwd.chars().count() >= 10 && within_max,
-        },
-        PasswordRuleCheck {
-            id: "lower",
-            label: "包含小写字母",
-            passed: pwd.chars().any(|c| c.is_ascii_lowercase()),
-        },
-        PasswordRuleCheck {
-            id: "upper",
-            label: "包含大写字母",
-            passed: pwd.chars().any(|c| c.is_ascii_uppercase()),
-        },
-        PasswordRuleCheck {
-            id: "special",
-            label: "包含数字或特殊字符",
-            passed: pwd
-                .chars()
-                .any(|c| c.is_ascii_digit() || c.is_ascii_punctuation()),
-        },
-        PasswordRuleCheck {
-            id: "no_space",
-            label: "不包含空白字符",
-            passed: !pwd.chars().any(|c| c.is_whitespace()),
-        },
-    ];
-    let all_ok = within_max && rules.iter().all(|r| r.passed);
-    (all_ok, rules)
+    let passed = pwd.chars().count() >= MIN_PASSWORD_CHARS && within_max;
+    let rules = vec![PasswordRuleCheck {
+        id: "length",
+        label: "长度至少 8 个字符（不超过 256 字节）",
+        passed,
+    }];
+    (passed, rules)
 }
 
 #[derive(Debug)]
@@ -525,7 +503,7 @@ impl AuthService {
         }
         let (valid, _) = check_password_strength(new_password);
         if !valid {
-            return Err("新密码未满足安全强度要求（至少 10 位且含大小写与数字/符号）".to_string());
+            return Err("新密码长度至少需要 8 个字符".to_string());
         }
 
         let (salt, expected_hash) = {
@@ -718,6 +696,11 @@ mod tests {
         let dir = temp_cfg_dir("pwd_len");
         let (auth, boot) = AuthService::load_or_init(&dir).unwrap();
         let pwd = boot.unwrap();
+
+        assert!(!check_password_strength("1234567").0);
+        assert!(check_password_strength("12345678").0);
+        assert!(check_password_strength("ahsisnwk1234").0);
+        assert!(check_password_strength("hello world").0);
 
         let overlong = format!("Aa1!{}", "x".repeat(300));
         let (valid, _) = check_password_strength(&overlong);

@@ -535,7 +535,7 @@ onMounted(async () => {
               v-model="newPassword"
               size="sm"
               autocomplete="new-password"
-              placeholder="新密码（至少 10 位）"
+              placeholder="新密码（至少 8 位）"
               @input="checkStrength"
             />
           </div>
