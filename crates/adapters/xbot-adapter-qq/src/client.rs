@@ -460,6 +460,16 @@ impl NtqqClient {
         *self.highway_session.lock().await = None;
         if was_online {
             let bot_id = self.uin().await;
+            if reason == "manual disconnect" || reason == "manual shutdown" {
+                tracing::info!(uin = bot_id, reason = %reason, "QQ session disconnected");
+            } else {
+                tracing::warn!(
+                    uin = bot_id,
+                    reason = %reason,
+                    allow_auto_reconnect,
+                    "QQ session disconnected unexpectedly"
+                );
+            }
             self.emit_event(DomainEvent::Offline {
                 bot_id,
                 reason: reason.to_string(),
@@ -580,6 +590,7 @@ impl NtqqClient {
             "trpc.qq_new_tech.status_svc.StatusService.KickNT" => {
                 self.manual_stop.store(true, Ordering::SeqCst);
                 self.reconnect_cancel.notify_waiters();
+                let uin = self.uin().await;
                 let reason = KickNtReq::decode(sso.data.as_slice())
                     .map(|k| {
                         if k.tips_title.is_empty() {
@@ -589,9 +600,26 @@ impl NtqqClient {
                         }
                     })
                     .unwrap_or_else(|_| "Kicked by server".to_string());
+                tracing::warn!(
+                    uin,
+                    command = %sso.command,
+                    ret_code = sso.ret_code,
+                    reason = %reason,
+                    "QQ kicked offline by server (KickNT)"
+                );
                 self.handle_disconnect(&reason, false).await;
             }
-            _ => {}
+            _ => {
+                let uin = self.uin().await;
+                tracing::info!(
+                    uin,
+                    command = %sso.command,
+                    seq = sso.sequence,
+                    ret_code = sso.ret_code,
+                    data_len = sso.data.len(),
+                    "Unhandled inbound QQ SSO push packet"
+                );
+            }
         }
     }
 
@@ -1182,6 +1210,7 @@ impl NtqqClient {
             let _ = bg.fetch_groups(true).await;
         });
 
+        tracing::info!(uin, nickname = %nickname, "QQ session online");
         if emit_online_event {
             self.emit_event(DomainEvent::Online {
                 bot_id: uin,

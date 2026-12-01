@@ -27,6 +27,8 @@ pub struct AccountSummary {
     pub auto_connect: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error_at: Option<i64>,
     pub settings: Value,
 }
 
@@ -174,8 +176,25 @@ struct ManagedBot {
     session: Arc<dyn ProtocolSession>,
     onebot: Arc<OneBotRuntime>,
     store: Arc<dyn MessageStorePort>,
-    last_error: StdRwLock<Option<String>>,
+    last_error: StdRwLock<Option<(String, i64)>>,
     event_abort: AbortHandle,
+}
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+impl ManagedBot {
+    fn set_last_error(&self, reason: String) {
+        *self.last_error.write().unwrap_or_else(|p| p.into_inner()) = Some((reason, now_unix_ms()));
+    }
+
+    fn clear_last_error(&self) {
+        *self.last_error.write().unwrap_or_else(|p| p.into_inner()) = None;
+    }
 }
 
 pub struct BotOrchestrator {
@@ -402,11 +421,15 @@ impl BotOrchestrator {
 
     fn summarize_bot(&self, bot: &ManagedBot) -> AccountSummary {
         let st = bot.session.state();
-        let last_err = bot
+        let last_err_pair = bot
             .last_error
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let (last_err, last_err_at) = match last_err_pair {
+            Some((msg, ts)) => (Some(msg), Some(ts)),
+            None => (None, None),
+        };
         let spec = self.registry.get_spec(&bot.protocol);
         let status = if st.online {
             "online"
@@ -428,6 +451,7 @@ impl BotOrchestrator {
             protocol_implemented: spec.map(|d| d.implemented).unwrap_or(false),
             auto_connect: bot.auto_connect.load(Ordering::SeqCst),
             last_error: last_err,
+            last_error_at: last_err_at,
             settings: PersistedAccount::redact_settings(&bot.settings),
         }
     }
@@ -471,7 +495,7 @@ impl BotOrchestrator {
                         match ev {
                             DomainEvent::Online { .. } => {
                                 if let Some(b) = orch.bots.get(&bot_id) {
-                                    *b.last_error.write().unwrap_or_else(|e| e.into_inner()) = None;
+                                    b.clear_last_error();
                                 }
                                 orch.broadcast_state();
                             }
@@ -480,8 +504,13 @@ impl BotOrchestrator {
                                     && reason != "manual disconnect"
                                     && reason != "manual shutdown"
                                 {
-                                    *b.last_error.write().unwrap_or_else(|e| e.into_inner()) =
-                                        Some(reason);
+                                    tracing::warn!(
+                                        bot_id,
+                                        protocol = %b.protocol,
+                                        reason = %reason,
+                                        "Bot session went offline"
+                                    );
+                                    b.set_last_error(reason);
                                 }
                                 orch.broadcast_state();
                             }
@@ -581,10 +610,7 @@ impl BotOrchestrator {
                     if rec.auto_connect
                         && let Err(e) = managed.session.set_online(true).await
                     {
-                        *managed
-                            .last_error
-                            .write()
-                            .unwrap_or_else(|p| p.into_inner()) = Some(e.to_string());
+                        managed.set_last_error(e.to_string());
                     }
                     tracing::info!(bot_id = %rec.bot_id, protocol = %rec.protocol, "Restored bot instance");
                 }
@@ -645,10 +671,7 @@ impl BotOrchestrator {
         if cmd.auto_connect
             && let Err(e) = managed.session.set_online(true).await
         {
-            *managed
-                .last_error
-                .write()
-                .unwrap_or_else(|p| p.into_inner()) = Some(e.to_string());
+            managed.set_last_error(e.to_string());
         }
 
         self.broadcast_state();
@@ -736,10 +759,7 @@ impl BotOrchestrator {
         self.bots.insert(bot_id, Arc::clone(&managed));
 
         if was_online && let Err(e) = managed.session.set_online(true).await {
-            *managed
-                .last_error
-                .write()
-                .unwrap_or_else(|p| p.into_inner()) = Some(e.to_string());
+            managed.set_last_error(e.to_string());
         }
 
         self.broadcast_state();
@@ -830,7 +850,7 @@ impl BotOrchestrator {
         match bot.session.set_online(online).await {
             Ok(()) => {
                 if online {
-                    *bot.last_error.write().unwrap_or_else(|e| e.into_inner()) = None;
+                    bot.clear_last_error();
                 }
                 self.broadcast_state();
                 Ok(())
@@ -838,7 +858,7 @@ impl BotOrchestrator {
             Err(e) => {
                 let msg = e.to_string();
                 if online {
-                    *bot.last_error.write().unwrap_or_else(|p| p.into_inner()) = Some(msg.clone());
+                    bot.set_last_error(msg.clone());
                 }
                 self.broadcast_state();
                 Err(msg)
@@ -878,10 +898,7 @@ impl BotOrchestrator {
                 if snapshot.auto_connect
                     && let Err(conn_err) = restored.session.set_online(true).await
                 {
-                    *restored
-                        .last_error
-                        .write()
-                        .unwrap_or_else(|p| p.into_inner()) = Some(conn_err.to_string());
+                    restored.set_last_error(conn_err.to_string());
                 }
                 self.broadcast_state();
             }
@@ -1513,5 +1530,64 @@ mod tests {
         );
 
         orch.manage(LifecycleCmd::ShutdownAll).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_offline_event_records_last_error_and_timestamp_cleared_on_online() {
+        let (_repo, orch) = setup_orchestrator();
+
+        orch.manage(LifecycleCmd::Create(CreateAccountCommand {
+            protocol: "mock".into(),
+            bot_id: Some(82001),
+            nickname: Some("KickWatch".into()),
+            auto_connect: true,
+            settings: json!({}),
+        }))
+        .await
+        .unwrap();
+
+        let bot = orch.find_bot(82001).unwrap();
+        bot.session.emit(DomainEvent::Offline {
+            bot_id: 82001,
+            reason: "下线通知: 你的账号当前登录已失效，请重新登录。".into(),
+        });
+
+        let mut recorded = None;
+        for _ in 0..20 {
+            let snap = orch.snapshot();
+            let acc = snap
+                .accounts
+                .into_iter()
+                .find(|a| a.bot_id == "82001")
+                .unwrap();
+            if acc.last_error.is_some() {
+                recorded = Some(acc);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let acc = recorded.expect("offline event must populate last_error");
+        assert!(acc.last_error.as_deref().unwrap().contains("登录已失效"));
+        assert!(acc.last_error_at.is_some_and(|ts| ts > 1_700_000_000_000));
+
+        bot.session.emit(DomainEvent::Online {
+            bot_id: 82001,
+            nickname: "KickWatch".into(),
+        });
+        for _ in 0..20 {
+            let snap = orch.snapshot();
+            let acc = snap
+                .accounts
+                .into_iter()
+                .find(|a| a.bot_id == "82001")
+                .unwrap();
+            if acc.last_error.is_none() {
+                assert!(acc.last_error_at.is_none());
+                orch.manage(LifecycleCmd::ShutdownAll).await.unwrap();
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("online event did not clear last_error / last_error_at");
     }
 }
