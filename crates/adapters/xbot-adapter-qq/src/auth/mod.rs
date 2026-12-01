@@ -19,8 +19,9 @@ pub use nt_login::{
     build_sso_heartbeat, fetch_new_device_qr, parse_sso_info_sync, poll_new_device_qr_http,
 };
 pub use sign::{
-    BotSignProvider, DEFAULT_LOCAL_SIGN_URL, DefaultSignProvider, SIGN_TOKEN_ENV, SIGN_URL_ENV,
-    SignRequestContext,
+    BotSignProvider, DEFAULT_LOCAL_SIGN_URL, DefaultSignProvider, GlobalSignConfig,
+    ResolvedSignEndpoint, SIGN_TOKEN_ENV, SIGN_URL_ENV, SharedGlobalSignConfig, SignRequestContext,
+    SignSource, resolve_global_sign_endpoint, resolve_sign_endpoint,
 };
 pub use vault::BotKeystore;
 pub use wtlogin::{QrCodeFetchResult, QrCodeQueryResult, QrCodeState, render_qr_svg};

@@ -5,6 +5,39 @@ export interface UiAppearance {
   sidebarPinned: boolean
 }
 
+export interface QqGlobalSignSettings {
+  signServerUrl: string
+  hasSignServerToken: boolean
+  signServerToken: string
+  effectiveSignServerUrl: string
+  effectiveSource: 'global' | 'env' | 'default'
+  effectiveHasToken: boolean
+  envSignServerUrl: string
+  envHasToken: boolean
+  defaultSignServerUrl: string
+}
+
+export interface GlobalSettingsResponse {
+  qq: QqGlobalSignSettings
+  success?: boolean
+  message?: string
+}
+
+export interface UpdateGlobalSettingsRequest {
+  qq: {
+    signServerUrl: string
+    signServerToken?: string
+    clearSignServerToken?: boolean
+  }
+}
+
+export interface UpdateAccountRequest {
+  nickname?: string
+  autoConnect?: boolean
+  settings?: Record<string, unknown>
+  clearSignServerToken?: boolean
+}
+
 export interface AuthState {
   mustChangePassword: boolean
   totpEnabled: boolean

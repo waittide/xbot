@@ -578,3 +578,58 @@ fn test_factory_spec_and_data_dir_configuration() {
 
     let _ = std::fs::remove_dir_all(&custom_dir);
 }
+
+#[test]
+fn test_global_sign_resolution_dynamic_updates_and_no_token_leak() {
+    use std::sync::{Arc, RwLock};
+
+    use crate::auth::{
+        DefaultSignProvider, GlobalSignConfig, SignSource, resolve_global_sign_endpoint,
+        resolve_sign_endpoint,
+    };
+
+    let global_cfg = GlobalSignConfig {
+        sign_server_url: "http://ntqq-sign:8080/api/sign".into(),
+        sign_server_token: "global_tok_abc".into(),
+    };
+
+    // Global endpoint takes precedence over env/default
+    let eff = resolve_global_sign_endpoint(Some(&global_cfg));
+    assert_eq!(eff.url, "http://ntqq-sign:8080/api/sign");
+    assert_eq!(eff.token.as_deref(), Some("global_tok_abc"));
+    assert_eq!(eff.source, SignSource::Global);
+
+    // Instance blank URL inherits global URL + global token
+    let (u1, t1) = resolve_sign_endpoint(None, None, Some(&global_cfg));
+    assert_eq!(u1, "http://ntqq-sign:8080/api/sign");
+    assert_eq!(t1.as_deref(), Some("global_tok_abc"));
+
+    // Instance blank URL + explicit token overrides only token
+    let (u2, t2) = resolve_sign_endpoint(Some(""), Some("inst_tok"), Some(&global_cfg));
+    assert_eq!(u2, "http://ntqq-sign:8080/api/sign");
+    assert_eq!(t2.as_deref(), Some("inst_tok"));
+
+    // Instance explicit URL does NOT inherit global token (prevents credential leak)
+    let (u3, t3) = resolve_sign_endpoint(
+        Some("https://other-signer.internal/sec-sign"),
+        None,
+        Some(&global_cfg),
+    );
+    assert_eq!(u3, "https://other-signer.internal/sec-sign");
+    assert!(t3.is_none());
+
+    // Live updates to SharedGlobalSignConfig immediately reflect in existing DefaultSignProvider
+    let shared = Arc::new(RwLock::new(global_cfg));
+    let provider = DefaultSignProvider::from_config_with_global(None, None, Some(shared.clone()));
+    assert_eq!(provider.url(), "http://ntqq-sign:8080/api/sign");
+    assert!(provider.has_token());
+
+    {
+        let mut guard = shared.write().unwrap();
+        guard.sign_server_url = "https://updated-signer.internal/sec-sign".into();
+        guard.sign_server_token.clear();
+    }
+    assert_eq!(provider.url(), "https://updated-signer.internal/sec-sign");
+    assert!(!provider.has_token());
+    assert!(provider.is_milky_sec_sign());
+}

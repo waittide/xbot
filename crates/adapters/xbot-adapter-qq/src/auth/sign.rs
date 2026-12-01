@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, RwLock as StdRwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -19,32 +19,124 @@ pub const SIGN_URL_ENV: &str = "XBOT_QQ_SIGN_URL";
 /// Environment variable fallback when `BotConfig.sign_token` is unset/empty.
 pub const SIGN_TOKEN_ENV: &str = "XBOT_QQ_SIGN_TOKEN";
 
-/// Resolves the effective SignServer URL from explicit config, `XBOT_QQ_SIGN_URL`, or `DEFAULT_LOCAL_SIGN_URL`.
-pub fn resolve_sign_url(explicit: Option<&str>) -> String {
-    if let Some(url) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return url.to_string();
-    }
-    if let Ok(env_url) = std::env::var(SIGN_URL_ENV) {
-        let trimmed = env_url.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    DEFAULT_LOCAL_SIGN_URL.to_string()
+/// Runtime global QQ SignServer defaults (configured via Web Console / `settings.json`).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct GlobalSignConfig {
+    pub sign_server_url: String,
+    pub sign_server_token: String,
 }
 
-/// Resolves the optional SignServer Bearer token from explicit config or `XBOT_QQ_SIGN_TOKEN`.
-pub fn resolve_sign_token(explicit: Option<&str>) -> Option<String> {
-    if let Some(tok) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(tok.to_string());
+impl std::fmt::Debug for GlobalSignConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GlobalSignConfig")
+            .field("sign_server_url", &self.sign_server_url)
+            .field("sign_server_token", &"[REDACTED]")
+            .finish()
     }
-    if let Ok(env_tok) = std::env::var(SIGN_TOKEN_ENV) {
-        let trimmed = env_tok.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
+}
+
+/// Shared handle to live-updated global QQ SignServer defaults.
+pub type SharedGlobalSignConfig = Arc<StdRwLock<GlobalSignConfig>>;
+
+/// Source from which the effective global SignServer URL was resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SignSource {
+    Global,
+    Env,
+    Default,
+}
+
+/// Effective resolved global SignServer endpoint (excluding per-instance overrides).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ResolvedSignEndpoint {
+    pub url: String,
+    pub token: Option<String>,
+    pub source: SignSource,
+}
+
+impl std::fmt::Debug for ResolvedSignEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedSignEndpoint")
+            .field("url", &self.url)
+            .field("token", &"[REDACTED]")
+            .field("source", &self.source)
+            .finish()
+    }
+}
+
+/// Resolves the effective global SignServer endpoint in priority order:
+/// `global config (settings.json) -> XBOT_QQ_SIGN_URL / XBOT_QQ_SIGN_TOKEN -> DEFAULT_LOCAL_SIGN_URL`.
+///
+/// Security invariant: when `global.sign_server_url` is explicitly configured, `XBOT_QQ_SIGN_TOKEN`
+/// from the environment is NOT sent to the overridden URL unless `global.sign_server_token` is set.
+pub fn resolve_global_sign_endpoint(global: Option<&GlobalSignConfig>) -> ResolvedSignEndpoint {
+    let global_url = global
+        .map(|g| g.sign_server_url.trim())
+        .filter(|s| !s.is_empty());
+    let global_tok = global
+        .map(|g| g.sign_server_token.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    if let Some(url) = global_url {
+        return ResolvedSignEndpoint {
+            url: url.to_string(),
+            token: global_tok,
+            source: SignSource::Global,
+        };
+    }
+
+    let env_url = std::env::var(SIGN_URL_ENV)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let env_tok = std::env::var(SIGN_TOKEN_ENV)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let token = global_tok.or(env_tok);
+    if let Some(url) = env_url {
+        ResolvedSignEndpoint {
+            url,
+            token,
+            source: SignSource::Env,
+        }
+    } else {
+        ResolvedSignEndpoint {
+            url: DEFAULT_LOCAL_SIGN_URL.to_string(),
+            token,
+            source: SignSource::Default,
         }
     }
-    None
+}
+
+/// Resolves the effective SignServer `(url, token)` for a QQ instance or login session.
+///
+/// Priority:
+/// - URL: `explicit_url -> global.sign_server_url -> XBOT_QQ_SIGN_URL -> DEFAULT_LOCAL_SIGN_URL`
+/// - Token:
+///   - When `explicit_url` is set, only `explicit_token` is used (never leaks global/env token to a
+///     different custom sign server).
+///   - When `explicit_url` is empty/unset, `explicit_token -> effective global/env token`.
+pub fn resolve_sign_endpoint(
+    explicit_url: Option<&str>,
+    explicit_token: Option<&str>,
+    global: Option<&GlobalSignConfig>,
+) -> (String, Option<String>) {
+    let exp_url = explicit_url.map(str::trim).filter(|s| !s.is_empty());
+    let exp_tok = explicit_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    if let Some(url) = exp_url {
+        return (url.to_string(), exp_tok);
+    }
+
+    let resolved = resolve_global_sign_endpoint(global);
+    (resolved.url, exp_tok.or(resolved.token))
 }
 
 /// Returns `true` when `cmd` is a critical login/authentication SSO command that MUST carry a valid signature.
@@ -94,15 +186,18 @@ pub trait BotSignProvider: Send + Sync {
 
 #[derive(Clone)]
 pub struct DefaultSignProvider {
-    url: String,
-    token: Option<String>,
+    explicit_url: Option<String>,
+    explicit_token: Option<String>,
+    global: Option<SharedGlobalSignConfig>,
+    explicit_only: bool,
     client: reqwest::Client,
 }
 
 impl std::fmt::Debug for DefaultSignProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (url, _) = self.resolve_current();
         f.debug_struct("DefaultSignProvider")
-            .field("url", &self.url)
+            .field("url", &url)
             .field("token", &"[REDACTED]")
             .finish()
     }
@@ -388,6 +483,7 @@ impl DefaultSignProvider {
         Self::with_token(url, None)
     }
 
+    #[cfg(test)]
     pub fn with_token(url: impl Into<String>, token: Option<String>) -> Self {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
@@ -397,28 +493,76 @@ impl DefaultSignProvider {
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
         Self {
-            url: url.into().trim().to_string(),
-            token: normalized_token,
+            explicit_url: Some(url.into().trim().to_string()),
+            explicit_token: normalized_token,
+            global: None,
+            explicit_only: true,
             client,
         }
     }
 
+    #[cfg(test)]
     pub fn from_config_or_env(sign_url: Option<&str>, sign_token: Option<&str>) -> Self {
-        Self::with_token(resolve_sign_url(sign_url), resolve_sign_token(sign_token))
+        Self::from_config_with_global(sign_url, sign_token, None)
+    }
+
+    pub fn from_config_with_global(
+        sign_url: Option<&str>,
+        sign_token: Option<&str>,
+        global: Option<SharedGlobalSignConfig>,
+    ) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_default();
+        let explicit_url = sign_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let explicit_token = sign_token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        Self {
+            explicit_url,
+            explicit_token,
+            global,
+            explicit_only: false,
+            client,
+        }
+    }
+
+    fn resolve_current(&self) -> (String, Option<String>) {
+        if self.explicit_only {
+            return (
+                self.explicit_url.clone().unwrap_or_default(),
+                self.explicit_token.clone(),
+            );
+        }
+        let global_snap = self
+            .global
+            .as_ref()
+            .map(|g| g.read().unwrap_or_else(|e| e.into_inner()).clone());
+        resolve_sign_endpoint(
+            self.explicit_url.as_deref(),
+            self.explicit_token.as_deref(),
+            global_snap.as_ref(),
+        )
     }
 
     #[cfg(test)]
-    pub fn url(&self) -> &str {
-        &self.url
+    pub fn url(&self) -> String {
+        self.resolve_current().0
     }
 
     #[cfg(test)]
     pub fn has_token(&self) -> bool {
-        self.token.is_some()
+        self.resolve_current().1.is_some()
     }
 
+    #[cfg(test)]
     pub fn is_milky_sec_sign(&self) -> bool {
-        is_sec_sign_endpoint(&self.url)
+        is_sec_sign_endpoint(&self.resolve_current().0)
     }
 
     fn handle_sign_failure(
@@ -466,8 +610,9 @@ impl BotSignProvider for DefaultSignProvider {
             return Ok(None);
         }
 
+        let (url, token) = self.resolve_current();
         let is_critical = self.is_critical_command(ctx.cmd);
-        if self.url.is_empty() {
+        if url.is_empty() {
             return self.handle_sign_failure(
                 ctx.cmd,
                 is_critical,
@@ -478,9 +623,9 @@ impl BotSignProvider for DefaultSignProvider {
             );
         }
 
-        let milky = self.is_milky_sec_sign();
-        let mut req_builder = self.client.post(&self.url);
-        if let Some(tok) = &self.token {
+        let milky = is_sec_sign_endpoint(&url);
+        let mut req_builder = self.client.post(&url);
+        if let Some(tok) = &token {
             req_builder = req_builder.bearer_auth(tok);
         }
 
@@ -510,7 +655,7 @@ impl BotSignProvider for DefaultSignProvider {
                     is_critical,
                     format!(
                         "QQ 登录/协议指令 `{}` 请求签名服务 ({}) 失败：{e}。请确认本地 ntqq-sign 容器已启动并监听对应端口，或检查 signServerUrl 配置",
-                        ctx.cmd, self.url
+                        ctx.cmd, url
                     ),
                 );
             }
@@ -528,7 +673,7 @@ impl BotSignProvider for DefaultSignProvider {
                 is_critical,
                 format!(
                     "QQ 登录/协议指令 `{}` 签名服务 ({}) 返回 HTTP {status}{preview}。请检查签名服务路径或 signServerToken 鉴权令牌是否正确",
-                    ctx.cmd, self.url
+                    ctx.cmd, url
                 ),
             );
         }
@@ -541,7 +686,7 @@ impl BotSignProvider for DefaultSignProvider {
                     is_critical,
                     format!(
                         "QQ 登录/协议指令 `{}` 解析签名服务 ({}) JSON 响应失败：{e}",
-                        ctx.cmd, self.url
+                        ctx.cmd, url
                     ),
                 );
             }
@@ -555,7 +700,7 @@ impl BotSignProvider for DefaultSignProvider {
                     is_critical,
                     format!(
                         "QQ 登录/协议指令 `{}` 签名服务 ({}) 响应无效：{detail}",
-                        ctx.cmd, self.url
+                        ctx.cmd, url
                     ),
                 );
             }
@@ -569,7 +714,7 @@ impl BotSignProvider for DefaultSignProvider {
                     is_critical,
                     format!(
                         "QQ 登录/协议指令 `{}` 签名服务 ({}) 返回的签名格式错误：{detail}",
-                        ctx.cmd, self.url
+                        ctx.cmd, url
                     ),
                 );
             }
@@ -583,7 +728,7 @@ impl BotSignProvider for DefaultSignProvider {
                     is_critical,
                     format!(
                         "QQ 登录/协议指令 `{}` 签名服务 ({}) 返回的 token 格式错误：{detail}",
-                        ctx.cmd, self.url
+                        ctx.cmd, url
                     ),
                 );
             }
@@ -597,7 +742,7 @@ impl BotSignProvider for DefaultSignProvider {
                     is_critical,
                     format!(
                         "QQ 登录/协议指令 `{}` 签名服务 ({}) 返回的 extra 格式错误：{detail}",
-                        ctx.cmd, self.url
+                        ctx.cmd, url
                     ),
                 );
             }
@@ -609,7 +754,7 @@ impl BotSignProvider for DefaultSignProvider {
                 is_critical,
                 format!(
                     "QQ 关键登录指令 `{}` 签名服务 ({}) 返回了空签名 (sec_sign 为空)，已拒绝发送未签名登录请求以避免触发「请升级版本」拦截",
-                    ctx.cmd, self.url
+                    ctx.cmd, url
                 ),
             );
         }
@@ -622,15 +767,19 @@ impl BotSignProvider for DefaultSignProvider {
     }
 
     async fn fetch_app_info(&self) -> Option<BotAppInfoOverride> {
-        let candidates = candidate_app_info_urls(&self.url);
+        let (url, token) = self.resolve_current();
+        let candidates = candidate_app_info_urls(&url);
         if candidates.is_empty() {
             return None;
         }
 
         tokio::time::timeout(Duration::from_secs(3), async {
-            for url in candidates {
-                let mut req = self.client.get(&url).timeout(Duration::from_secs(2));
-                if let Some(tok) = &self.token {
+            for candidate_url in candidates {
+                let mut req = self
+                    .client
+                    .get(&candidate_url)
+                    .timeout(Duration::from_secs(2));
+                if let Some(tok) = &token {
                     req = req.bearer_auth(tok);
                 }
                 let Ok(resp) = req.send().await else {

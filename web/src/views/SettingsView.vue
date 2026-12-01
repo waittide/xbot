@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { Check, RefreshCw, Trash2 } from 'lucide-vue-next'
+import { Check, RefreshCw, Save, Trash2 } from 'lucide-vue-next'
 import { apiFetch } from '../api/client'
 import type { PasswordRuleCheck, StorageSnapshot } from '../api/types'
 import MdColorPicker from '../components/MdColorPicker.vue'
@@ -10,9 +10,11 @@ import MdSelect, { type SelectOption } from '../components/MdSelect.vue'
 import {
   appStore,
   ensureAccountsLoaded,
+  loadGlobalSettings,
   pushToast,
   refreshAuthState,
   saveAppearance,
+  saveGlobalSettings,
 } from '../stores/app'
 import { formatBytes, formatProtocolTag } from '../utils/format'
 
@@ -46,6 +48,70 @@ const isPresetAccent = computed(() =>
     (p) => p.hex.toLowerCase() === appStore.appearance.accent.toLowerCase(),
   ),
 )
+
+// Global QQ Sign Settings state
+const qqSignForm = reactive({
+  signServerUrl: '',
+  signServerToken: '',
+  clearSignServerToken: false,
+})
+const savingGlobalSign = ref(false)
+
+const qqGlobalMeta = computed(() => appStore.globalSettings?.qq ?? null)
+
+const qqSignSourceLabel = computed(() => {
+  const src = qqGlobalMeta.value?.effectiveSource
+  if (src === 'global') return '全局配置'
+  if (src === 'env') return '环境变量'
+  return '内置默认'
+})
+
+const qqSignUrlPlaceholder = computed(() => {
+  const meta = qqGlobalMeta.value
+  if (!meta) return 'http://127.0.0.1:13006/api/sign'
+  if (meta.envSignServerUrl) return `留空回落环境变量：${meta.envSignServerUrl}`
+  return `留空回落内置默认：${meta.defaultSignServerUrl}`
+})
+
+const hasSavedGlobalSignToken = computed(() => {
+  const meta = qqGlobalMeta.value
+  if (!meta || !meta.hasSignServerToken || qqSignForm.clearSignServerToken) return false
+  return qqSignForm.signServerUrl.trim() === meta.signServerUrl.trim()
+})
+
+function syncQqSignFormFromStore() {
+  const meta = appStore.globalSettings?.qq
+  if (!meta) return
+  qqSignForm.signServerUrl = meta.signServerUrl || ''
+  qqSignForm.signServerToken = ''
+  qqSignForm.clearSignServerToken = false
+}
+
+async function submitGlobalSignSettings() {
+  savingGlobalSign.value = true
+  try {
+    const res = await saveGlobalSettings({
+      qq: {
+        signServerUrl: qqSignForm.signServerUrl.trim(),
+        signServerToken: qqSignForm.signServerToken.trim() || undefined,
+        clearSignServerToken: qqSignForm.clearSignServerToken,
+      },
+    })
+    syncQqSignFormFromStore()
+    pushToast(res.message || '全局签名配置已保存', 'success')
+  } catch (e) {
+    pushToast(e instanceof Error ? e.message : '保存全局签名配置失败', 'error')
+  } finally {
+    savingGlobalSign.value = false
+  }
+}
+
+async function resetGlobalSignSettings() {
+  qqSignForm.signServerUrl = ''
+  qqSignForm.signServerToken = ''
+  qqSignForm.clearSignServerToken = true
+  await submitGlobalSignSettings()
+}
 
 // Password & TOTP state
 const oldPassword = ref('')
@@ -130,7 +196,9 @@ async function loadAuthAndStorage() {
       refreshAuthState(),
       apiFetch<StorageSnapshot>('/api/system/storage'),
       ensureAccountsLoaded(),
+      loadGlobalSettings(),
     ])
+    syncQqSignFormFromStore()
     if (authRes) {
       totpEnabled.value = authRes.totpEnabled
     }
@@ -340,7 +408,114 @@ onMounted(async () => {
       </div>
     </section>
 
-    <!-- 2. Security: Password & 2FA -->
+    <!-- 2. Global QQ Sign Server Settings -->
+    <section class="space-y-2.5">
+      <div class="flex flex-wrap items-center justify-between gap-2 px-1">
+        <div class="flex items-center gap-2">
+          <h2 class="md-title">QQ 签名服务</h2>
+          <span
+            v-if="qqGlobalMeta"
+            class="md-badge"
+            :class="qqGlobalMeta.effectiveSource === 'global' ? 'md-badge-tonal' : 'md-badge-neutral'"
+          >
+            当前生效：{{ qqSignSourceLabel }}
+          </span>
+        </div>
+        <span
+          v-if="qqGlobalMeta"
+          class="md-caption font-mono truncate max-w-full"
+          :title="qqGlobalMeta.effectiveSignServerUrl"
+        >
+          {{ qqGlobalMeta.effectiveSignServerUrl }}
+        </span>
+      </div>
+
+      <div class="md-list">
+        <form class="p-4.5 space-y-3.5" @submit.prevent="submitGlobalSignSettings">
+          <div class="space-y-0.5">
+            <div class="md-body font-medium">全局默认签名地址与 Token</div>
+            <p class="md-caption leading-relaxed">
+              当 QQ 实例未单独填写签名地址时默认使用此配置（优先级：实例自定义 &gt; 全局配置 &gt; 环境变量 <code class="font-mono">XBOT_QQ_SIGN_URL</code> &gt; 内置默认），保存后立即生效，无需重启容器。
+            </p>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div class="space-y-1">
+              <label class="md-caption block">全局签名服务 URL</label>
+              <input
+                v-model="qqSignForm.signServerUrl"
+                type="text"
+                class="md-field md-field-sm font-mono"
+                :placeholder="qqSignUrlPlaceholder"
+              />
+            </div>
+
+            <div class="space-y-1">
+              <div class="flex items-center justify-between gap-2">
+                <label class="md-caption block">全局签名 Token（可选）</label>
+                <button
+                  v-if="qqGlobalMeta?.hasSignServerToken && !qqSignForm.clearSignServerToken"
+                  type="button"
+                  class="text-xs text-md-error hover:underline cursor-pointer"
+                  @click="
+                    qqSignForm.clearSignServerToken = true;
+                    qqSignForm.signServerToken = ''
+                  "
+                >
+                  清除已保存 Token
+                </button>
+                <span
+                  v-else-if="qqSignForm.clearSignServerToken"
+                  class="text-xs text-md-warn"
+                >
+                  保存后将清除 Token
+                </span>
+              </div>
+              <MdPasswordField
+                v-model="qqSignForm.signServerToken"
+                size="sm"
+                mono
+                :placeholder="hasSavedGlobalSignToken ? '已保存，留空不变' : 'Bearer Token（留空不使用）'"
+                @update:model-value="qqSignForm.clearSignServerToken = false"
+              />
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <div class="md-caption">
+              <template v-if="qqGlobalMeta?.envSignServerUrl">
+                检测到环境变量：<code class="font-mono">{{ qqGlobalMeta.envSignServerUrl }}</code>
+              </template>
+              <template v-else>
+                兼容经典 Lagrange <code class="font-mono">/api/sign</code> 与 Milky <code class="font-mono">/sec-sign</code> 端点
+              </template>
+            </div>
+
+            <div class="flex items-center gap-2">
+              <button
+                v-if="qqGlobalMeta && (qqGlobalMeta.signServerUrl || qqGlobalMeta.hasSignServerToken)"
+                type="button"
+                class="md-btn-text md-btn-sm"
+                :disabled="savingGlobalSign"
+                @click="resetGlobalSignSettings"
+              >
+                恢复默认
+              </button>
+              <button
+                type="submit"
+                class="md-btn-filled md-btn-sm"
+                :disabled="savingGlobalSign"
+              >
+                <Save class="w-3.5 h-3.5" />
+                <span>{{ savingGlobalSign ? '保存中...' : '保存全局签名' }}</span>
+              </button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <!-- 3. Security: Password & 2FA -->
     <section class="space-y-2.5">
       <h2 class="md-title px-1">安全</h2>
 

@@ -273,6 +273,8 @@ impl BotAppInfoOverride {
     }
 }
 
+use crate::auth::SharedGlobalSignConfig;
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct BotConfig {
     pub protocol: Protocols,
@@ -283,6 +285,8 @@ pub struct BotConfig {
     pub sign_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_token: Option<String>,
+    #[serde(skip)]
+    pub global_sign: Option<SharedGlobalSignConfig>,
     pub msf_endpoint_override: Option<String>,
 }
 
@@ -311,6 +315,7 @@ impl Default for BotConfig {
             auto_relogin: true,
             sign_url: None,
             sign_token: None,
+            global_sign: None,
             msf_endpoint_override: None,
         }
     }

@@ -6,14 +6,14 @@ pub mod web_api;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock as StdRwLock};
 
 use dashmap::DashMap;
 use tokio::net::TcpListener;
-use xbot_adapter_qq::{QqFactory, QqLoginManager};
+use xbot_adapter_qq::{GlobalSignConfig, QqFactory, QqLoginManager};
 use xbot_adapter_sandbox::SandboxFactory;
 use xbot_app::{BotOrchestrator, LifecycleCmd, ProtocolRegistry};
-use xbot_infra::{AuthService, FileAccountRepository, LogHub};
+use xbot_infra::{AuthService, FileAccountRepository, GlobalSettingsStore, LogHub};
 
 use crate::web_api::{WebAppState, build_web_router};
 
@@ -32,12 +32,21 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
     let data_dir = opts.work_dir.join("data");
 
     let (auth, bootstrap_pwd) = AuthService::load_or_init(&config_dir)?;
+    let settings = GlobalSettingsStore::load_or_init(&config_dir)?;
+    let init_qq = settings.get().qq;
+    let global_sign = Arc::new(StdRwLock::new(GlobalSignConfig {
+        sign_server_url: init_qq.sign_server_url,
+        sign_server_token: init_qq.sign_server_token,
+    }));
 
     let registry = ProtocolRegistry::new();
     registry.register(SandboxFactory);
-    registry.register(QqFactory::new(data_dir.clone()));
+    registry.register(QqFactory::with_global_sign(
+        data_dir.clone(),
+        Arc::clone(&global_sign),
+    ));
 
-    let qq_login = QqLoginManager::new(data_dir.clone());
+    let qq_login = QqLoginManager::with_global_sign(data_dir.clone(), Arc::clone(&global_sign));
     let repo = Arc::new(FileAccountRepository::new(data_dir, config_dir));
     let orchestrator = BotOrchestrator::new(repo, registry);
     let _ = orchestrator.manage(LifecycleCmd::RestoreSaved).await;
@@ -67,6 +76,8 @@ pub async fn run_server(opts: ServerOptions) -> Result<(), String> {
 
     let state = Arc::new(WebAppState {
         auth,
+        settings,
+        global_sign,
         orchestrator: Arc::clone(&orchestrator),
         qq_login,
         logs: log_hub,

@@ -84,16 +84,17 @@ pub fn build_web_router(state: Arc<WebAppState>) -> Router {
 mod tests {
     use std::fs;
     use std::net::SocketAddr;
+    use std::sync::RwLock as StdRwLock;
     use std::time::Duration;
 
     use super::*;
     use dashmap::DashMap;
     use serde_json::{Value, json};
     use tokio::net::TcpListener;
-    use xbot_adapter_qq::{QqFactory, QqLoginManager};
+    use xbot_adapter_qq::{GlobalSignConfig, QqFactory, QqLoginManager};
     use xbot_adapter_sandbox::SandboxFactory;
     use xbot_app::{BotOrchestrator, LifecycleCmd, ProtocolRegistry};
-    use xbot_infra::{AuthService, FileAccountRepository, LogHub};
+    use xbot_infra::{AuthService, FileAccountRepository, GlobalSettingsStore, LogHub};
 
     #[tokio::test]
     async fn test_xbot_multi_protocol_registry_and_onebot_pipeline() {
@@ -110,19 +111,26 @@ mod tests {
         .unwrap();
 
         let (auth, bootstrap_pwd) = AuthService::load_or_init(&cfg_dir).unwrap();
+        let settings = GlobalSettingsStore::load_or_init(&cfg_dir).unwrap();
+        let global_sign = Arc::new(StdRwLock::new(GlobalSignConfig::default()));
         let pwd = bootstrap_pwd.unwrap();
 
         let registry = ProtocolRegistry::new();
         registry.register(SandboxFactory);
-        registry.register(QqFactory::new(data_dir.clone()));
+        registry.register(QqFactory::with_global_sign(
+            data_dir.clone(),
+            Arc::clone(&global_sign),
+        ));
 
-        let qq_login = QqLoginManager::new(data_dir.clone());
+        let qq_login = QqLoginManager::with_global_sign(data_dir.clone(), Arc::clone(&global_sign));
         let repo = Arc::new(FileAccountRepository::new(data_dir, cfg_dir));
         let orchestrator = BotOrchestrator::new(repo, registry);
         let logs = LogHub::new_standalone();
 
         let state = Arc::new(WebAppState {
             auth,
+            settings,
+            global_sign,
             orchestrator: Arc::clone(&orchestrator),
             qq_login,
             logs,
@@ -392,6 +400,8 @@ mod tests {
         fs::create_dir_all(&dist_dir).unwrap();
 
         let (auth, bootstrap_pwd) = AuthService::load_or_init(&cfg_dir).unwrap();
+        let settings = GlobalSettingsStore::load_or_init(&cfg_dir).unwrap();
+        let global_sign = Arc::new(StdRwLock::new(GlobalSignConfig::default()));
         let pwd = bootstrap_pwd.unwrap();
 
         let registry = ProtocolRegistry::new();
@@ -403,6 +413,8 @@ mod tests {
 
         let state = Arc::new(WebAppState {
             auth,
+            settings,
+            global_sign,
             orchestrator: Arc::clone(&orchestrator),
             qq_login,
             logs,
@@ -607,12 +619,16 @@ mod tests {
             Some(closed_msf_addr),
             None,
         );
+        let settings = GlobalSettingsStore::load_or_init(&cfg_dir).unwrap();
+        let global_sign = Arc::new(StdRwLock::new(GlobalSignConfig::default()));
         let repo = Arc::new(FileAccountRepository::new(data_dir, cfg_dir));
         let orchestrator = BotOrchestrator::new(repo, registry);
         let logs = LogHub::new_standalone();
 
         let state = Arc::new(WebAppState {
             auth,
+            settings,
+            global_sign,
             orchestrator: Arc::clone(&orchestrator),
             qq_login,
             logs,
@@ -940,6 +956,47 @@ mod tests {
             cached_av.bytes().await.unwrap().as_ref(),
             &[0xff, 0xd8, 0xff, 0xd9]
         );
+
+        // 6. Verify Global Settings API (GET/POST /api/settings/global) updates live shared global_sign
+        let init_global: Value = client
+            .get(format!("{base}/api/settings/global"))
+            .header("X-XBot-Token", &token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(init_global["qq"]["signServerUrl"], "");
+
+        let saved_global: Value = client
+            .post(format!("{base}/api/settings/global"))
+            .header("X-XBot-Token", &token)
+            .json(&json!({
+                "qq": {
+                    "signServerUrl": "http://ntqq-sign:8080/api/sign",
+                    "signServerToken": "global_secret_tok"
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(saved_global["success"], true);
+        assert_eq!(
+            saved_global["qq"]["effectiveSignServerUrl"],
+            "http://ntqq-sign:8080/api/sign"
+        );
+        assert_eq!(saved_global["qq"]["effectiveSource"], "global");
+        assert_eq!(saved_global["qq"]["signServerToken"], "[REDACTED]");
+        assert_eq!(saved_global["qq"]["hasSignServerToken"], true);
+        {
+            let live = state.global_sign.read().unwrap();
+            assert_eq!(live.sign_server_url, "http://ntqq-sign:8080/api/sign");
+            assert_eq!(live.sign_server_token, "global_secret_tok");
+        }
 
         let _ = orchestrator.manage(LifecycleCmd::ShutdownAll).await;
         let _ = fs::remove_dir_all(&tmp);

@@ -34,7 +34,10 @@ use crate::app_info::{BotConfig, Protocols};
 use crate::auth::{BotKeystore, KeystoreInit};
 use crate::client::NtqqClient;
 
-pub use crate::auth::{DEFAULT_LOCAL_SIGN_URL, SIGN_TOKEN_ENV, SIGN_URL_ENV};
+pub use crate::auth::{
+    DEFAULT_LOCAL_SIGN_URL, GlobalSignConfig, ResolvedSignEndpoint, SIGN_TOKEN_ENV, SIGN_URL_ENV,
+    SharedGlobalSignConfig, SignSource, resolve_global_sign_endpoint, resolve_sign_endpoint,
+};
 pub use crate::login::{
     LOGIN_SESSION_TTL, MAX_PENDING_LOGIN_SESSIONS, PasswordStartRequest, PasswordStepResult,
     QqLoginManager, QrPollResult, QrStartRequest, QrStartResponse, ReadyQqAccount,
@@ -96,6 +99,7 @@ impl Default for QqAdapterSettings {
 #[derive(Debug, Clone)]
 pub struct QqFactory {
     data_dir: PathBuf,
+    global_sign: Option<SharedGlobalSignConfig>,
 }
 
 impl Default for QqFactory {
@@ -108,6 +112,17 @@ impl QqFactory {
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
             data_dir: data_dir.into(),
+            global_sign: None,
+        }
+    }
+
+    pub fn with_global_sign(
+        data_dir: impl Into<PathBuf>,
+        global_sign: SharedGlobalSignConfig,
+    ) -> Self {
+        Self {
+            data_dir: data_dir.into(),
+            global_sign: Some(global_sign),
         }
     }
 
@@ -139,18 +154,18 @@ impl ProtocolFactory for QqFactory {
                     label: "签名服务地址 (可选)",
                     field_type: "text",
                     required: false,
-                    placeholder: "留空默认使用本地容器 http://127.0.0.1:13006/api/sign",
+                    placeholder: "留空跟随全局设置（默认 http://127.0.0.1:13006/api/sign）",
                     default_value: "",
-                    help: "HTTP 签名服务端点（兼容经典 Lagrange /api/sign 与 Milky /sec-sign，留空优先读取 XBOT_QQ_SIGN_URL，默认使用 http://127.0.0.1:13006/api/sign 并自动同步 /appinfo）",
+                    help: "HTTP 签名服务端点（兼容经典 Lagrange /api/sign 与 Milky /sec-sign，留空优先使用全局配置 -> XBOT_QQ_SIGN_URL -> 默认本地地址）",
                 },
                 FieldSpec {
                     key: "signServerToken",
                     label: "签名服务 Token (可选)",
                     field_type: "password",
                     required: false,
-                    placeholder: "留空不使用或读取 XBOT_QQ_SIGN_TOKEN",
+                    placeholder: "留空跟随全局设置或不使用",
                     default_value: "",
-                    help: "签名服务 Bearer 鉴权令牌（用于开启 Token 鉴权的 /sec-sign 或自定义签名服务）",
+                    help: "签名服务 Bearer 鉴权令牌（留空跟随全局签名设置；填写自定义签名地址时仅使用本实例 Token）",
                 },
                 FieldSpec {
                     key: "deviceName",
@@ -172,11 +187,12 @@ impl ProtocolFactory for QqFactory {
         settings: Value,
     ) -> DomainResult<Arc<dyn ProtocolSession>> {
         let parsed: QqAdapterSettings = serde_json::from_value(settings).unwrap_or_default();
-        Ok(QqSession::with_data_dir(
+        Ok(QqSession::with_data_dir_and_global_sign(
             bot_id,
             nickname,
             parsed,
             self.data_dir.clone(),
+            self.global_sign.clone(),
         ))
     }
 }
@@ -186,6 +202,7 @@ pub struct QqSession {
     nickname: StdRwLock<String>,
     settings: QqAdapterSettings,
     data_dir: PathBuf,
+    global_sign: Option<SharedGlobalSignConfig>,
     client: StdRwLock<Option<Arc<NtqqClient>>>,
     event_tx: broadcast::Sender<DomainEvent>,
 }
@@ -212,12 +229,23 @@ impl QqSession {
         settings: QqAdapterSettings,
         data_dir: impl Into<PathBuf>,
     ) -> Arc<Self> {
+        Self::with_data_dir_and_global_sign(bot_id, nickname, settings, data_dir, None)
+    }
+
+    pub fn with_data_dir_and_global_sign(
+        bot_id: i64,
+        nickname: String,
+        settings: QqAdapterSettings,
+        data_dir: impl Into<PathBuf>,
+        global_sign: Option<SharedGlobalSignConfig>,
+    ) -> Arc<Self> {
         let (event_tx, _) = broadcast::channel(256);
         Arc::new(Self {
             bot_id,
             nickname: StdRwLock::new(nickname),
             settings,
             data_dir: data_dir.into(),
+            global_sign,
             client: StdRwLock::new(None),
             event_tx,
         })
@@ -228,6 +256,7 @@ impl QqSession {
         nickname: String,
         settings: QqAdapterSettings,
         data_dir: PathBuf,
+        global_sign: Option<SharedGlobalSignConfig>,
         client: Arc<NtqqClient>,
         event_tx: broadcast::Sender<DomainEvent>,
     ) -> Arc<Self> {
@@ -236,6 +265,7 @@ impl QqSession {
             nickname: StdRwLock::new(nickname),
             settings,
             data_dir,
+            global_sign,
             client: StdRwLock::new(Some(client)),
             event_tx,
         })
@@ -275,6 +305,7 @@ impl QqSession {
                 .then(|| self.settings.sign_server_url.trim().to_string()),
             sign_token: (!self.settings.sign_server_token.trim().is_empty())
                 .then(|| self.settings.sign_server_token.trim().to_string()),
+            global_sign: self.global_sign.clone(),
             msf_endpoint_override: self.settings.msf_endpoint.clone(),
             ..BotConfig::default()
         }

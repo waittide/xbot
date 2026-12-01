@@ -15,8 +15,12 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_stream::wrappers::BroadcastStream;
+use xbot_adapter_qq::{
+    DEFAULT_LOCAL_SIGN_URL, GlobalSignConfig, SIGN_TOKEN_ENV, SIGN_URL_ENV,
+    resolve_global_sign_endpoint,
+};
 use xbot_app::StorageOp;
-use xbot_infra::{collect_system_snapshot, dir_size_bytes};
+use xbot_infra::{GlobalSettings, collect_system_snapshot, dir_size_bytes};
 
 use crate::state::WebAppState;
 
@@ -34,10 +38,97 @@ pub(crate) fn routes() -> Router<Arc<WebAppState>> {
             "/api/debug/upload",
             post(post_debug_upload).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
+        .route(
+            "/api/settings/global",
+            get(get_global_settings).post(post_global_settings),
+        )
         .route("/api/system", get(get_system_info))
         .route("/api/system/storage", get(get_storage_info))
         .route("/api/system/storage/cleanup", post(post_storage_cleanup))
         .route("/avatar/{id}", get(get_avatar))
+}
+
+fn build_global_settings_response(settings: &GlobalSettings) -> Value {
+    let global_sign = GlobalSignConfig {
+        sign_server_url: settings.qq.sign_server_url.clone(),
+        sign_server_token: settings.qq.sign_server_token.clone(),
+    };
+    let effective = resolve_global_sign_endpoint(Some(&global_sign));
+    let env_url = std::env::var(SIGN_URL_ENV)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default();
+    let env_has_token = std::env::var(SIGN_TOKEN_ENV)
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_saved_token = !settings.qq.sign_server_token.trim().is_empty();
+
+    json!({
+        "qq": {
+            "signServerUrl": settings.qq.sign_server_url,
+            "hasSignServerToken": has_saved_token,
+            "signServerToken": if has_saved_token { "[REDACTED]" } else { "" },
+            "effectiveSignServerUrl": effective.url,
+            "effectiveSource": effective.source,
+            "effectiveHasToken": effective.token.is_some(),
+            "envSignServerUrl": env_url,
+            "envHasToken": env_has_token,
+            "defaultSignServerUrl": DEFAULT_LOCAL_SIGN_URL,
+        }
+    })
+}
+
+async fn get_global_settings(State(st): State<Arc<WebAppState>>) -> Json<Value> {
+    let settings = st.settings.get();
+    Json(build_global_settings_response(&settings))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateQqGlobalSettingsReq {
+    #[serde(default)]
+    sign_server_url: String,
+    #[serde(default)]
+    sign_server_token: Option<String>,
+    #[serde(default)]
+    clear_sign_server_token: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateGlobalSettingsReq {
+    qq: UpdateQqGlobalSettingsReq,
+}
+
+async fn post_global_settings(
+    State(st): State<Arc<WebAppState>>,
+    Json(req): Json<UpdateGlobalSettingsReq>,
+) -> Response {
+    match st.settings.update_qq(
+        req.qq.sign_server_url,
+        req.qq.sign_server_token,
+        req.qq.clear_sign_server_token,
+    ) {
+        Ok(updated) => {
+            {
+                let mut live = st.global_sign.write().unwrap_or_else(|e| e.into_inner());
+                live.sign_server_url = updated.qq.sign_server_url.clone();
+                live.sign_server_token = updated.qq.sign_server_token.clone();
+            }
+            let mut body = build_global_settings_response(&updated);
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("success".into(), json!(true));
+                obj.insert("message".into(), json!("全局设置已保存并立即生效"));
+            }
+            Json(body).into_response()
+        }
+        Err(msg) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "success": false, "message": msg })),
+        )
+            .into_response(),
+    }
 }
 
 async fn get_logs(

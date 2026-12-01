@@ -5,8 +5,10 @@ import type {
   AccountSummary,
   AuthState,
   ConnectionSummary,
+  GlobalSettingsResponse,
   ProtocolDescriptor,
   UiAppearance,
+  UpdateGlobalSettingsRequest,
 } from '../api/types'
 
 export interface ToastItem {
@@ -67,6 +69,7 @@ export const appStore = reactive({
   protocols: [] as ProtocolDescriptor[],
   accounts: [] as AccountSummary[],
   connections: [] as ConnectionSummary[],
+  globalSettings: null as GlobalSettingsResponse | null,
   appearance: readCachedAppearance(),
   toasts: [] as ToastItem[],
 })
@@ -278,6 +281,33 @@ export async function saveAppearance(next: Partial<UiAppearance>): Promise<void>
   }
 }
 
+export async function loadGlobalSettings(): Promise<GlobalSettingsResponse | null> {
+  if (!appStore.token) return null
+  try {
+    const res = await apiFetch<GlobalSettingsResponse>('/api/settings/global')
+    appStore.globalSettings = res
+    return res
+  } catch {
+    return null
+  }
+}
+
+export async function ensureGlobalSettingsLoaded(): Promise<GlobalSettingsResponse | null> {
+  if (appStore.globalSettings) return appStore.globalSettings
+  return loadGlobalSettings()
+}
+
+export async function saveGlobalSettings(
+  payload: UpdateGlobalSettingsRequest,
+): Promise<GlobalSettingsResponse> {
+  const res = await apiFetch<GlobalSettingsResponse>('/api/settings/global', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+  appStore.globalSettings = res
+  return res
+}
+
 export async function refreshAuthState(): Promise<AuthState | null> {
   if (!appStore.token) return null
   const res = await apiFetch<AuthState>('/api/auth/state')
@@ -345,5 +375,6 @@ export function setAuthSession(token: string, mustChange = false): void {
     appStore.protocols = []
     appStore.accounts = []
     appStore.connections = []
+    appStore.globalSettings = null
   }
 }

@@ -36,6 +36,7 @@ import type {
 } from '../api/types'
 import {
   appStore,
+  ensureGlobalSettingsLoaded,
   pushToast,
   refreshAccountsAndConnections,
 } from '../stores/app'
@@ -67,6 +68,20 @@ const emit = defineEmits<{
 type QqLoginMode = 'qrcode' | 'password' | 'offline'
 
 const DEFAULT_LOCAL_SIGN_URL = 'http://127.0.0.1:13006/api/sign'
+
+const effectiveGlobalSignUrl = computed(
+  () => appStore.globalSettings?.qq.effectiveSignServerUrl || DEFAULT_LOCAL_SIGN_URL,
+)
+
+const globalSignPlaceholder = computed(() => `留空使用全局：${effectiveGlobalSignUrl.value}`)
+
+const globalSignTokenPlaceholder = computed(() => {
+  if (hasSavedSignToken.value) return '已保存，留空不变'
+  if (!clientOpts.signServerUrl.trim() && appStore.globalSettings?.qq.effectiveHasToken) {
+    return '留空使用全局 Token'
+  }
+  return 'Bearer Token'
+})
 
 const SUB_PROTOCOLS: Array<{ id: QqSubProtocol; label: string }> = [
   { id: 'Linux', label: 'Linux' },
@@ -664,7 +679,14 @@ async function submitCreateOffline(): Promise<void> {
 
 watch(
   () => props.open,
-  (isOpen) => (isOpen ? syncProtocolDefaults() : stopAllPolling()),
+  (isOpen) => {
+    if (isOpen) {
+      syncProtocolDefaults()
+      void ensureGlobalSettingsLoaded()
+    } else {
+      stopAllPolling()
+    }
+  },
 )
 
 watch(
@@ -672,7 +694,10 @@ watch(
   syncProtocolDefaults,
 )
 
-onMounted(syncProtocolDefaults)
+onMounted(() => {
+  syncProtocolDefaults()
+  void ensureGlobalSettingsLoaded()
+})
 onUnmounted(stopAllPolling)
 </script>
 
@@ -999,7 +1024,7 @@ onUnmounted(stopAllPolling)
               class="md-badge"
               :class="clientOpts.signServerUrl.trim() ? 'md-badge-tonal' : 'md-badge-neutral'"
             >
-              {{ clientOpts.signServerUrl.trim() ? '自定义签名' : '本地签名' }}
+              {{ clientOpts.signServerUrl.trim() ? '自定义签名' : '跟随全局' }}
             </span>
             <span
               v-if="clientOpts.signServerToken.trim() || hasSavedSignToken"
@@ -1062,12 +1087,12 @@ onUnmounted(stopAllPolling)
             </div>
 
             <div class="space-y-1">
-              <label class="md-caption block">签名服务 URL（可选）</label>
+              <label class="md-caption block">签名服务 URL（留空使用全局）</label>
               <input
                 ref="signServerUrlInput"
                 v-model="clientOpts.signServerUrl"
                 type="text"
-                :placeholder="DEFAULT_LOCAL_SIGN_URL"
+                :placeholder="globalSignPlaceholder"
                 class="md-field md-field-sm font-mono"
               />
             </div>
@@ -1078,7 +1103,7 @@ onUnmounted(stopAllPolling)
                 v-model="clientOpts.signServerToken"
                 size="sm"
                 mono
-                :placeholder="hasSavedSignToken ? '已保存，留空不变' : 'Bearer Token'"
+                :placeholder="globalSignTokenPlaceholder"
               />
             </div>
           </div>

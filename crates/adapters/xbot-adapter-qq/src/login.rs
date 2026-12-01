@@ -12,7 +12,7 @@ use xbot_domain::{DomainError, DomainResult, ProtocolSession};
 use crate::app_info::{BotConfig, Protocols};
 use crate::auth::{
     BotKeystore, CaptchaTicket, KeystoreInit, NewDevicePollHttpState, NtLoginOutcome, QrCodeState,
-    render_qr_svg,
+    SharedGlobalSignConfig, render_qr_svg,
 };
 use crate::client::NtqqClient;
 use crate::crypto::hash::md5_bytes;
@@ -223,6 +223,7 @@ pub struct QqLoginManager {
     data_dir: PathBuf,
     ttl: Duration,
     max_sessions: usize,
+    global_sign: Option<SharedGlobalSignConfig>,
     msf_endpoint_override: Option<String>,
     new_device_qr_base_override: Option<String>,
     sessions: Mutex<HashMap<String, SessionSlot>>,
@@ -230,10 +231,25 @@ pub struct QqLoginManager {
 
 impl QqLoginManager {
     pub fn new(data_dir: impl Into<PathBuf>) -> Arc<Self> {
+        Self::new_inner(data_dir, None)
+    }
+
+    pub fn with_global_sign(
+        data_dir: impl Into<PathBuf>,
+        global_sign: SharedGlobalSignConfig,
+    ) -> Arc<Self> {
+        Self::new_inner(data_dir, Some(global_sign))
+    }
+
+    fn new_inner(
+        data_dir: impl Into<PathBuf>,
+        global_sign: Option<SharedGlobalSignConfig>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             data_dir: data_dir.into(),
             ttl: LOGIN_SESSION_TTL,
             max_sessions: MAX_PENDING_LOGIN_SESSIONS,
+            global_sign,
             msf_endpoint_override: None,
             new_device_qr_base_override: None,
             sessions: Mutex::new(HashMap::new()),
@@ -251,6 +267,7 @@ impl QqLoginManager {
             data_dir: data_dir.into(),
             ttl,
             max_sessions: max_sessions.max(1),
+            global_sign: None,
             msf_endpoint_override,
             new_device_qr_base_override,
             sessions: Mutex::new(HashMap::new()),
@@ -380,6 +397,7 @@ impl QqLoginManager {
                 .then(|| settings.sign_server_url.trim().to_string()),
             sign_token: (!settings.sign_server_token.trim().is_empty())
                 .then(|| settings.sign_server_token.trim().to_string()),
+            global_sign: self.global_sign.clone(),
             msf_endpoint_override: settings
                 .msf_endpoint
                 .clone()
@@ -415,6 +433,7 @@ impl QqLoginManager {
             final_nickname.clone(),
             settings,
             self.data_dir.clone(),
+            self.global_sign.clone(),
             client,
             event_tx,
         );
