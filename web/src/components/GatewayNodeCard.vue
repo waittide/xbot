@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { AlertCircle, ChevronDown, ChevronUp, Trash2 } from 'lucide-vue-next'
+import { AlertCircle, ChevronDown, ChevronUp, Save, Trash2 } from 'lucide-vue-next'
 import type { AdapterRuntimeStatus } from '../api/types'
 import { formatAdapterStatus, formatClockTime } from '../utils/format'
 
@@ -12,9 +12,13 @@ const props = defineProps<{
   roleBadge?: string
   runtimeStatus?: AdapterRuntimeStatus
   expanded: boolean
+  dirty?: boolean
+  isNew?: boolean
+  saving?: boolean
+  disabledSave?: boolean
 }>()
 
-const emit = defineEmits<{ toggle: []; remove: [] }>()
+const emit = defineEmits<{ toggle: []; remove: []; save: [] }>()
 
 const meta = computed(() => formatAdapterStatus(props.runtimeStatus, enabled.value))
 </script>
@@ -32,12 +36,26 @@ const meta = computed(() => formatAdapterStatus(props.runtimeStatus, enabled.val
               <span class="w-1.5 h-1.5 rounded-full" :class="meta.dotCls" />
               {{ meta.label }}
             </span>
+            <span v-if="isNew || dirty" class="md-badge md-badge-warn">
+              {{ isNew ? '待保存' : '已修改' }}
+            </span>
           </div>
           <div class="md-caption font-mono truncate">{{ endpoint }}</div>
         </button>
       </div>
 
-      <div class="flex items-center gap-1 shrink-0">
+      <div class="flex items-center gap-1.5 shrink-0">
+        <button
+          type="button"
+          class="md-btn-sm"
+          :class="isNew || dirty ? 'md-btn-filled' : 'md-btn-tonal'"
+          :disabled="saving || disabledSave"
+          title="仅保存并增量重载当前节点（不影响其他运行中的节点）"
+          @click="emit('save')"
+        >
+          <Save class="w-3.5 h-3.5" />
+          <span>{{ saving ? '保存中...' : '保存' }}</span>
+        </button>
         <button
           type="button"
           class="md-icon-btn md-icon-btn-sm"

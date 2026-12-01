@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -99,9 +99,24 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateAccountCommand {
+    pub bot_id: i64,
+    #[serde(default)]
+    pub nickname: Option<String>,
+    #[serde(default)]
+    pub auto_connect: Option<bool>,
+    #[serde(default)]
+    pub settings: Option<Value>,
+    #[serde(default)]
+    pub clear_sign_server_token: bool,
+}
+
 pub enum LifecycleCmd {
     RestoreSaved,
     Create(CreateAccountCommand),
+    Update(UpdateAccountCommand),
     MountAuth {
         bot_id: i64,
         nickname: String,
@@ -138,6 +153,8 @@ pub enum GatewayOut {
     Config(OneBotConfig),
     Applied {
         errors: Vec<String>,
+        reloaded: Vec<String>,
+        stopped: Vec<String>,
         adapters: Vec<AdapterStatus>,
     },
     Action(ApiResponse),
@@ -152,7 +169,7 @@ pub enum StorageOp {
 struct ManagedBot {
     bot_id: i64,
     protocol: String,
-    auto_connect: bool,
+    auto_connect: AtomicBool,
     settings: Value,
     session: Arc<dyn ProtocolSession>,
     onebot: Arc<OneBotRuntime>,
@@ -218,7 +235,7 @@ impl BotOrchestrator {
         }
         Some((
             bot.session.state().nickname,
-            bot.auto_connect,
+            bot.auto_connect.load(Ordering::SeqCst),
             bot.settings.clone(),
         ))
     }
@@ -237,6 +254,7 @@ impl BotOrchestrator {
                 Ok(None)
             }
             LifecycleCmd::Create(c) => self.create_bot(c).await.map(Some),
+            LifecycleCmd::Update(u) => self.update_bot(u).await.map(Some),
             LifecycleCmd::MountAuth {
                 bot_id,
                 nickname,
@@ -272,16 +290,22 @@ impl BotOrchestrator {
                 Ok(GatewayOut::Config(bot.onebot.get_config().await))
             }
             GatewayOp::SetConfig(cfg) => {
+                cfg.validate()?;
                 let _guard = self.lifecycle_lock.lock().await;
                 let bot = self.find_bot(bot_id)?;
                 let val = serde_json::to_value(&cfg).map_err(|e| e.to_string())?;
                 self.repo
                     .save_gateway_cfg(bot_id, &val)
                     .map_err(|e| e.to_string())?;
-                let errors = bot.onebot.apply_config(cfg).await;
+                let report = bot.onebot.apply_config_detailed(cfg).await;
                 let adapters = bot.onebot.adapter_statuses();
                 self.broadcast_state();
-                Ok(GatewayOut::Applied { errors, adapters })
+                Ok(GatewayOut::Applied {
+                    errors: report.errors,
+                    reloaded: report.reloaded,
+                    stopped: report.stopped,
+                    adapters,
+                })
             }
             GatewayOp::Invoke { action, params } => {
                 let bot = self.find_bot(bot_id)?;
@@ -402,7 +426,7 @@ impl BotOrchestrator {
                 .map(|d| d.display_name.to_string())
                 .unwrap_or_else(|| bot.protocol.clone()),
             protocol_implemented: spec.map(|d| d.implemented).unwrap_or(false),
-            auto_connect: bot.auto_connect,
+            auto_connect: bot.auto_connect.load(Ordering::SeqCst),
             last_error: last_err,
             settings: PersistedAccount::redact_settings(&bot.settings),
         }
@@ -509,7 +533,7 @@ impl BotOrchestrator {
         Arc::new(ManagedBot {
             bot_id,
             protocol: rec.protocol,
-            auto_connect: rec.auto_connect,
+            auto_connect: AtomicBool::new(rec.auto_connect),
             settings: rec.settings,
             session,
             onebot,
@@ -621,6 +645,97 @@ impl BotOrchestrator {
         if cmd.auto_connect
             && let Err(e) = managed.session.set_online(true).await
         {
+            *managed
+                .last_error
+                .write()
+                .unwrap_or_else(|p| p.into_inner()) = Some(e.to_string());
+        }
+
+        self.broadcast_state();
+        Ok(self.summarize_bot(&managed))
+    }
+
+    async fn update_bot(
+        self: &Arc<Self>,
+        cmd: UpdateAccountCommand,
+    ) -> Result<AccountSummary, String> {
+        let _guard = self.lifecycle_lock.lock().await;
+        let bot_id = cmd.bot_id;
+        let old_bot = self.find_bot(bot_id)?;
+        let old_state = old_bot.session.state();
+        let old_nick = old_state.nickname;
+        let was_online = old_state.online;
+        let old_auto = old_bot.auto_connect.load(Ordering::SeqCst);
+        let old_settings = old_bot.settings.clone();
+
+        let nickname = cmd
+            .nickname
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| old_nick.clone());
+        let auto_connect = cmd.auto_connect.unwrap_or(old_auto);
+
+        let mut merged_settings = match cmd.settings {
+            Some(incoming) => PersistedAccount::merge_settings(&old_settings, incoming),
+            None => old_settings.clone(),
+        };
+        if cmd.clear_sign_server_token
+            && let Some(map) = merged_settings.as_object_mut()
+        {
+            map.remove("signServerToken");
+            map.remove("sign_server_token");
+        }
+
+        let persisted = PersistedAccount {
+            bot_id,
+            nickname: nickname.clone(),
+            protocol: old_bot.protocol.clone(),
+            auto_connect,
+            settings: merged_settings,
+        };
+
+        let needs_session_rebuild =
+            persisted.settings != old_settings || persisted.nickname != old_nick;
+
+        if !needs_session_rebuild {
+            self.repo
+                .save_account(&persisted)
+                .map_err(|e| e.to_string())?;
+            old_bot.auto_connect.store(auto_connect, Ordering::SeqCst);
+            self.broadcast_state();
+            return Ok(self.summarize_bot(&old_bot));
+        }
+
+        let new_session = self
+            .registry
+            .create_session(
+                &persisted.protocol,
+                bot_id,
+                persisted.nickname.clone(),
+                persisted.settings.clone(),
+            )
+            .map_err(|e| e.to_string())?;
+
+        self.repo
+            .save_account(&persisted)
+            .map_err(|e| e.to_string())?;
+
+        let (_, removed_old) = self
+            .bots
+            .remove(&bot_id)
+            .expect("bot existed under lifecycle_lock");
+        let ob_cfg = removed_old.onebot.get_config().await;
+        let store = Arc::clone(&removed_old.store);
+        Self::teardown_bot(removed_old).await;
+
+        let managed = self
+            .build_managed_bot(persisted, new_session, store, ob_cfg)
+            .await;
+        self.bots.insert(bot_id, Arc::clone(&managed));
+
+        if was_online && let Err(e) = managed.session.set_online(true).await {
             *managed
                 .last_error
                 .write()
@@ -747,7 +862,7 @@ impl BotOrchestrator {
             bot_id,
             nickname: bot.session.state().nickname,
             protocol: bot.protocol.clone(),
-            auto_connect: bot.auto_connect,
+            auto_connect: bot.auto_connect.load(Ordering::SeqCst),
             settings: bot.settings.clone(),
         };
         Self::teardown_bot(bot).await;
@@ -796,7 +911,9 @@ mod tests {
         StoredMessage,
     };
 
-    use super::{BotOrchestrator, CreateAccountCommand, GatewayOp, LifecycleCmd};
+    use super::{
+        BotOrchestrator, CreateAccountCommand, GatewayOp, LifecycleCmd, UpdateAccountCommand,
+    };
     use crate::registry::ProtocolRegistry;
 
     struct MockMessageStore;
@@ -1292,6 +1409,108 @@ mod tests {
         })
         .await
         .expect("SSE stream should receive live `down` transition when WS connect fails");
+
+        orch.manage(LifecycleCmd::ShutdownAll).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_update_single_account_in_place_and_rebuild_without_affecting_peers() {
+        let (_repo, orch) = setup_orchestrator();
+
+        orch.manage(LifecycleCmd::Create(CreateAccountCommand {
+            protocol: "mock".into(),
+            bot_id: Some(81001),
+            nickname: Some("BotOne".into()),
+            auto_connect: true,
+            settings: json!({
+                "signServerUrl": "https://sign-a.internal/api/sign",
+                "signServerToken": "secret_a"
+            }),
+        }))
+        .await
+        .unwrap();
+
+        orch.manage(LifecycleCmd::Create(CreateAccountCommand {
+            protocol: "mock".into(),
+            bot_id: Some(81002),
+            nickname: Some("BotTwo".into()),
+            auto_connect: true,
+            settings: json!({}),
+        }))
+        .await
+        .unwrap();
+
+        let bot1_before = orch.find_bot(81001).unwrap();
+        let bot2_before = orch.find_bot(81002).unwrap();
+
+        // 1. Updating ONLY auto_connect updates in-place without rebuilding bot1 or touching bot2
+        let updated1 = orch
+            .manage(LifecycleCmd::Update(UpdateAccountCommand {
+                bot_id: 81001,
+                nickname: None,
+                auto_connect: Some(false),
+                settings: None,
+                clear_sign_server_token: false,
+            }))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!updated1.auto_connect);
+        assert_eq!(updated1.status, "online");
+        assert!(Arc::ptr_eq(&bot1_before, &orch.find_bot(81001).unwrap()));
+        assert!(Arc::ptr_eq(&bot2_before, &orch.find_bot(81002).unwrap()));
+
+        // 2. Updating nickname + clearing signServerUrl to follow global rebuilds ONLY bot1 & clears old token
+        let updated2 = orch
+            .manage(LifecycleCmd::Update(UpdateAccountCommand {
+                bot_id: 81001,
+                nickname: Some("BotOneRenamed".into()),
+                auto_connect: Some(true),
+                settings: Some(json!({ "signServerUrl": "" })),
+                clear_sign_server_token: false,
+            }))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated2.nickname, "BotOneRenamed");
+        assert_eq!(updated2.status, "online");
+        assert!(Arc::ptr_eq(&bot2_before, &orch.find_bot(81002).unwrap()));
+
+        let (_, saved_auto, saved_settings) = orch.saved_account(81001, "mock").unwrap();
+        assert!(saved_auto);
+        assert_eq!(saved_settings["signServerUrl"], "");
+        assert!(saved_settings.get("signServerToken").is_none());
+
+        // 3. Explicit clear_sign_server_token removes token even when signServerUrl is unchanged
+        orch.manage(LifecycleCmd::Update(UpdateAccountCommand {
+            bot_id: 81001,
+            nickname: None,
+            auto_connect: None,
+            settings: Some(json!({ "signServerToken": "temp_tok" })),
+            clear_sign_server_token: false,
+        }))
+        .await
+        .unwrap();
+        assert_eq!(
+            orch.saved_account(81001, "mock").unwrap().2["signServerToken"],
+            "temp_tok"
+        );
+        orch.manage(LifecycleCmd::Update(UpdateAccountCommand {
+            bot_id: 81001,
+            nickname: None,
+            auto_connect: None,
+            settings: None,
+            clear_sign_server_token: true,
+        }))
+        .await
+        .unwrap();
+        assert!(
+            orch.saved_account(81001, "mock")
+                .unwrap()
+                .2
+                .get("signServerToken")
+                .is_none()
+        );
 
         orch.manage(LifecycleCmd::ShutdownAll).await.unwrap();
     }

@@ -73,11 +73,36 @@ const router = useRouter()
 const selectedBotId = ref('')
 const activeTab = ref<ConfigTab>('httpServers')
 const config = ref<OneBotConfig | null>(null)
-const savedSnapshot = ref('')
+const savedConfig = ref<OneBotConfig | null>(null)
 const loading = ref(false)
 const saving = ref(false)
+const savingNodeUid = ref<string | null>(null)
+const savingGeneral = ref(false)
 const expandedKeys = reactive<Record<string, boolean>>({})
 const unsavedPrompt = ref<UnsavedPrompt | null>(null)
+
+const draftUids = reactive<Record<NetworkKind, string[]>>({
+  httpServers: [],
+  httpClients: [],
+  wsServers: [],
+  wsClients: [],
+})
+
+const savedUids = reactive<Record<NetworkKind, string[]>>({
+  httpServers: [],
+  httpClients: [],
+  wsServers: [],
+  wsClients: [],
+})
+
+let nodeUidSeq = 1
+function nextNodeUid(): string {
+  return `node-${nodeUidSeq++}`
+}
+
+function cloneJson<T>(val: T): T {
+  return JSON.parse(JSON.stringify(val)) as T
+}
 
 let allowLeaveOnce = false
 
@@ -90,7 +115,21 @@ const currentAdapters = computed<AdapterRuntimeStatus[]>(
 )
 
 const isDirty = computed(
-  () => Boolean(config.value) && JSON.stringify(config.value) !== savedSnapshot.value,
+  () =>
+    Boolean(config.value && savedConfig.value) &&
+    JSON.stringify(config.value) !== JSON.stringify(savedConfig.value),
+)
+
+const isGeneralDirty = computed(
+  () =>
+    Boolean(config.value && savedConfig.value) &&
+    (JSON.stringify(config.value!.statusCommand) !==
+      JSON.stringify(savedConfig.value!.statusCommand) ||
+      JSON.stringify(config.value!.historySync) !== JSON.stringify(savedConfig.value!.historySync)),
+)
+
+const isAnySaving = computed(
+  () => saving.value || savingNodeUid.value !== null || savingGeneral.value,
 )
 
 const activeList = computed<NetworkItem[]>(() =>
@@ -106,17 +145,46 @@ function formatEndpoint(item: NetworkItem): string {
   return `${'enableSse' in item ? 'http' : 'ws'}://${item.host}:${item.port}${item.path}`
 }
 
+function isNodeNew(kind: NetworkKind, idx: number): boolean {
+  const uid = draftUids[kind][idx]
+  return !uid || !savedUids[kind].includes(uid)
+}
+
+function isNodeDirty(kind: NetworkKind, idx: number): boolean {
+  if (!config.value || !savedConfig.value) return false
+  const uid = draftUids[kind][idx]
+  if (!uid) return true
+  const sIdx = savedUids[kind].indexOf(uid)
+  if (sIdx === -1) return true
+  const draftItem = config.value.networks[kind][idx]
+  const savedItem = savedConfig.value.networks[kind][sIdx]
+  return JSON.stringify(draftItem) !== JSON.stringify(savedItem)
+}
+
+function resetTrackingFromServer(serverCfg: OneBotConfig) {
+  config.value = cloneJson(serverCfg)
+  savedConfig.value = cloneJson(serverCfg)
+  for (const kind of networkKinds) {
+    const uids = serverCfg.networks[kind].map(() => nextNodeUid())
+    draftUids[kind] = [...uids]
+    savedUids[kind] = [...uids]
+  }
+}
+
 async function loadConfig(botId: string) {
   if (!botId) {
     config.value = null
-    savedSnapshot.value = ''
+    savedConfig.value = null
+    for (const kind of networkKinds) {
+      draftUids[kind] = []
+      savedUids[kind] = []
+    }
     return
   }
   loading.value = true
   try {
     const res = await apiFetch<{ config: OneBotConfig }>(`/api/config/${botId}`)
-    config.value = res.config
-    savedSnapshot.value = JSON.stringify(res.config)
+    resetTrackingFromServer(res.config)
   } catch (e) {
     pushToast(e instanceof Error ? e.message : '读取网关配置失败', 'error')
   } finally {
@@ -124,8 +192,116 @@ async function loadConfig(botId: string) {
   }
 }
 
+function validateUniqueNames(cfg: OneBotConfig): string | null {
+  for (const kind of networkKinds) {
+    const seen = new Set<string>()
+    for (const item of cfg.networks[kind]) {
+      const name = item.name.trim()
+      if (!name) return `${networkMeta[kind].label} 存在未命名的节点，请填写节点名称`
+      if (seen.has(name)) return `${networkMeta[kind].label} 中存在重名节点「${name}」`
+      seen.add(name)
+    }
+  }
+  return null
+}
+
+async function saveSingleNode(kind: NetworkKind, idx: number): Promise<void> {
+  if (!selectedBotId.value || !config.value || !savedConfig.value || isAnySaving.value) return
+  const uid = draftUids[kind][idx]
+  const draftItem = config.value.networks[kind][idx]
+  if (!uid || !draftItem) return
+
+  const trimmedName = draftItem.name.trim()
+  if (!trimmedName) {
+    pushToast('请填写节点名称后再保存', 'error')
+    return
+  }
+  draftItem.name = trimmedName
+
+  const payload = cloneJson(savedConfig.value)
+  const sIdx = savedUids[kind].indexOf(uid)
+  const targetList = payload.networks[kind] as NetworkItem[]
+
+  const duplicate = targetList.some((it, i) => i !== sIdx && it.name.trim() === trimmedName)
+  if (duplicate) {
+    pushToast(`${networkMeta[kind].label} 中已存在名为「${trimmedName}」的节点`, 'error')
+    return
+  }
+
+  const nodeCopy = cloneJson(draftItem)
+  if (sIdx >= 0) {
+    targetList[sIdx] = nodeCopy
+  } else {
+    targetList.push(nodeCopy)
+  }
+
+  savingNodeUid.value = uid
+  try {
+    const res = await apiFetch<{
+      message?: string
+      errors?: string[]
+      config?: OneBotConfig
+    }>(`/api/config/${selectedBotId.value}`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+    const persisted = res.config ? cloneJson(res.config) : payload
+    savedConfig.value = persisted
+    if (sIdx === -1) {
+      savedUids[kind].push(uid)
+    }
+    await refreshAccountsAndConnections()
+    if (res.errors?.length) {
+      pushToast(`节点「${trimmedName}」启动失败：${res.errors.join('; ')}`, 'error')
+    } else {
+      pushToast(`节点「${trimmedName}」已保存并单独生效`, 'success')
+    }
+  } catch (e) {
+    pushToast(e instanceof Error ? e.message : `保存节点「${trimmedName}」失败`, 'error')
+  } finally {
+    savingNodeUid.value = null
+  }
+}
+
+async function saveGeneralPolicy(): Promise<void> {
+  if (!selectedBotId.value || !config.value || !savedConfig.value || isAnySaving.value) return
+  const payload = cloneJson(savedConfig.value)
+  payload.statusCommand = cloneJson(config.value.statusCommand)
+  payload.historySync = cloneJson(config.value.historySync)
+
+  savingGeneral.value = true
+  try {
+    const res = await apiFetch<{
+      message?: string
+      errors?: string[]
+      config?: OneBotConfig
+    }>(`/api/config/${selectedBotId.value}`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+    savedConfig.value = res.config ? cloneJson(res.config) : payload
+    await refreshAccountsAndConnections()
+    pushToast('通用策略已保存（现有网关连接不受影响）', 'success')
+  } catch (e) {
+    pushToast(e instanceof Error ? e.message : '保存通用策略失败', 'error')
+  } finally {
+    savingGeneral.value = false
+  }
+}
+
 async function saveConfig(): Promise<boolean> {
-  if (!selectedBotId.value || !config.value) return false
+  if (!selectedBotId.value || !config.value || isAnySaving.value) return false
+  for (const kind of networkKinds) {
+    for (const item of config.value.networks[kind]) {
+      item.name = item.name.trim()
+    }
+  }
+  const err = validateUniqueNames(config.value)
+  if (err) {
+    pushToast(err, 'error')
+    return false
+  }
+
   saving.value = true
   try {
     const res = await apiFetch<{
@@ -136,13 +312,17 @@ async function saveConfig(): Promise<boolean> {
       method: 'POST',
       body: JSON.stringify(config.value),
     })
-    if (res.config) config.value = res.config
-    savedSnapshot.value = JSON.stringify(config.value)
+    const persisted = res.config ? cloneJson(res.config) : cloneJson(config.value)
+    config.value = cloneJson(persisted)
+    savedConfig.value = cloneJson(persisted)
+    for (const kind of networkKinds) {
+      savedUids[kind] = [...draftUids[kind]]
+    }
     await refreshAccountsAndConnections()
     if (res.errors?.length) {
       pushToast(`部分节点启动失败：${res.errors.join('; ')}`, 'error')
     } else {
-      pushToast(res.message || '配置已保存并热重载', 'success')
+      pushToast(res.message || '配置已保存并增量重载', 'success')
     }
     return true
   } catch (e) {
@@ -181,6 +361,15 @@ async function resolveUnsaved(saveFirst: boolean) {
   }
 }
 
+function nextUniqueNodeName(kind: NetworkKind, prefix: string): string {
+  const used = new Set<string>()
+  for (const item of config.value?.networks[kind] || []) used.add(item.name.trim())
+  for (const item of savedConfig.value?.networks[kind] || []) used.add(item.name.trim())
+  let n = 1
+  while (used.has(`${prefix}-${n}`)) n += 1
+  return `${prefix}-${n}`
+}
+
 function addNode(kind: NetworkKind) {
   if (!config.value) return
   const nets = config.value.networks
@@ -189,7 +378,7 @@ function addNode(kind: NetworkKind) {
   if (kind === 'httpServers') {
     nets.httpServers.push({
       ...base,
-      name: `http-server-${idx + 1}`,
+      name: nextUniqueNodeName(kind, 'http-server'),
       host: '127.0.0.1',
       port: 5700 + idx,
       path: '/',
@@ -200,14 +389,14 @@ function addNode(kind: NetworkKind) {
   } else if (kind === 'httpClients') {
     nets.httpClients.push({
       ...base,
-      name: `webhook-${idx + 1}`,
+      name: nextUniqueNodeName(kind, 'webhook'),
       url: 'http://127.0.0.1:8080/onebot/v11/webhook',
       timeoutMs: 8000,
     })
   } else if (kind === 'wsServers') {
     nets.wsServers.push({
       ...base,
-      name: `ws-server-${idx + 1}`,
+      name: nextUniqueNodeName(kind, 'ws-server'),
       host: '127.0.0.1',
       port: 6700 + idx,
       path: '/',
@@ -217,19 +406,28 @@ function addNode(kind: NetworkKind) {
   } else {
     nets.wsClients.push({
       ...base,
-      name: `ws-reverse-${idx + 1}`,
+      name: nextUniqueNodeName(kind, 'ws-reverse'),
       url: 'ws://127.0.0.1:8080/onebot/v11/ws',
       role: 'Universal',
       reconnectIntervalMs: 3000,
       maxPayloadBytes: 16 * 1024 * 1024,
     })
   }
-  expandedKeys[`${kind}-${idx}`] = true
+  const uid = nextNodeUid()
+  draftUids[kind].push(uid)
+  expandedKeys[uid] = true
+}
+
+function removeNode(kind: NetworkKind, idx: number) {
+  if (!config.value) return
+  config.value.networks[kind].splice(idx, 1)
+  const [removedUid] = draftUids[kind].splice(idx, 1)
+  if (removedUid) delete expandedKeys[removedUid]
 }
 
 function onKeydown(ev: KeyboardEvent) {
   if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') {
-    if (!selectedBotId.value || !config.value || saving.value) return
+    if (!selectedBotId.value || !config.value || isAnySaving.value) return
     ev.preventDefault()
     void saveConfig()
   }
@@ -320,12 +518,12 @@ onUnmounted(() => {
           type="button"
           class="md-btn-sm"
           :class="isDirty ? 'md-btn-filled' : 'md-btn-tonal'"
-          :disabled="!selectedBotId || !config || saving"
-          title="保存并热重载 (Ctrl+S)"
+          :disabled="!selectedBotId || !config || isAnySaving"
+          title="保存本实例全部变更并增量重载变更节点 (Ctrl+S)"
           @click="saveConfig"
         >
           <Save class="w-4 h-4" />
-          <span>{{ saving ? '重载中...' : '保存重载' }}</span>
+          <span>{{ saving ? '保存中...' : '保存全部' }}</span>
         </button>
       </div>
     </div>
@@ -350,15 +548,22 @@ onUnmounted(() => {
       <div v-else class="md-list">
         <GatewayNodeCard
           v-for="(item, idx) in activeList"
-          :key="idx"
+          :key="draftUids[activeTab][idx]"
           v-model:enabled="item.enabled"
           :name="item.name"
           :role-badge="'role' in item ? item.role : undefined"
           :endpoint="formatEndpoint(item)"
           :runtime-status="findRuntimeStatus(activeTab, item.name)"
-          :expanded="Boolean(expandedKeys[`${activeTab}-${idx}`])"
-          @toggle="expandedKeys[`${activeTab}-${idx}`] = !expandedKeys[`${activeTab}-${idx}`]"
-          @remove="activeList.splice(idx, 1)"
+          :expanded="Boolean(expandedKeys[draftUids[activeTab][idx]!])"
+          :is-new="isNodeNew(activeTab, idx)"
+          :dirty="isNodeDirty(activeTab, idx)"
+          :saving="savingNodeUid === draftUids[activeTab][idx]"
+          :disabled-save="isAnySaving && savingNodeUid !== draftUids[activeTab][idx]"
+          @toggle="
+            expandedKeys[draftUids[activeTab][idx]!] = !expandedKeys[draftUids[activeTab][idx]!]
+          "
+          @save="saveSingleNode(activeTab, idx)"
+          @remove="removeNode(activeTab, idx)"
         >
           <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
             <div class="space-y-1">
@@ -455,7 +660,22 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <div v-else class="md-list">
+    <div v-else class="space-y-3">
+      <div class="flex items-center justify-between px-1">
+        <span class="md-caption">修改通用策略仅保存本实例规则，不会中断任何运行中的网关连接</span>
+        <button
+          type="button"
+          class="md-btn-sm"
+          :class="isGeneralDirty ? 'md-btn-filled' : 'md-btn-tonal'"
+          :disabled="isAnySaving"
+          @click="saveGeneralPolicy"
+        >
+          <Save class="w-3.5 h-3.5" />
+          <span>{{ savingGeneral ? '保存中...' : '保存通用策略' }}</span>
+        </button>
+      </div>
+
+      <div class="md-list">
       <label class="md-list-row cursor-pointer">
         <div>
           <div class="md-body font-medium">启用状态触发指令</div>
@@ -490,6 +710,7 @@ onUnmounted(() => {
         </div>
         <input v-model="config.historySync.enabled" type="checkbox" class="md-switch" />
       </label>
+      </div>
     </div>
 
     <MdDialog

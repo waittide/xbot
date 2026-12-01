@@ -7,7 +7,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde::de::DeserializeOwned;
@@ -17,6 +17,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use xbot_adapter_qq::{PasswordStartRequest, PasswordStepResult, QrStartRequest, ReadyQqAccount};
 use xbot_app::{
     AccountSummary, BotOrchestrator, CreateAccountCommand, GatewayOp, GatewayOut, LifecycleCmd,
+    UpdateAccountCommand,
 };
 use xbot_domain::{DomainError, PersistedAccount};
 use xbot_onebot::{OneBotConfig, action_catalog};
@@ -49,7 +50,10 @@ pub(crate) fn routes() -> Router<Arc<WebAppState>> {
             "/api/accounts/{id}/disconnect",
             post(post_disconnect_account),
         )
-        .route("/api/accounts/{id}", delete(delete_account))
+        .route(
+            "/api/accounts/{id}",
+            axum::routing::put(put_update_account).delete(delete_account),
+        )
         .route("/api/connections", get(get_connections))
         .route("/api/state/stream", get(get_state_stream))
         .route(
@@ -470,6 +474,52 @@ async fn post_disconnect_account(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateAccountReq {
+    #[serde(default)]
+    nickname: Option<String>,
+    #[serde(default)]
+    auto_connect: Option<bool>,
+    #[serde(default)]
+    settings: Option<Value>,
+    #[serde(default)]
+    clear_sign_server_token: bool,
+}
+
+async fn put_update_account(
+    State(st): State<Arc<WebAppState>>,
+    Path(id): Path<i64>,
+    Json(req): Json<UpdateAccountReq>,
+) -> Response {
+    match st
+        .orchestrator
+        .manage(LifecycleCmd::Update(UpdateAccountCommand {
+            bot_id: id,
+            nickname: req.nickname,
+            auto_connect: req.auto_connect,
+            settings: req.settings,
+            clear_sign_server_token: req.clear_sign_server_token,
+        }))
+        .await
+    {
+        Ok(Some(acc)) => Json(json!({
+            "success": true,
+            "account": acc,
+        }))
+        .into_response(),
+        Ok(None) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(msg) => {
+            let status = if msg.contains("不存在") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({ "success": false, "message": msg }))).into_response()
+        }
+    }
+}
+
 async fn delete_account(State(st): State<Arc<WebAppState>>, Path(id): Path<i64>) -> Response {
     match st.orchestrator.manage(LifecycleCmd::Remove(id)).await {
         Ok(_) => Json(json!({ "success": true })).into_response(),
@@ -538,17 +588,34 @@ async fn post_onebot_config(
         .gateway(id, GatewayOp::SetConfig(cfg.clone()))
         .await
     {
-        Ok(GatewayOut::Applied { errors, adapters }) => Json(json!({
-            "success": errors.is_empty(),
-            "saved": true,
-            "applied": errors.is_empty(),
-            "reloaded": true,
-            "message": if errors.is_empty() { "配置已保存并热重载生效" } else { "配置已保存，部分监听器绑定失败" },
-            "errors": errors,
-            "adapters": adapters,
-            "config": cfg,
-        }))
-        .into_response(),
+        Ok(GatewayOut::Applied {
+            errors,
+            reloaded,
+            stopped,
+            adapters,
+        }) => {
+            let changed_count = reloaded.len() + stopped.len();
+            let message = if !errors.is_empty() {
+                "配置已保存，部分变更节点启动失败".to_string()
+            } else if changed_count == 0 {
+                "配置已保存（网关节点无变更，现有连接保持运行）".to_string()
+            } else {
+                format!("配置已保存并增量重载 {changed_count} 个变更节点")
+            };
+            Json(json!({
+                "success": errors.is_empty(),
+                "saved": true,
+                "applied": errors.is_empty(),
+                "reloaded": changed_count > 0,
+                "reloadedNodes": reloaded,
+                "stoppedNodes": stopped,
+                "message": message,
+                "errors": errors,
+                "adapters": adapters,
+                "config": cfg,
+            }))
+            .into_response()
+        }
         Ok(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         Err(msg) => (
             StatusCode::BAD_REQUEST,

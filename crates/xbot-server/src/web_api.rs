@@ -998,6 +998,42 @@ mod tests {
             assert_eq!(live.sign_server_token, "global_secret_tok");
         }
 
+        // 7. Verify PUT /api/accounts/{id} updates a single instance cleanly
+        let put_acc: Value = client
+            .put(format!("{base}/api/accounts/600123456"))
+            .header("X-XBot-Token", &token)
+            .json(&json!({
+                "autoConnect": false
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(put_acc["success"], true);
+        assert_eq!(put_acc["account"]["autoConnect"], false);
+
+        // 8. Verify duplicate gateway node name validation returns 400
+        let dup_cfg = client
+            .post(format!("{base}/api/config/600123456"))
+            .header("X-XBot-Token", &token)
+            .json(&json!({
+                "networks": {
+                    "httpServers": [
+                        { "name": "dup", "enabled": false, "host": "127.0.0.1", "port": 18081, "path": "/" },
+                        { "name": "dup", "enabled": false, "host": "127.0.0.1", "port": 18082, "path": "/" }
+                    ],
+                    "httpClients": [],
+                    "wsServers": [],
+                    "wsClients": []
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup_cfg.status(), StatusCode::BAD_REQUEST);
+
         let _ = orchestrator.manage(LifecycleCmd::ShutdownAll).await;
         let _ = fs::remove_dir_all(&tmp);
     }

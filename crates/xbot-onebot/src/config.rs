@@ -198,3 +198,40 @@ pub struct OneBotConfig {
     #[serde(default)]
     pub history_sync: HistorySyncConfig,
 }
+
+impl OneBotConfig {
+    /// Validates that every gateway node has a non-empty name unique within its network kind.
+    pub fn validate(&self) -> Result<(), String> {
+        check_unique_names(
+            "HTTP 服务端",
+            self.networks.http_servers.iter().map(|n| n.name.as_str()),
+        )?;
+        check_unique_names(
+            "Webhook",
+            self.networks.http_clients.iter().map(|n| n.name.as_str()),
+        )?;
+        check_unique_names(
+            "正向 WS",
+            self.networks.ws_servers.iter().map(|n| n.name.as_str()),
+        )?;
+        check_unique_names(
+            "反向 WS",
+            self.networks.ws_clients.iter().map(|n| n.name.as_str()),
+        )?;
+        Ok(())
+    }
+}
+
+fn check_unique_names<'a>(label: &str, names: impl Iterator<Item = &'a str>) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    for raw in names {
+        let name = raw.trim();
+        if name.is_empty() {
+            return Err(format!("{label} 存在未命名的节点，请填写节点名称"));
+        }
+        if !seen.insert(name) {
+            return Err(format!("{label} 中存在重名节点 `{name}`，请保持名称唯一"));
+        }
+    }
+    Ok(())
+}

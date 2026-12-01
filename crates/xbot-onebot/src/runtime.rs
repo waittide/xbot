@@ -4,7 +4,7 @@ use serde_json::Value;
 use tokio::sync::{RwLock, broadcast};
 use xbot_domain::{MessageStorePort, ProtocolSession};
 
-use crate::adapters::{AdapterManager, StatusNotifier};
+use crate::adapters::{AdapterManager, ReloadReport, StatusNotifier};
 use crate::config::OneBotConfig;
 use crate::engine::Engine;
 use crate::types::{AdapterStatus, ApiResponse, WireFrame};
@@ -58,10 +58,14 @@ impl OneBotRuntime {
     }
 
     pub async fn apply_config(&self, new_cfg: OneBotConfig) -> Vec<String> {
+        self.apply_config_detailed(new_cfg).await.errors
+    }
+
+    pub async fn apply_config_detailed(&self, new_cfg: OneBotConfig) -> ReloadReport {
         self.engine.apply_policy(&new_cfg).await;
-        let errs = self.adapters.reload(&self.engine, &new_cfg).await;
+        let report = self.adapters.reload(&self.engine, &new_cfg).await;
         *self.config.write().await = new_cfg;
-        errs
+        report
     }
 
     pub fn adapter_statuses(&self) -> Vec<AdapterStatus> {
@@ -856,6 +860,143 @@ mod tests {
             dbg_cookies,
             "uin=[REDACTED]; skey=[REDACTED]; p_skey=[REDACTED]"
         );
+
+        rt.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_incremental_reload_preserves_unchanged_adapters() {
+        let session: Arc<dyn ProtocolSession> =
+            SandboxSession::new(100_861_010, "XBot-IncReload".to_string(), 888_001);
+        session.set_online(true).await.unwrap();
+        let store: Arc<dyn MessageStorePort> =
+            Arc::new(SqliteMessageStore::open_in_memory().unwrap());
+        let (dbg_tx, _dbg_rx) = broadcast::channel(64);
+
+        let ws_port = pick_free_port().await;
+        let http_port_a = pick_free_port().await;
+        let http_port_b = pick_free_port().await;
+
+        let mut cfg = OneBotConfig {
+            networks: NetworkConfigs {
+                http_servers: vec![HttpServerConfig {
+                    name: "http-a".to_string(),
+                    enabled: true,
+                    host: "127.0.0.1".to_string(),
+                    port: http_port_a,
+                    path: "/".to_string(),
+                    enable_web_socket: false,
+                    enable_sse: false,
+                    max_payload_bytes: 1024 * 1024,
+                    access_token: String::new(),
+                    message_format: MessageFormat::Array,
+                    report_self_message: false,
+                }],
+                http_clients: vec![],
+                ws_servers: vec![WsServerConfig {
+                    name: "ws-a".to_string(),
+                    enabled: true,
+                    host: "127.0.0.1".to_string(),
+                    port: ws_port,
+                    path: "/".to_string(),
+                    role: WsRole::Universal,
+                    max_payload_bytes: 1024 * 1024,
+                    access_token: String::new(),
+                    message_format: MessageFormat::Array,
+                    report_self_message: false,
+                }],
+                ws_clients: vec![],
+            },
+            ..Default::default()
+        };
+
+        let rt = OneBotRuntime::new(Arc::clone(&session), store, cfg.clone(), dbg_tx);
+        let init_rep = rt.apply_config_detailed(cfg.clone()).await;
+        assert!(init_rep.errors.is_empty());
+        assert_eq!(init_rep.reloaded.len(), 2);
+
+        // Open a persistent WS connection to ws-a
+        let (mut ws_stream, _) = connect_async(format!("ws://127.0.0.1:{ws_port}/"))
+            .await
+            .expect("initial WS connect should succeed");
+        // Consume lifecycle meta event
+        let _ = ws_stream.next().await;
+
+        // 1. Add a second HTTP server http-b: ONLY http-b should be reloaded; ws-a MUST stay open!
+        cfg.networks.http_servers.push(HttpServerConfig {
+            name: "http-b".to_string(),
+            enabled: true,
+            host: "127.0.0.1".to_string(),
+            port: http_port_b,
+            path: "/".to_string(),
+            enable_web_socket: false,
+            enable_sse: false,
+            max_payload_bytes: 1024 * 1024,
+            access_token: String::new(),
+            message_format: MessageFormat::Array,
+            report_self_message: false,
+        });
+        let add_rep = rt.apply_config_detailed(cfg.clone()).await;
+        assert!(add_rep.errors.is_empty());
+        assert_eq!(add_rep.reloaded, vec!["httpServers:http-b".to_string()]);
+        assert!(add_rep.stopped.is_empty());
+
+        // Verify the existing WS connection on ws-a is still alive and serves API calls
+        async fn ws_call_echo(
+            ws_stream: &mut (
+                     impl StreamExt<
+                Item = Result<
+                    tokio_tungstenite::tungstenite::Message,
+                    tokio_tungstenite::tungstenite::Error,
+                >,
+            > + SinkExt<tokio_tungstenite::tungstenite::Message>
+                     + Unpin
+                 ),
+            echo: &str,
+        ) -> Value {
+            ws_stream
+                .send(tokio_tungstenite::tungstenite::Message::Text(
+                    json!({ "action": "get_login_info", "params": {}, "echo": echo })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .ok()
+                .expect("WS send should succeed");
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some(Ok(frame)) = ws_stream.next().await {
+                    if let Ok(txt) = frame.into_text()
+                        && let Ok(val) = serde_json::from_str::<Value>(&txt)
+                        && val.get("echo").and_then(Value::as_str) == Some(echo)
+                    {
+                        return val;
+                    }
+                }
+                panic!("WS closed before receiving echo `{echo}`");
+            })
+            .await
+            .expect("WS should respond before timeout")
+        }
+
+        let reply_json = ws_call_echo(&mut ws_stream, "still-alive-1").await;
+        assert_eq!(reply_json["retcode"], 0);
+
+        // 2. Policy-only change reloads 0 network nodes
+        cfg.status_command.trigger = "#status".to_string();
+        let policy_rep = rt.apply_config_detailed(cfg.clone()).await;
+        assert!(policy_rep.errors.is_empty());
+        assert!(policy_rep.reloaded.is_empty());
+        assert!(policy_rep.stopped.is_empty());
+
+        // 3. Removing http-b stops only http-b while ws-a stays connected
+        cfg.networks.http_servers.retain(|s| s.name != "http-b");
+        let rm_rep = rt.apply_config_detailed(cfg.clone()).await;
+        assert!(rm_rep.errors.is_empty());
+        assert!(rm_rep.reloaded.is_empty());
+        assert_eq!(rm_rep.stopped, vec!["httpServers:http-b".to_string()]);
+
+        let reply2_json = ws_call_echo(&mut ws_stream, "still-alive-2").await;
+        assert_eq!(reply2_json["retcode"], 0);
 
         rt.shutdown().await;
     }

@@ -7,6 +7,7 @@ mod engine;
 mod runtime;
 mod types;
 
+pub use adapters::ReloadReport;
 pub use catalog::{ActionMeta, ActionParamMeta, action_catalog};
 pub use config::{
     HistorySyncConfig, HttpClientConfig, HttpServerConfig, MessageFormat, NetworkConfigs,

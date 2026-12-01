@@ -10,12 +10,19 @@ import {
   PowerOff,
   QrCode,
   RefreshCw,
+  Save,
+  Settings2,
   TerminalSquare,
   Trash2,
   X,
 } from 'lucide-vue-next'
 import { apiFetch } from '../api/client'
-import type { AccountSummary, ProtocolDescriptor } from '../api/types'
+import type {
+  AccountSummary,
+  ProtocolDescriptor,
+  QqSubProtocol,
+  UpdateAccountRequest,
+} from '../api/types'
 import MdDialog from '../components/MdDialog.vue'
 import MdPasswordField from '../components/MdPasswordField.vue'
 import MdSelect, { type SelectOption } from '../components/MdSelect.vue'
@@ -23,6 +30,7 @@ import QqLoginDialog from '../components/QqLoginDialog.vue'
 import {
   appStore,
   ensureAccountsLoaded,
+  ensureGlobalSettingsLoaded,
   pushToast,
   refreshAccountsAndConnections,
 } from '../stores/app'
@@ -44,8 +52,48 @@ const createForm = reactive({
 const formSettings = reactive<Record<string, string>>({})
 
 const qqReloginTarget = ref<AccountSummary | null>(null)
+const editTarget = ref<AccountSummary | null>(null)
+const savingEdit = ref(false)
+const editForm = reactive({
+  nickname: '',
+  autoConnect: true,
+})
+const editSettings = reactive<Record<string, string>>({})
+const editQq = reactive({
+  subProtocol: 'Linux' as QqSubProtocol,
+  deviceName: 'XBot-Linux',
+  signServerUrl: '',
+  signServerToken: '',
+  clearSignServerToken: false,
+  useIpv6: false,
+})
 const deleteTarget = ref<AccountSummary | null>(null)
 const deleting = ref(false)
+
+const QQ_SUB_PROTOCOLS: Array<{ id: QqSubProtocol; label: string }> = [
+  { id: 'Linux', label: 'Linux' },
+  { id: 'MacOs', label: 'macOS' },
+  { id: 'Windows', label: 'Windows' },
+]
+
+const editProtocol = computed<ProtocolDescriptor | undefined>(() =>
+  editTarget.value
+    ? appStore.protocols.find((p) => p.id === editTarget.value?.protocol)
+    : undefined,
+)
+
+const effectiveGlobalSignUrl = computed(
+  () => appStore.globalSettings?.qq.effectiveSignServerUrl || 'http://127.0.0.1:13006/api/sign',
+)
+
+const editQqHasSavedToken = computed(() => {
+  const saved = editTarget.value?.settings
+  if (!saved || saved.signServerToken !== '[REDACTED]' || editQq.clearSignServerToken) {
+    return false
+  }
+  const savedUrl = typeof saved.signServerUrl === 'string' ? saved.signServerUrl.trim() : ''
+  return editQq.signServerUrl.trim() === savedUrl
+})
 
 const protocolCounts = computed(() => {
   const counts: Record<string, number> = {}
@@ -200,6 +248,106 @@ async function toggleConnect(acc: AccountSummary) {
   }
 }
 
+function openEditDialog(acc: AccountSummary) {
+  editTarget.value = acc
+  editForm.nickname = acc.nickname
+  editForm.autoConnect = acc.autoConnect
+
+  const saved = acc.settings || {}
+  if (acc.protocol === 'qq') {
+    const sp = saved.subProtocol
+    editQq.subProtocol =
+      sp === 'MacOs' || sp === 'Windows' || sp === 'Linux' ? sp : 'Linux'
+    editQq.deviceName =
+      typeof saved.deviceName === 'string' && saved.deviceName.trim()
+        ? saved.deviceName
+        : `XBot-${editQq.subProtocol}`
+    editQq.signServerUrl =
+      typeof saved.signServerUrl === 'string' ? saved.signServerUrl : ''
+    editQq.signServerToken = ''
+    editQq.clearSignServerToken = false
+    editQq.useIpv6 = Boolean(saved.useIpv6)
+    void ensureGlobalSettingsLoaded()
+  } else {
+    for (const k of Object.keys(editSettings)) delete editSettings[k]
+    const proto = appStore.protocols.find((p) => p.id === acc.protocol)
+    for (const f of proto?.fields || []) {
+      const raw = saved[f.key]
+      if (f.fieldType === 'password' && raw === '[REDACTED]') {
+        editSettings[f.key] = ''
+      } else if (raw !== undefined && raw !== null) {
+        editSettings[f.key] = String(raw)
+      } else {
+        editSettings[f.key] = f.defaultValue || ''
+      }
+    }
+  }
+}
+
+async function submitEditAccount() {
+  const target = editTarget.value
+  if (!target) return
+
+  const payload: UpdateAccountRequest = {
+    nickname: editForm.nickname.trim() || undefined,
+    autoConnect: editProtocol.value && !editProtocol.value.implemented ? false : editForm.autoConnect,
+  }
+
+  if (target.protocol === 'qq') {
+    const qqSettings: Record<string, unknown> = {
+      subProtocol: editQq.subProtocol,
+      deviceName: editQq.deviceName.trim() || `XBot-${editQq.subProtocol}`,
+      signServerUrl: editQq.signServerUrl.trim(),
+      useIpv6: editQq.useIpv6,
+    }
+    if (editQq.signServerToken.trim()) {
+      qqSettings.signServerToken = editQq.signServerToken.trim()
+    }
+    payload.settings = qqSettings
+    payload.clearSignServerToken = editQq.clearSignServerToken
+  } else {
+    const settings: Record<string, unknown> = {}
+    for (const f of editProtocol.value?.fields || []) {
+      const val = (editSettings[f.key] || '').trim()
+      const hasSavedSecret =
+        f.fieldType === 'password' && target.settings?.[f.key] === '[REDACTED]'
+      if (f.required && !val && !hasSavedSecret) {
+        pushToast(`请填写必填字段：${f.label}`, 'error')
+        return
+      }
+      if (f.fieldType === 'number') {
+        if (!val) continue
+        const n = Number(val)
+        if (!Number.isFinite(n)) {
+          pushToast(`字段「${f.label}」必须为有效数字`, 'error')
+          return
+        }
+        settings[f.key] = n
+      } else if (f.fieldType === 'password' && !val && hasSavedSecret) {
+        // leave omitted so backend preserves stored secret
+      } else {
+        settings[f.key] = val
+      }
+    }
+    payload.settings = settings
+  }
+
+  savingEdit.value = true
+  try {
+    await apiFetch(`/api/accounts/${target.botId}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    })
+    await refreshAccountsAndConnections()
+    editTarget.value = null
+    pushToast(`实例 #${target.botId} 配置已保存`, 'success')
+  } catch (e) {
+    pushToast(e instanceof Error ? e.message : '保存实例配置失败', 'error')
+  } finally {
+    savingEdit.value = false
+  }
+}
+
 async function confirmDelete() {
   if (!deleteTarget.value) return
   const target = deleteTarget.value
@@ -341,6 +489,14 @@ onMounted(async () => {
           </div>
 
           <div class="flex items-center gap-0.5">
+            <button
+              type="button"
+              class="md-icon-btn md-icon-btn-sm"
+              title="编辑实例配置"
+              @click="openEditDialog(acc)"
+            >
+              <Settings2 class="w-4 h-4" />
+            </button>
             <button
               type="button"
               class="md-icon-btn md-icon-btn-sm"
@@ -504,6 +660,201 @@ onMounted(async () => {
       @close="qqReloginTarget = null"
       @completed="qqReloginTarget = null"
     />
+
+    <MdDialog
+      :open="Boolean(editTarget)"
+      size="lg"
+      :persistent="savingEdit"
+      class="space-y-4"
+      @close="editTarget = null"
+    >
+      <template v-if="editTarget">
+        <div class="flex items-center justify-between gap-3">
+          <div class="min-w-0">
+            <h3 class="md-title-lg truncate">编辑实例 #{{ editTarget.botId }}</h3>
+            <p class="md-caption truncate">{{ editTarget.protocolName }}</p>
+          </div>
+          <button
+            type="button"
+            class="md-icon-btn md-icon-btn-sm"
+            title="关闭"
+            :disabled="savingEdit"
+            @click="editTarget = null"
+          >
+            <X class="w-4 h-4" />
+          </button>
+        </div>
+
+        <form class="space-y-4" @submit.prevent="submitEditAccount">
+          <div class="space-y-1">
+            <label class="md-label text-md-on-surface-variant block">显示昵称</label>
+            <input
+              v-model="editForm.nickname"
+              type="text"
+              placeholder="留空保持当前昵称"
+              class="md-field"
+            />
+          </div>
+
+          <div v-if="editTarget.protocol === 'qq'" class="md-pane p-4 space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <span class="md-label text-md-on-surface-variant">协议端</span>
+                <span
+                  class="md-badge"
+                  :class="editQq.signServerUrl.trim() ? 'md-badge-tonal' : 'md-badge-neutral'"
+                >
+                  {{ editQq.signServerUrl.trim() ? '自定义签名' : '跟随全局' }}
+                </span>
+              </div>
+              <div class="md-segmented">
+                <button
+                  v-for="sp in QQ_SUB_PROTOCOLS"
+                  :key="sp.id"
+                  type="button"
+                  class="md-segmented-item"
+                  :class="editQq.subProtocol === sp.id ? 'md-segmented-active' : ''"
+                  @click="editQq.subProtocol = sp.id"
+                >
+                  {{ sp.label }}
+                </button>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div class="space-y-1 sm:col-span-2">
+                <label class="md-caption block">虚拟设备名称</label>
+                <input
+                  v-model="editQq.deviceName"
+                  type="text"
+                  placeholder="XBot-Linux"
+                  class="md-field md-field-sm font-mono"
+                />
+              </div>
+
+              <div class="space-y-1">
+                <label class="md-caption block">签名服务 URL（留空使用全局）</label>
+                <input
+                  v-model="editQq.signServerUrl"
+                  type="text"
+                  :placeholder="`留空使用全局：${effectiveGlobalSignUrl}`"
+                  class="md-field md-field-sm font-mono"
+                />
+              </div>
+
+              <div class="space-y-1">
+                <div class="flex items-center justify-between gap-2">
+                  <label class="md-caption block">签名 Token（可选）</label>
+                  <button
+                    v-if="editTarget.settings?.signServerToken === '[REDACTED]' && !editQq.clearSignServerToken"
+                    type="button"
+                    class="text-xs text-md-error hover:underline cursor-pointer"
+                    @click="
+                      editQq.clearSignServerToken = true;
+                      editQq.signServerToken = ''
+                    "
+                  >
+                    清除已保存 Token
+                  </button>
+                  <span v-else-if="editQq.clearSignServerToken" class="text-xs text-md-warn">
+                    保存后将清除 Token
+                  </span>
+                </div>
+                <MdPasswordField
+                  v-model="editQq.signServerToken"
+                  size="sm"
+                  mono
+                  :placeholder="
+                    editQqHasSavedToken
+                      ? '已保存，留空不变'
+                      : !editQq.signServerUrl.trim() && appStore.globalSettings?.qq.effectiveHasToken
+                        ? '留空使用全局 Token'
+                        : 'Bearer Token'
+                  "
+                  @update:model-value="editQq.clearSignServerToken = false"
+                />
+              </div>
+            </div>
+
+            <label class="inline-flex items-center gap-2 cursor-pointer pt-1">
+              <input v-model="editQq.useIpv6" type="checkbox" class="md-switch" />
+              <span class="md-label">优先 IPv6</span>
+            </label>
+          </div>
+
+          <div
+            v-else-if="editProtocol && editProtocol.fields.length > 0"
+            class="md-pane p-4 space-y-3"
+          >
+            <div v-for="field in editProtocol.fields" :key="field.key" class="space-y-1">
+              <label class="md-label flex items-center gap-1">
+                <span>{{ field.label }}</span>
+                <span v-if="field.required" class="text-md-error">*</span>
+              </label>
+
+              <MdPasswordField
+                v-if="field.fieldType === 'password'"
+                :model-value="editSettings[field.key] || ''"
+                size="sm"
+                mono
+                :placeholder="
+                  editTarget.settings?.[field.key] === '[REDACTED]'
+                    ? '已保存，留空不变'
+                    : field.placeholder
+                "
+                @update:model-value="editSettings[field.key] = $event"
+              />
+
+              <input
+                v-else
+                v-model="editSettings[field.key]"
+                type="text"
+                :inputmode="field.fieldType === 'number' ? 'numeric' : undefined"
+                :placeholder="field.placeholder"
+                class="md-field md-field-sm font-mono"
+              />
+
+              <p v-if="field.help" class="md-caption">{{ field.help }}</p>
+            </div>
+          </div>
+
+          <label
+            class="md-list-row md-pane"
+            :class="editProtocol && !editProtocol.implemented ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'"
+          >
+            <div>
+              <div class="md-body font-medium">启动时自动连接</div>
+              <div class="md-caption">仅修改该选项不会中断当前在线连接</div>
+            </div>
+            <input
+              v-model="editForm.autoConnect"
+              type="checkbox"
+              class="md-switch"
+              :disabled="Boolean(editProtocol && !editProtocol.implemented)"
+            />
+          </label>
+
+          <p v-if="editTarget.status === 'online'" class="md-caption px-1">
+            仅保存当前实例；若修改了昵称或协议/签名参数，仅会自动重连本实例，不影响其他机器人实例。
+          </p>
+
+          <div class="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              class="md-btn-text"
+              :disabled="savingEdit"
+              @click="editTarget = null"
+            >
+              取消
+            </button>
+            <button type="submit" class="md-btn-filled" :disabled="savingEdit">
+              <Save class="w-4 h-4" />
+              <span>{{ savingEdit ? '保存中...' : '保存实例' }}</span>
+            </button>
+          </div>
+        </form>
+      </template>
+    </MdDialog>
 
     <MdDialog
       :open="Boolean(deleteTarget)"
