@@ -2352,7 +2352,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xbot"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tokio",
  "xbot-server",
@@ -2360,7 +2360,7 @@ dependencies = [
 
 [[package]]
 name = "xbot-adapter-qq"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "adler2",
  "aes-gcm",
@@ -2389,7 +2389,7 @@ dependencies = [
 
 [[package]]
 name = "xbot-adapter-sandbox"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "dashmap",
@@ -2401,7 +2401,7 @@ dependencies = [
 
 [[package]]
 name = "xbot-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "dashmap",
@@ -2416,7 +2416,7 @@ dependencies = [
 
 [[package]]
 name = "xbot-domain"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "serde",
@@ -2428,7 +2428,7 @@ dependencies = [
 
 [[package]]
 name = "xbot-infra"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "dashmap",
@@ -2450,7 +2450,7 @@ dependencies = [
 
 [[package]]
 name = "xbot-onebot"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "dashmap",
@@ -2474,7 +2474,7 @@ dependencies = [
 
 [[package]]
 name = "xbot-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "dashmap",
