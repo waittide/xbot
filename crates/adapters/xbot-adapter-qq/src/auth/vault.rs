@@ -147,6 +147,8 @@ pub struct BotKeystore {
     pub(crate) device_name: String,
     #[serde(default)]
     pub(crate) sigs: WLoginSigs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) credentials_updated_at: Option<i64>,
     #[serde(skip, default)]
     pub(crate) state: HandshakeState,
 }
@@ -175,6 +177,7 @@ impl BotKeystore {
             qimei: String::new(),
             device_name: format!("XBot-Linux-{suffix:06X}"),
             sigs: WLoginSigs::default(),
+            credentials_updated_at: None,
             state: HandshakeState::default(),
         }
     }
@@ -219,7 +222,16 @@ impl BotKeystore {
 
     pub(crate) fn clear_session(&mut self) {
         self.sigs = WLoginSigs::default();
+        self.credentials_updated_at = None;
         self.state = HandshakeState::default();
+    }
+
+    pub(crate) fn touch_credentials_updated_at(&mut self) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        self.credentials_updated_at = Some(now);
     }
 
     pub(crate) fn has_d2_session(&self) -> bool {

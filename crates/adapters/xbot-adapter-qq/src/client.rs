@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
 use prost::Message;
@@ -55,6 +55,26 @@ const DEFAULT_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const DEFAULT_SSO_HEARTBEAT_EVERY: u32 = 27; // 27 * 10s = 270s
 const MAX_CONSECUTIVE_ALIVE_FAILURES: u32 = 3;
 const MAX_CONSECUTIVE_SSO_HB_FAILURES: u32 = 2;
+/// Proactively renew D2/A2 via A1 EasyLogin before Tencent's ~2h session risk window.
+const DEFAULT_PROACTIVE_RENEW_INTERVAL: Duration = Duration::from_secs(90 * 60);
+/// Circuit-breaker cooldown after a KickNT recovery attempt (120 min, prevents relogin storms).
+const DEFAULT_KICK_RECOVERY_COOLDOWN_SECS: i64 = 120 * 60;
+const DEFAULT_KICK_RECOVERY_DELAY: Duration = Duration::from_secs(2);
+
+fn is_other_device_kick(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    [
+        "另一台",
+        "其他设备",
+        "其他电脑",
+        "别处登录",
+        "被迫下线",
+        "other device",
+        "another device",
+    ]
+    .iter()
+    .any(|kw| reason.contains(kw) || lower.contains(kw))
+}
 
 fn now_secs() -> i64 {
     SystemTime::now()
@@ -75,6 +95,8 @@ pub struct NtqqClient {
     connected_at: AtomicI64,
     transport_lock: Mutex<()>,
     transport: Mutex<Option<Arc<MsfTransport>>>,
+    heartbeat_transport: Mutex<Option<Weak<MsfTransport>>>,
+    renew_lock: Mutex<()>,
     push_tx: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
     data_dir: RwLock<Option<PathBuf>>,
     manual_stop: AtomicBool,
@@ -82,6 +104,10 @@ pub struct NtqqClient {
     reconnect_cancel: Notify,
     alive_interval: Duration,
     sso_heartbeat_every: u32,
+    proactive_renew_interval: Duration,
+    kick_recovery_cooldown_secs: i64,
+    kick_recovery_delay: Duration,
+    last_kick_recovery_at: AtomicI64,
     event_tx: broadcast::Sender<DomainEvent>,
     uid_by_uin: DashMap<i64, String>,
     uin_by_uid: DashMap<String, i64>,
@@ -128,6 +154,8 @@ impl NtqqClient {
             connected_at: AtomicI64::new(0),
             transport_lock: Mutex::new(()),
             transport: Mutex::new(None),
+            heartbeat_transport: Mutex::new(None),
+            renew_lock: Mutex::new(()),
             push_tx: Mutex::new(None),
             data_dir: RwLock::new(None),
             manual_stop: AtomicBool::new(false),
@@ -135,6 +163,10 @@ impl NtqqClient {
             reconnect_cancel: Notify::new(),
             alive_interval: DEFAULT_ALIVE_INTERVAL,
             sso_heartbeat_every: DEFAULT_SSO_HEARTBEAT_EVERY,
+            proactive_renew_interval: DEFAULT_PROACTIVE_RENEW_INTERVAL,
+            kick_recovery_cooldown_secs: DEFAULT_KICK_RECOVERY_COOLDOWN_SECS,
+            kick_recovery_delay: DEFAULT_KICK_RECOVERY_DELAY,
+            last_kick_recovery_at: AtomicI64::new(0),
             event_tx,
             uid_by_uin: DashMap::new(),
             uin_by_uid: DashMap::new(),
@@ -178,6 +210,8 @@ impl NtqqClient {
             connected_at: AtomicI64::new(0),
             transport_lock: Mutex::new(()),
             transport: Mutex::new(None),
+            heartbeat_transport: Mutex::new(None),
+            renew_lock: Mutex::new(()),
             push_tx: Mutex::new(None),
             data_dir: RwLock::new(None),
             manual_stop: AtomicBool::new(false),
@@ -185,6 +219,70 @@ impl NtqqClient {
             reconnect_cancel: Notify::new(),
             alive_interval,
             sso_heartbeat_every: sso_heartbeat_every.max(1),
+            proactive_renew_interval: Duration::ZERO,
+            kick_recovery_cooldown_secs: DEFAULT_KICK_RECOVERY_COOLDOWN_SECS,
+            kick_recovery_delay: DEFAULT_KICK_RECOVERY_DELAY,
+            last_kick_recovery_at: AtomicI64::new(0),
+            event_tx,
+            uid_by_uin: DashMap::new(),
+            uin_by_uid: DashMap::new(),
+            friends: DashMap::new(),
+            groups: DashMap::new(),
+            group_members: DashMap::new(),
+            forward_cache: DashMap::new(),
+            media_uuid_by_file: DashMap::new(),
+            highway_session: Mutex::new(None),
+        })
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_renewal_timing(
+        config: BotConfig,
+        keystore: BotKeystore,
+        event_tx: broadcast::Sender<DomainEvent>,
+        alive_interval: Duration,
+        sso_heartbeat_every: u32,
+        proactive_renew_interval: Duration,
+        kick_recovery_cooldown_secs: i64,
+        kick_recovery_delay: Duration,
+    ) -> Arc<Self> {
+        let app_info = BotAppInfo::for_protocol(config.protocol);
+        let sign_provider: Arc<dyn BotSignProvider> =
+            Arc::new(DefaultSignProvider::from_config_with_global(
+                config.sign_url.as_deref(),
+                config.sign_token.as_deref(),
+                config.global_sign.clone(),
+            ));
+
+        Arc::new(Self {
+            config,
+            app_info: RwLock::new(app_info),
+            app_info_synced: AtomicBool::new(false),
+            app_info_sync_lock: Mutex::new(()),
+            keystore: RwLock::new(keystore),
+            sign_provider,
+            http_client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .build()
+                .unwrap_or_default(),
+            online: AtomicBool::new(false),
+            connected_at: AtomicI64::new(0),
+            transport_lock: Mutex::new(()),
+            transport: Mutex::new(None),
+            heartbeat_transport: Mutex::new(None),
+            renew_lock: Mutex::new(()),
+            push_tx: Mutex::new(None),
+            data_dir: RwLock::new(None),
+            manual_stop: AtomicBool::new(false),
+            reconnecting: AtomicBool::new(false),
+            reconnect_cancel: Notify::new(),
+            alive_interval,
+            sso_heartbeat_every: sso_heartbeat_every.max(1),
+            proactive_renew_interval,
+            kick_recovery_cooldown_secs,
+            kick_recovery_delay,
+            last_kick_recovery_at: AtomicI64::new(0),
             event_tx,
             uid_by_uin: DashMap::new(),
             uin_by_uid: DashMap::new(),
@@ -447,6 +545,7 @@ impl NtqqClient {
         if let Some(tr) = self.transport.lock().await.take() {
             tr.close();
         }
+        *self.heartbeat_transport.lock().await = None;
         *self.push_tx.lock().await = None;
     }
 
@@ -454,6 +553,7 @@ impl NtqqClient {
         if let Some(tr) = self.transport.lock().await.take() {
             tr.close();
         }
+        *self.heartbeat_transport.lock().await = None;
         let was_online = self.online.swap(false, Ordering::SeqCst);
         self.connected_at.store(0, Ordering::SeqCst);
         *self.push_tx.lock().await = None;
@@ -588,8 +688,6 @@ impl NtqqClient {
                 }
             }
             "trpc.qq_new_tech.status_svc.StatusService.KickNT" => {
-                self.manual_stop.store(true, Ordering::SeqCst);
-                self.reconnect_cancel.notify_waiters();
                 let uin = self.uin().await;
                 let reason = KickNtReq::decode(sso.data.as_slice())
                     .map(|k| {
@@ -607,7 +705,40 @@ impl NtqqClient {
                     reason = %reason,
                     "QQ kicked offline by server (KickNT)"
                 );
-                self.handle_disconnect(&reason, false).await;
+
+                let has_a1 = self.keystore.read().await.has_easy_login_token();
+                let other_device = is_other_device_kick(&reason);
+                let allow_attempt = self.config.auto_relogin
+                    && has_a1
+                    && !other_device
+                    && !self.manual_stop.load(Ordering::SeqCst)
+                    && self.try_arm_kick_recovery();
+
+                if allow_attempt {
+                    tracing::warn!(
+                        uin,
+                        cooldown_secs = self.kick_recovery_cooldown_secs,
+                        "Attempting single A1 EasyLogin recovery after KickNT (circuit breaker armed)"
+                    );
+                    self.close_transport_only().await;
+                    self.spawn_kick_recovery(uin, reason);
+                } else {
+                    if other_device {
+                        tracing::info!(
+                            uin,
+                            "Skipping KickNT auto-recovery because account was kicked by another device"
+                        );
+                    } else if self.config.auto_relogin && has_a1 {
+                        tracing::warn!(
+                            uin,
+                            cooldown_secs = self.kick_recovery_cooldown_secs,
+                            "KickNT recovery circuit breaker is open; requiring manual re-login"
+                        );
+                    }
+                    self.manual_stop.store(true, Ordering::SeqCst);
+                    self.reconnect_cancel.notify_waiters();
+                    self.handle_disconnect(&reason, false).await;
+                }
             }
             _ => {
                 let uin = self.uin().await;
@@ -907,6 +1038,219 @@ impl NtqqClient {
         Ok(outcome)
     }
 
+    fn spawn_kick_recovery(self: &Arc<Self>, uin: i64, reason: String) {
+        let client = Arc::clone(self);
+        let delay = self.kick_recovery_delay;
+        tokio::spawn(async move {
+            if !delay.is_zero() {
+                tokio::select! {
+                    _ = client.reconnect_cancel.notified() => return,
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+            if client.manual_stop.load(Ordering::SeqCst) {
+                return;
+            }
+            match client.renew_session(true).await {
+                Ok(()) => {
+                    tracing::info!(uin, "Recovered from KickNT via single A1 EasyLogin renewal");
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        uin,
+                        error = %e,
+                        "Single A1 EasyLogin recovery after KickNT failed; tripping circuit breaker"
+                    );
+                    client.manual_stop.store(true, Ordering::SeqCst);
+                    client.reconnect_cancel.notify_waiters();
+                    client
+                        .handle_disconnect(&format!("{reason}（自动 A1 续登失败: {e}）"), false)
+                        .await;
+                }
+            }
+        });
+    }
+
+    fn try_arm_kick_recovery(&self) -> bool {
+        let now = now_secs();
+        loop {
+            let prev = self.last_kick_recovery_at.load(Ordering::SeqCst);
+            if prev > 0 && now.saturating_sub(prev) < self.kick_recovery_cooldown_secs {
+                return false;
+            }
+            if self
+                .last_kick_recovery_at
+                .compare_exchange(prev, now, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
+    /// Renews D2/A2/A1 session tickets on a fresh TCP connection using the persisted `A1`
+    /// token (`KeyExchange -> SsoNTLoginEasyLogin -> SsoInfoSync`) without sending `UnRegister`.
+    ///
+    /// Newly issued tickets are persisted to `keystore.json` immediately after `EasyLogin`
+    /// succeeds so a subsequent registration failure never loses fresh credentials.
+    pub async fn renew_session(self: &Arc<Self>, emit_online_event: bool) -> Result<()> {
+        let _renew_guard = self.renew_lock.lock().await;
+        let snap = self.keystore.read().await.snapshot();
+        let (has_a1, bot_id) = (snap.has_a1, snap.uin);
+        if !has_a1 {
+            return Err(NtqqError::Auth(
+                "缺少可用的 A1 续签凭据，请在控制台重新扫码或密码登录".to_string(),
+            ));
+        }
+
+        let data_dir = self
+            .data_dir
+            .read()
+            .await
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("data"));
+
+        self.ensure_app_info_synced().await;
+        self.close_transport_only().await;
+
+        if let Err(e) = self.connect_transport().await {
+            self.close_transport_only().await;
+            return Err(e);
+        }
+
+        if let Err(e) = self.key_exchange().await {
+            self.close_transport_only().await;
+            return Err(e);
+        }
+
+        let app_info = self.app_info_snapshot().await;
+        let easy_req = match self.keystore.read().await.encode_auth(
+            self.config.protocol,
+            &app_info,
+            AuthEncode::EasyLogin,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                self.close_transport_only().await;
+                return Err(e);
+            }
+        };
+
+        let easy_rsp = match self
+            .send_packet(
+                "trpc.login.ecdh.EcdhService.SsoNTLoginEasyLogin",
+                easy_req,
+                EncryptType::EncryptEmpty,
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                self.close_transport_only().await;
+                return Err(e);
+            }
+        };
+
+        let outcome = {
+            let mut ks = self.keystore.write().await;
+            match ks.decode_auth(AuthDecode::EasyLogin, &easy_rsp.data) {
+                Ok(AuthDecoded::Easy(out)) => {
+                    if matches!(out, EasyLoginOutcome::Success) {
+                        let _ = ks.save(&data_dir, Some(bot_id));
+                    }
+                    out
+                }
+                Ok(_) => {
+                    drop(ks);
+                    self.close_transport_only().await;
+                    return Err(NtqqError::Other(
+                        "unexpected EasyLogin decode variant".into(),
+                    ));
+                }
+                Err(e) => {
+                    drop(ks);
+                    self.close_transport_only().await;
+                    return Err(e);
+                }
+            }
+        };
+
+        match outcome {
+            EasyLoginOutcome::Success => {
+                if let Err(e) = self.register_online(emit_online_event).await {
+                    self.close_transport_only().await;
+                    return Err(e);
+                }
+                Ok(())
+            }
+            EasyLoginOutcome::UnusualDevice => {
+                self.manual_stop.store(true, Ordering::SeqCst);
+                self.reconnect_cancel.notify_waiters();
+                self.close_transport_only().await;
+                Err(NtqqError::Auth(
+                    "QQ 触发非常用设备安全校验 (LOGIN_ERROR_UNUSUAL_DEVICE)，请在控制台通过扫码或密码验证重新登录"
+                        .to_string(),
+                ))
+            }
+            EasyLoginOutcome::TicketInvalidated {
+                code,
+                title,
+                message,
+            } => {
+                self.manual_stop.store(true, Ordering::SeqCst);
+                self.reconnect_cancel.notify_waiters();
+                self.close_transport_only().await;
+                let detail = match (title.trim().is_empty(), message.trim().is_empty()) {
+                    (false, false) => format!("{title} - {message}"),
+                    (false, true) => title,
+                    (true, false) => message,
+                    (true, true) => "登录票据已失效或被服务端吊销".to_string(),
+                };
+                Err(NtqqError::Auth(format!(
+                    "QQ 会话票据已被服务端吊销/失效 (EasyLogin {code}: {detail})，无法自动续登，请在控制台重新扫码或密码登录"
+                )))
+            }
+        }
+    }
+
+    fn spawn_proactive_renew(self: &Arc<Self>) {
+        let renew_client = Arc::clone(self);
+        tokio::spawn(async move {
+            renew_client.proactive_renew_once().await;
+        });
+    }
+
+    async fn proactive_renew_once(self: &Arc<Self>) {
+        if self.manual_stop.load(Ordering::SeqCst) || !self.is_online() {
+            return;
+        }
+        let uin = self.uin().await;
+        if !self.keystore.read().await.has_easy_login_token() {
+            return;
+        }
+        tracing::info!(uin, "Proactively renewing NTQQ session via A1 EasyLogin");
+        match self.renew_session(false).await {
+            Ok(()) => {
+                tracing::info!(uin, "Proactive NTQQ A1 session renewal succeeded");
+            }
+            Err(e) => {
+                let manual_stopped = self.manual_stop.load(Ordering::SeqCst);
+                tracing::warn!(
+                    uin,
+                    error = %e,
+                    manual_stopped,
+                    "Proactive NTQQ A1 session renewal failed"
+                );
+                if manual_stopped {
+                    self.handle_disconnect(&e.to_string(), false).await;
+                } else {
+                    self.handle_disconnect(&format!("主动 A1 续签失败: {e}"), true)
+                        .await;
+                }
+            }
+        }
+    }
+
     pub async fn session_or_easy_login(self: &Arc<Self>, data_dir: &Path) -> Result<()> {
         self.manual_stop.store(false, Ordering::SeqCst);
         self.set_data_dir(data_dir).await;
@@ -938,110 +1282,13 @@ impl NtqqClient {
         }
 
         if has_a1 {
-            if let Err(e) = self.connect_transport().await {
-                self.handle_disconnect("reconnect transport for easy login failed", false)
-                    .await;
-                return Err(e);
-            }
-
-            if let Err(e) = self.key_exchange().await {
-                self.handle_disconnect("key exchange failed", false).await;
-                return Err(e);
-            }
-
-            let app_info = self.app_info_snapshot().await;
-            let easy_req = match self.keystore.read().await.encode_auth(
-                self.config.protocol,
-                &app_info,
-                AuthEncode::EasyLogin,
-            ) {
-                Ok(r) => r,
+            return match self.renew_session(true).await {
+                Ok(()) => Ok(()),
                 Err(e) => {
-                    self.handle_disconnect("build easy login failed", false)
-                        .await;
-                    return Err(e);
+                    self.handle_disconnect(&e.to_string(), false).await;
+                    Err(e)
                 }
             };
-
-            let easy_rsp = match self
-                .send_packet(
-                    "trpc.login.ecdh.EcdhService.SsoNTLoginEasyLogin",
-                    easy_req,
-                    EncryptType::EncryptEmpty,
-                )
-                .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    self.handle_disconnect("easy login packet failed", false)
-                        .await;
-                    return Err(e);
-                }
-            };
-
-            let outcome = {
-                let mut ks = self.keystore.write().await;
-                match ks.decode_auth(AuthDecode::EasyLogin, &easy_rsp.data) {
-                    Ok(AuthDecoded::Easy(out)) => {
-                        if matches!(out, EasyLoginOutcome::Success) {
-                            let _ = ks.save(data_dir, Some(bot_id));
-                        }
-                        out
-                    }
-                    Ok(_) => {
-                        drop(ks);
-                        self.handle_disconnect("unexpected easy login variant", false)
-                            .await;
-                        return Err(NtqqError::Other(
-                            "unexpected EasyLogin decode variant".into(),
-                        ));
-                    }
-                    Err(e) => {
-                        drop(ks);
-                        self.handle_disconnect("parse easy login failed", false)
-                            .await;
-                        return Err(e);
-                    }
-                }
-            };
-
-            match outcome {
-                EasyLoginOutcome::Success => {
-                    if let Err(e) = self.register_online(true).await {
-                        self.handle_disconnect("register online failed", false)
-                            .await;
-                        return Err(e);
-                    }
-                    return Ok(());
-                }
-                EasyLoginOutcome::UnusualDevice => {
-                    self.manual_stop.store(true, Ordering::SeqCst);
-                    self.reconnect_cancel.notify_waiters();
-                    self.handle_disconnect("unusual device check", false).await;
-                    return Err(NtqqError::Auth(
-                        "QQ 触发非常用设备安全校验 (LOGIN_ERROR_UNUSUAL_DEVICE)，请在控制台通过扫码或密码验证重新登录"
-                            .to_string(),
-                    ));
-                }
-                EasyLoginOutcome::TicketInvalidated {
-                    code,
-                    title,
-                    message,
-                } => {
-                    self.manual_stop.store(true, Ordering::SeqCst);
-                    self.reconnect_cancel.notify_waiters();
-                    self.handle_disconnect("ticket invalidated", false).await;
-                    let detail = match (title.trim().is_empty(), message.trim().is_empty()) {
-                        (false, false) => format!("{title} - {message}"),
-                        (false, true) => title,
-                        (true, false) => message,
-                        (true, true) => "登录票据已失效或被服务端吊销".to_string(),
-                    };
-                    return Err(NtqqError::Auth(format!(
-                        "QQ 会话票据已被服务端吊销/失效 (EasyLogin {code}: {detail})，无法自动续登，请在控制台重新扫码或密码登录"
-                    )));
-                }
-            }
         }
 
         self.handle_disconnect("session expired", false).await;
@@ -1071,14 +1318,32 @@ impl NtqqClient {
         let nickname = maybe_nick.unwrap_or_else(|| uin.to_string());
         self.register_identity(uin, &uid);
         self.connected_at.store(now_secs(), Ordering::SeqCst);
-        let already_online = self.online.swap(true, Ordering::SeqCst);
+        self.online.store(true, Ordering::SeqCst);
 
-        if !already_online && let Some(tr) = self.transport.lock().await.clone() {
+        let maybe_new_tr = if let Some(tr) = self.transport.lock().await.clone() {
+            let mut hb_slot = self.heartbeat_transport.lock().await;
+            let same_tr = hb_slot
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .is_some_and(|cur| Arc::ptr_eq(&cur, &tr));
+            if same_tr {
+                None
+            } else {
+                *hb_slot = Some(Arc::downgrade(&tr));
+                Some(tr)
+            }
+        } else {
+            None
+        };
+
+        if let Some(tr) = maybe_new_tr {
             let ctx_hb = Arc::clone(self);
             let tr_hb = Arc::clone(&tr);
             let mut shut_hb = tr.subscribe_shutdown();
             let alive_interval = self.alive_interval;
             let sso_hb_every = self.sso_heartbeat_every;
+            let proactive_renew_interval = self.proactive_renew_interval;
+            let session_started_at = Instant::now();
             tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(alive_interval);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1103,6 +1368,15 @@ impl NtqqClient {
                                 .as_ref()
                                 .is_some_and(|cur| Arc::ptr_eq(cur, &tr_hb));
                             if !is_current {
+                                break;
+                            }
+
+                            if ctx_hb.config.auto_relogin
+                                && !proactive_renew_interval.is_zero()
+                                && session_started_at.elapsed() >= proactive_renew_interval
+                                && ctx_hb.keystore.read().await.has_easy_login_token()
+                            {
+                                ctx_hb.spawn_proactive_renew();
                                 break;
                             }
 

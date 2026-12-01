@@ -464,6 +464,7 @@ impl BotKeystore {
                 self.sigs.st_key = st.gtkey_st;
             }
         }
+        self.touch_credentials_updated_at();
 
         let mut nick = String::new();
         let mut age = 0u8;

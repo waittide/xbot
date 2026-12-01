@@ -643,6 +643,7 @@ impl BotKeystore {
         }
         if let Some(v) = sig_tlvs.get(&0x0143) {
             self.sigs.d2 = v.clone();
+            self.touch_credentials_updated_at();
         }
         if let Some(v) = sig_tlvs.get(&0x016A) {
             self.sigs.no_pic_sig = v.clone();

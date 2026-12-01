@@ -1773,6 +1773,337 @@ async fn test_shutdown_skips_unregister_appinfo_retries_140022015_and_heartbeat_
 }
 
 #[tokio::test]
+async fn test_proactive_a1_renewal_and_kick_nt_single_recovery_circuit_breaker() {
+    use crate::proto::login::KickNtReq;
+
+    let dir = temp_test_dir("a1_renew_kick_cb");
+    let http_addr = spawn_mock_http_server(Arc::new(AtomicUsize::new(0))).await;
+    let d2_key = *b"0123456789ABCDEF";
+
+    let easy_login_hits = Arc::new(AtomicUsize::new(0));
+    let info_sync_hits = Arc::new(AtomicUsize::new(0));
+    let (kick_tx, _kick_rx_keep) = tokio::sync::broadcast::channel::<(String, String)>(8);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let msf_addr = listener.local_addr().unwrap().to_string();
+    {
+        let easy_hits = Arc::clone(&easy_login_hits);
+        let sync_hits = Arc::clone(&info_sync_hits);
+        let kick_tx_srv = kick_tx.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let easy_hits = Arc::clone(&easy_hits);
+                let sync_hits = Arc::clone(&sync_hits);
+                let mut kick_rx = kick_tx_srv.subscribe();
+                let (mut rd, wr) = stream.into_split();
+                let wr = Arc::new(tokio::sync::Mutex::new(wr));
+                let wr_kick = Arc::clone(&wr);
+
+                let kick_task = tokio::spawn(async move {
+                    if let Ok((title, info)) = kick_rx.recv().await {
+                        let body = KickNtReq {
+                            uin: 661099,
+                            is_same_device: false,
+                            tips_info: info,
+                            tips_title: title,
+                        }
+                        .encode_to_vec();
+                        let push_sso = build_inbound_sso_response(
+                            0,
+                            0,
+                            "",
+                            "trpc.qq_new_tech.status_svc.StatusService.KickNT",
+                            &body,
+                            false,
+                        );
+                        let push_frame = build_inbound_service_response(
+                            12,
+                            EncryptType::EncryptD2Key,
+                            661099,
+                            &d2_key,
+                            &push_sso,
+                        );
+                        let mut guard = wr_kick.lock().await;
+                        let _ = guard.write_all(&push_frame).await;
+                    }
+                });
+
+                tokio::spawn(async move {
+                    let session_key = [0x55u8; 16];
+                    let session_ticket = b"renew_kx_ticket".to_vec();
+                    loop {
+                        let mut len_buf = [0u8; 4];
+                        if rd.read_exact(&mut len_buf).await.is_err() {
+                            break;
+                        }
+                        let total = u32::from_be_bytes(len_buf) as usize;
+                        let mut frame = vec![0u8; total];
+                        frame[..4].copy_from_slice(&len_buf);
+                        if rd.read_exact(&mut frame[4..]).await.is_err() {
+                            break;
+                        }
+                        let parsed = parse_client_outbound_frame(&frame, &d2_key);
+                        let (enc, rsp_body) = match parsed.command.as_str() {
+                            "trpc.msg.register_proxy.RegisterProxy.SsoInfoSync" => {
+                                sync_hits.fetch_add(1, Ordering::SeqCst);
+                                let body = SsoSyncInfoResponse {
+                                    register_response: Some(RegisterResponse {
+                                        msg: "register success".to_string(),
+                                    }),
+                                }
+                                .encode_to_vec();
+                                (EncryptType::EncryptD2Key, body)
+                            }
+                            "Heartbeat.Alive" => (EncryptType::NoEncrypt, Vec::new()),
+                            "trpc.qq_new_tech.status_svc.StatusService.SsoHeartBeat" => {
+                                (EncryptType::EncryptD2Key, Vec::new())
+                            }
+                            "trpc.login.ecdh.EcdhService.SsoKeyExchange" => {
+                                let kx_req =
+                                    KeyExchangeRequest::decode(parsed.body.as_slice()).unwrap();
+                                let svr_ecdh = EcdhProvider::new(EllipticCurve::prime256v1());
+                                let shared =
+                                    svr_ecdh.key_exchange(&kx_req.public_key, false).unwrap();
+                                let secret = KeyExchangeResponseSecret {
+                                    session_key: session_key.to_vec(),
+                                    session_ticket: session_ticket.clone(),
+                                    expiration: 3600,
+                                }
+                                .encode_to_vec();
+                                let rsp = KeyExchangeResponse {
+                                    secret: aes_gcm_encrypt(&secret, &shared).unwrap(),
+                                    field2: Vec::new(),
+                                    public_key: svr_ecdh.pack_public(false),
+                                }
+                                .encode_to_vec();
+                                (EncryptType::EncryptEmpty, rsp)
+                            }
+                            "trpc.login.ecdh.EcdhService.SsoNTLoginEasyLogin" => {
+                                let n = easy_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                                let rsp = encode_mock_nt_login_response(
+                                    &session_ticket,
+                                    &session_key,
+                                    "c_renew",
+                                    None,
+                                    NtLoginEasyLoginRspBody {
+                                        tickets: Some(NtLoginTickets {
+                                            a1: format!("renewed_a1_{n}").into_bytes(),
+                                            a2: format!("renewed_a2_{n}").into_bytes(),
+                                            d2: format!("renewed_d2_{n}").into_bytes(),
+                                            d2_key: d2_key.to_vec(),
+                                            ..Default::default()
+                                        }),
+                                        ..Default::default()
+                                    }
+                                    .encode_to_vec(),
+                                );
+                                (EncryptType::EncryptEmpty, rsp)
+                            }
+                            _ => (EncryptType::EncryptD2Key, Vec::new()),
+                        };
+                        let sso_rsp = build_inbound_sso_response(
+                            parsed.sequence,
+                            0,
+                            "",
+                            &parsed.command,
+                            &rsp_body,
+                            false,
+                        );
+                        let out =
+                            build_inbound_service_response(12, enc, 661099, &d2_key, &sso_rsp);
+                        let mut guard = wr.lock().await;
+                        if guard.write_all(&out).await.is_err() {
+                            break;
+                        }
+                    }
+                    kick_task.abort();
+                });
+            }
+        });
+    }
+
+    // 1. Proactive A1 renewal on schedule: updates keystore tickets seamlessly with ZERO Offline events
+    let mut ks = BotKeystore::with_device_name(Some("XBot-Renew"));
+    ks.uin = 661099;
+    ks.uid = "u_661099".to_string();
+    ks.sigs.d2 = b"initial_d2".to_vec();
+    ks.sigs.a2 = b"initial_a2".to_vec();
+    ks.sigs.a1 = b"initial_a1".to_vec();
+    ks.sigs.d2_key = d2_key.to_vec();
+    let (ev_tx, mut ev_rx) = tokio::sync::broadcast::channel(32);
+    let client = NtqqClient::with_renewal_timing(
+        BotConfig {
+            protocol: Protocols::Linux,
+            auto_reconnect: false,
+            auto_relogin: true,
+            sign_url: Some(format!("http://{http_addr}/sign")),
+            msf_endpoint_override: Some(msf_addr.clone()),
+            ..BotConfig::default()
+        },
+        ks,
+        ev_tx,
+        Duration::from_millis(25),
+        10,
+        Duration::from_millis(75),
+        3600,
+        Duration::from_millis(20),
+    );
+    client.session_or_easy_login(&dir).await.unwrap();
+    assert!(client.is_online());
+
+    // Wait for proactive A1 renewal to fire
+    for _ in 0..40 {
+        if easy_login_hits.load(Ordering::SeqCst) >= 1 && info_sync_hits.load(Ordering::SeqCst) >= 2
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        easy_login_hits.load(Ordering::SeqCst) >= 1,
+        "proactive renewal should perform A1 EasyLogin"
+    );
+    assert!(
+        client.is_online(),
+        "client must remain online across proactive renewal"
+    );
+
+    // Verify zero Offline events emitted during proactive renewal and keystore updated on disk
+    while let Ok(ev) = ev_rx.try_recv() {
+        assert!(
+            !matches!(ev, DomainEvent::Offline { .. }),
+            "proactive renewal must not emit false Offline event: {ev:?}"
+        );
+    }
+    let reloaded = BotKeystore::load_from_dir(&dir, 661099)
+        .unwrap()
+        .expect("renewed keystore must be saved to disk");
+    assert!(reloaded.sigs.d2.starts_with(b"renewed_d2_"));
+    assert!(reloaded.credentials_updated_at.is_some());
+    client.shutdown().await;
+
+    // 2. KickNT single-shot A1 recovery + circuit breaker on 2nd KickNT within cooldown
+    easy_login_hits.store(0, Ordering::SeqCst);
+    info_sync_hits.store(0, Ordering::SeqCst);
+    let mut ks2 = BotKeystore::with_device_name(Some("XBot-KickCB"));
+    ks2.uin = 661099;
+    ks2.uid = "u_661099".to_string();
+    ks2.sigs.d2 = b"kick_d2".to_vec();
+    ks2.sigs.a2 = b"kick_a2".to_vec();
+    ks2.sigs.a1 = b"kick_a1".to_vec();
+    ks2.sigs.d2_key = d2_key.to_vec();
+    let (ev_tx2, mut ev_rx2) = tokio::sync::broadcast::channel(32);
+    let client2 = NtqqClient::with_renewal_timing(
+        BotConfig {
+            protocol: Protocols::Linux,
+            auto_reconnect: false,
+            auto_relogin: true,
+            sign_url: Some(format!("http://{http_addr}/sign")),
+            msf_endpoint_override: Some(msf_addr.clone()),
+            ..BotConfig::default()
+        },
+        ks2,
+        ev_tx2,
+        Duration::from_secs(60),
+        10,
+        Duration::ZERO,
+        3600,
+        Duration::from_millis(20),
+    );
+    client2.session_or_easy_login(&dir).await.unwrap();
+    let _ = ev_rx2.try_recv(); // drain initial Online
+
+    // First KickNT (session invalidated) -> single A1 recovery succeeds
+    let _ = kick_tx.send((
+        "下线通知".to_string(),
+        "你的账号当前登录已失效，请重新登录。".to_string(),
+    ));
+    for _ in 0..50 {
+        if easy_login_hits.load(Ordering::SeqCst) == 1 && info_sync_hits.load(Ordering::SeqCst) >= 2
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(easy_login_hits.load(Ordering::SeqCst), 1);
+    assert!(client2.is_online());
+
+    // Second KickNT inside 3600s cooldown -> circuit breaker trips immediately, NO extra EasyLogin
+    let _ = kick_tx.send((
+        "下线通知".to_string(),
+        "你的账号当前登录已失效，请重新登录。".to_string(),
+    ));
+    let offline_reason = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Ok(ev) = ev_rx2.recv().await {
+            if let DomainEvent::Offline { reason, .. } = ev {
+                return reason;
+            }
+        }
+        panic!("expected Offline event when circuit breaker trips");
+    })
+    .await
+    .expect("2nd KickNT within cooldown should emit Offline promptly");
+    assert!(offline_reason.contains("你的账号当前登录已失效"));
+    assert!(!client2.is_online());
+    assert_eq!(
+        easy_login_hits.load(Ordering::SeqCst),
+        1,
+        "circuit breaker must block a second EasyLogin attempt within cooldown"
+    );
+
+    // 3. Explicit other-device KickNT -> never attempts EasyLogin even on first occurrence
+    easy_login_hits.store(0, Ordering::SeqCst);
+    let mut ks3 = BotKeystore::with_device_name(Some("XBot-OtherDev"));
+    ks3.uin = 661099;
+    ks3.uid = "u_661099".to_string();
+    ks3.sigs.d2 = b"other_d2".to_vec();
+    ks3.sigs.a2 = b"other_a2".to_vec();
+    ks3.sigs.a1 = b"other_a1".to_vec();
+    ks3.sigs.d2_key = d2_key.to_vec();
+    let (ev_tx3, mut ev_rx3) = tokio::sync::broadcast::channel(32);
+    let client3 = NtqqClient::with_renewal_timing(
+        BotConfig {
+            protocol: Protocols::Linux,
+            auto_reconnect: false,
+            auto_relogin: true,
+            sign_url: Some(format!("http://{http_addr}/sign")),
+            msf_endpoint_override: Some(msf_addr),
+            ..BotConfig::default()
+        },
+        ks3,
+        ev_tx3,
+        Duration::from_secs(60),
+        10,
+        Duration::ZERO,
+        3600,
+        Duration::from_millis(20),
+    );
+    client3.session_or_easy_login(&dir).await.unwrap();
+    let _ = kick_tx.send((
+        "下线通知".to_string(),
+        "你的账号已在另一台电脑登录，如非本人操作请修改密码。".to_string(),
+    ));
+    let other_offline = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Ok(ev) = ev_rx3.recv().await {
+            if let DomainEvent::Offline { reason, .. } = ev {
+                return reason;
+            }
+        }
+        panic!("expected Offline event for other-device kick");
+    })
+    .await
+    .expect("other-device KickNT should emit Offline immediately");
+    assert!(other_offline.contains("另一台电脑"));
+    assert_eq!(
+        easy_login_hits.load(Ordering::SeqCst),
+        0,
+        "other-device kick must never attempt A1 auto-recovery"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 #[ignore = "requires running local ntqq-sign container on 127.0.0.1:13006 and outbound internet to Tencent MSF"]
 async fn test_live_local_ntqq_sign_and_tencent_msf_qr_login() {
     let provider = DefaultSignProvider::from_config_or_env(None, None);
