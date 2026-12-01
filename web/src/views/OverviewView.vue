@@ -22,6 +22,7 @@ import {
   formatAdapterStatus,
   formatBytes,
   formatDuration,
+  formatFullDateTime,
 } from '../utils/format'
 
 const router = useRouter()
@@ -201,7 +202,13 @@ onUnmounted(() => {
               <span
                 class="md-badge"
                 :class="botStatusBadge(acc.status, acc.protocolImplemented).cls"
-                :title="acc.lastError"
+                :title="
+                  acc.lastError
+                    ? acc.lastErrorAt
+                      ? `[${formatFullDateTime(acc.lastErrorAt)}] ${acc.lastError}`
+                      : acc.lastError
+                    : undefined
+                "
               >
                 <span
                   class="w-1.5 h-1.5 rounded-full"

@@ -39,6 +39,22 @@ export function formatClockTime(unixMs?: number): string {
   return new Date(unixMs).toTimeString().slice(0, 8)
 }
 
+function pad2(n: number): string {
+  return String(n).padStart(2, '0')
+}
+
+export function formatDateTime(unixMs?: number): string {
+  if (!unixMs || !Number.isFinite(unixMs)) return ''
+  const d = new Date(unixMs)
+  return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
+}
+
+export function formatFullDateTime(unixMs?: number): string {
+  if (!unixMs || !Number.isFinite(unixMs)) return ''
+  const d = new Date(unixMs)
+  return `${d.getFullYear()}-${formatDateTime(unixMs)}`
+}
+
 export interface StatusBadgeMeta {
   label: string
   cls: string

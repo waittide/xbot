@@ -105,6 +105,7 @@ export interface AccountSummary {
   protocolImplemented: boolean
   autoConnect: boolean
   lastError?: string
+  lastErrorAt?: number
   settings?: Record<string, unknown>
 }
 

@@ -35,7 +35,7 @@ import {
   pushToast,
   refreshAccountsAndConnections,
 } from '../stores/app'
-import { botStatusBadge } from '../utils/format'
+import { botStatusBadge, formatDateTime, formatFullDateTime } from '../utils/format'
 
 const route = useRoute()
 const router = useRouter()
@@ -462,10 +462,19 @@ onMounted(async () => {
 
           <div
             v-if="acc.lastError"
-            class="rounded-xl bg-md-error-container text-md-on-error-container px-3 py-2 flex items-start gap-2 text-xs"
+            class="rounded-xl bg-md-error-container text-md-on-error-container px-3 py-2 flex items-start justify-between gap-2 text-xs"
           >
-            <AlertCircle class="w-3.5 h-3.5 shrink-0 mt-0.5" />
-            <span class="break-words leading-relaxed">{{ acc.lastError }}</span>
+            <div class="flex items-start gap-2 min-w-0">
+              <AlertCircle class="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <span class="break-words leading-relaxed">{{ acc.lastError }}</span>
+            </div>
+            <span
+              v-if="acc.lastErrorAt"
+              class="font-mono opacity-80 shrink-0 tabular-nums mt-0.5"
+              :title="formatFullDateTime(acc.lastErrorAt)"
+            >
+              {{ formatDateTime(acc.lastErrorAt) }}
+            </span>
           </div>
         </div>
 
