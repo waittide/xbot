@@ -17,17 +17,45 @@ export interface QqGlobalSignSettings {
   defaultSignServerUrl: string
 }
 
+export interface TelegramGlobalSettings {
+  apiId: number
+  hasApiHash: boolean
+  apiHash: string
+  proxyUrl: string
+  botApiBaseUrl: string
+  effectiveApiId: number
+  effectiveApiSource: 'instance' | 'global' | 'env' | 'default'
+  effectiveHasApiHash: boolean
+  effectiveProxyUrl: string
+  effectiveProxySource: 'instance' | 'global' | 'env' | 'default'
+  effectiveBotApiBaseUrl: string
+  effectiveBotApiSource: 'instance' | 'global' | 'env' | 'default'
+  envApiId: number
+  envHasApiHash: boolean
+  envProxyUrl: string
+  envBotApiBaseUrl: string
+  defaultBotApiBaseUrl: string
+}
+
 export interface GlobalSettingsResponse {
   qq: QqGlobalSignSettings
+  telegram: TelegramGlobalSettings
   success?: boolean
   message?: string
 }
 
 export interface UpdateGlobalSettingsRequest {
-  qq: {
+  qq?: {
     signServerUrl: string
     signServerToken?: string
     clearSignServerToken?: boolean
+  }
+  telegram?: {
+    apiId: number
+    apiHash?: string
+    clearApiHash?: boolean
+    proxyUrl: string
+    botApiBaseUrl: string
   }
 }
 

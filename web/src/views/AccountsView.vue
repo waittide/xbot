@@ -27,6 +27,7 @@ import MdDialog from '../components/MdDialog.vue'
 import MdPasswordField from '../components/MdPasswordField.vue'
 import MdSelect, { type SelectOption } from '../components/MdSelect.vue'
 import QqLoginDialog from '../components/QqLoginDialog.vue'
+import TelegramLoginDialog from '../components/TelegramLoginDialog.vue'
 import {
   appStore,
   ensureAccountsLoaded,
@@ -52,6 +53,7 @@ const createForm = reactive({
 const formSettings = reactive<Record<string, string>>({})
 
 const qqReloginTarget = ref<AccountSummary | null>(null)
+const tgReloginTarget = ref<AccountSummary | null>(null)
 const editTarget = ref<AccountSummary | null>(null)
 const savingEdit = ref(false)
 const editForm = reactive({
@@ -187,7 +189,9 @@ async function submitCreateAccount() {
       pushToast(`请填写必填字段：${f.label}`, 'error')
       return
     }
-    if (f.fieldType === 'number') {
+    if (f.fieldType === 'boolean') {
+      settings[f.key] = val === 'true' || val === '1'
+    } else if (f.fieldType === 'number') {
       if (!val) continue
       const n = Number(val)
       if (!Number.isFinite(n)) {
@@ -315,7 +319,9 @@ async function submitEditAccount() {
         pushToast(`请填写必填字段：${f.label}`, 'error')
         return
       }
-      if (f.fieldType === 'number') {
+      if (f.fieldType === 'boolean') {
+        settings[f.key] = val === 'true' || val === '1'
+      } else if (f.fieldType === 'number') {
         if (!val) continue
         const n = Number(val)
         if (!Number.isFinite(n)) {
@@ -486,6 +492,16 @@ onMounted(async () => {
               <QrCode class="w-3.5 h-3.5" />
               <span>扫码</span>
             </button>
+
+            <button
+              v-if="acc.protocol === 'telegram-user' && acc.status !== 'online'"
+              type="button"
+              class="md-btn-filled md-btn-sm"
+              @click="tgReloginTarget = acc"
+            >
+              <QrCode class="w-3.5 h-3.5" />
+              <span>登录</span>
+            </button>
           </div>
 
           <div class="flex items-center gap-0.5">
@@ -570,6 +586,13 @@ onMounted(async () => {
         @completed="createOpen = false"
       />
 
+      <TelegramLoginDialog
+        v-else-if="createForm.protocol === 'telegram-user'"
+        embedded
+        @close="createOpen = false"
+        @completed="createOpen = false"
+      />
+
       <form v-else class="space-y-4" @submit.prevent="submitCreateAccount">
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div class="space-y-1">
@@ -603,8 +626,21 @@ onMounted(async () => {
               <span v-if="field.required" class="text-md-error">*</span>
             </label>
 
+            <label
+              v-if="field.fieldType === 'boolean'"
+              class="flex items-center justify-between pt-1 cursor-pointer"
+            >
+              <span class="md-caption">{{ field.help || field.label }}</span>
+              <input
+                type="checkbox"
+                class="md-switch"
+                :checked="formSettings[field.key] === 'true'"
+                @change="formSettings[field.key] = ($event.target as HTMLInputElement).checked ? 'true' : 'false'"
+              />
+            </label>
+
             <MdPasswordField
-              v-if="field.fieldType === 'password'"
+              v-else-if="field.fieldType === 'password'"
               :model-value="formSettings[field.key] || ''"
               size="sm"
               mono
@@ -621,7 +657,7 @@ onMounted(async () => {
               class="md-field md-field-sm font-mono"
             />
 
-            <p v-if="field.help" class="md-caption">{{ field.help }}</p>
+            <p v-if="field.help && field.fieldType !== 'boolean'" class="md-caption">{{ field.help }}</p>
           </div>
         </div>
 
@@ -659,6 +695,17 @@ onMounted(async () => {
       :preset-settings="qqReloginTarget.settings ?? null"
       @close="qqReloginTarget = null"
       @completed="qqReloginTarget = null"
+    />
+
+    <TelegramLoginDialog
+      v-if="tgReloginTarget"
+      :open="true"
+      :preset-bot-id="Number(tgReloginTarget.botId)"
+      :preset-nickname="tgReloginTarget.nickname"
+      :preset-auto-connect="tgReloginTarget.autoConnect"
+      :preset-settings="tgReloginTarget.settings ?? null"
+      @close="tgReloginTarget = null"
+      @completed="tgReloginTarget = null"
     />
 
     <MdDialog
@@ -792,8 +839,21 @@ onMounted(async () => {
                 <span v-if="field.required" class="text-md-error">*</span>
               </label>
 
+              <label
+                v-if="field.fieldType === 'boolean'"
+                class="flex items-center justify-between pt-1 cursor-pointer"
+              >
+                <span class="md-caption">{{ field.help || field.label }}</span>
+                <input
+                  type="checkbox"
+                  class="md-switch"
+                  :checked="editSettings[field.key] === 'true'"
+                  @change="editSettings[field.key] = ($event.target as HTMLInputElement).checked ? 'true' : 'false'"
+                />
+              </label>
+
               <MdPasswordField
-                v-if="field.fieldType === 'password'"
+                v-else-if="field.fieldType === 'password'"
                 :model-value="editSettings[field.key] || ''"
                 size="sm"
                 mono
@@ -814,7 +874,7 @@ onMounted(async () => {
                 class="md-field md-field-sm font-mono"
               />
 
-              <p v-if="field.help" class="md-caption">{{ field.help }}</p>
+              <p v-if="field.help && field.fieldType !== 'boolean'" class="md-caption">{{ field.help }}</p>
             </div>
           </div>
 

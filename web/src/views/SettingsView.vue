@@ -113,6 +113,81 @@ async function resetGlobalSignSettings() {
   await submitGlobalSignSettings()
 }
 
+// Global Telegram Settings state
+const savingGlobalTg = ref(false)
+const tgForm = reactive({
+  apiId: '',
+  apiHash: '',
+  clearApiHash: false,
+  proxyUrl: '',
+  botApiBaseUrl: '',
+})
+
+const tgGlobalMeta = computed(() => appStore.globalSettings?.telegram ?? null)
+
+const tgApiSourceLabel = computed(() => {
+  const src = tgGlobalMeta.value?.effectiveApiSource
+  if (src === 'global') return '全局配置'
+  if (src === 'env') return '环境变量'
+  return '未配置'
+})
+
+const hasSavedGlobalTgHash = computed(() => {
+  const meta = tgGlobalMeta.value
+  if (!meta || !meta.hasApiHash || tgForm.clearApiHash) return false
+  return Number(tgForm.apiId.trim() || 0) === meta.apiId
+})
+
+function syncTgFormFromStore() {
+  const meta = appStore.globalSettings?.telegram
+  if (!meta) return
+  tgForm.apiId = meta.apiId > 0 ? String(meta.apiId) : ''
+  tgForm.apiHash = ''
+  tgForm.clearApiHash = false
+  tgForm.proxyUrl = meta.proxyUrl || ''
+  tgForm.botApiBaseUrl = meta.botApiBaseUrl || ''
+}
+
+async function submitGlobalTgSettings() {
+  const rawId = tgForm.apiId.trim()
+  let parsedId = 0
+  if (rawId) {
+    const n = Number(rawId)
+    if (!Number.isInteger(n) || n <= 0) {
+      pushToast('Telegram API ID 必须为正整数', 'error')
+      return
+    }
+    parsedId = n
+  }
+  savingGlobalTg.value = true
+  try {
+    const res = await saveGlobalSettings({
+      telegram: {
+        apiId: parsedId,
+        apiHash: tgForm.apiHash.trim() || undefined,
+        clearApiHash: tgForm.clearApiHash,
+        proxyUrl: tgForm.proxyUrl.trim(),
+        botApiBaseUrl: tgForm.botApiBaseUrl.trim(),
+      },
+    })
+    syncTgFormFromStore()
+    pushToast(res.message || 'Telegram 全局配置已保存', 'success')
+  } catch (e) {
+    pushToast(e instanceof Error ? e.message : '保存 Telegram 全局配置失败', 'error')
+  } finally {
+    savingGlobalTg.value = false
+  }
+}
+
+async function resetGlobalTgSettings() {
+  tgForm.apiId = ''
+  tgForm.apiHash = ''
+  tgForm.clearApiHash = true
+  tgForm.proxyUrl = ''
+  tgForm.botApiBaseUrl = ''
+  await submitGlobalTgSettings()
+}
+
 // Password & TOTP state
 const oldPassword = ref('')
 const newPassword = ref('')
@@ -199,6 +274,7 @@ async function loadAuthAndStorage() {
       loadGlobalSettings(),
     ])
     syncQqSignFormFromStore()
+    syncTgFormFromStore()
     if (authRes) {
       totpEnabled.value = authRes.totpEnabled
     }
@@ -508,6 +584,125 @@ onMounted(async () => {
               >
                 <Save class="w-3.5 h-3.5" />
                 <span>{{ savingGlobalSign ? '保存中...' : '保存全局签名' }}</span>
+              </button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <!-- 2b. Global Telegram Settings -->
+    <section class="space-y-2.5">
+      <div class="flex flex-wrap items-center justify-between gap-2 px-1">
+        <div class="flex items-center gap-2">
+          <h2 class="md-title">Telegram 全局配置</h2>
+          <span
+            v-if="tgGlobalMeta"
+            class="md-badge"
+            :class="tgGlobalMeta.effectiveApiSource === 'global' ? 'md-badge-tonal' : 'md-badge-neutral'"
+          >
+            API 凭证：{{ tgApiSourceLabel }}
+          </span>
+        </div>
+        <span
+          v-if="tgGlobalMeta?.effectiveApiId"
+          class="md-caption font-mono truncate max-w-full"
+        >
+          api_id={{ tgGlobalMeta.effectiveApiId }}
+        </span>
+      </div>
+
+      <div class="md-list">
+        <form class="p-4.5 space-y-3.5" @submit.prevent="submitGlobalTgSettings">
+          <div class="space-y-0.5">
+            <div class="md-body font-medium">全局默认 API ID / API Hash 与代理</div>
+            <p class="md-caption leading-relaxed">
+              用于 Telegram 个人账号（MTProto）默认凭证（可在 <code class="font-mono">my.telegram.org</code> 申请）及 Telegram Bot / 个人号共用默认代理，单实例可单独覆盖，保存后立即生效。
+            </p>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div class="space-y-1">
+              <label class="md-caption block">API ID (app_id)</label>
+              <input
+                v-model="tgForm.apiId"
+                type="text"
+                inputmode="numeric"
+                class="md-field md-field-sm font-mono"
+                :placeholder="tgGlobalMeta?.envApiId ? `留空回落环境变量：${tgGlobalMeta.envApiId}` : '例如 2040'"
+              />
+            </div>
+
+            <div class="space-y-1">
+              <div class="flex items-center justify-between gap-2">
+                <label class="md-caption block">API Hash (app_hash)</label>
+                <button
+                  v-if="tgGlobalMeta?.hasApiHash && !tgForm.clearApiHash"
+                  type="button"
+                  class="text-xs text-md-error hover:underline cursor-pointer"
+                  @click="
+                    tgForm.clearApiHash = true;
+                    tgForm.apiHash = ''
+                  "
+                >
+                  清除已保存 Hash
+                </button>
+                <span v-else-if="tgForm.clearApiHash" class="text-xs text-md-warn">
+                  保存后将清除 Hash
+                </span>
+              </div>
+              <MdPasswordField
+                v-model="tgForm.apiHash"
+                size="sm"
+                mono
+                :placeholder="hasSavedGlobalTgHash ? '已保存，留空不变' : '32 位十六进制 api_hash'"
+                @update:model-value="tgForm.clearApiHash = false"
+              />
+            </div>
+
+            <div class="space-y-1">
+              <label class="md-caption block">全局默认代理 URL（可选）</label>
+              <input
+                v-model="tgForm.proxyUrl"
+                type="text"
+                class="md-field md-field-sm font-mono"
+                :placeholder="tgGlobalMeta?.envProxyUrl ? `留空回落环境变量：${tgGlobalMeta.envProxyUrl}` : '例如 socks5://127.0.0.1:1080'"
+              />
+            </div>
+
+            <div class="space-y-1">
+              <label class="md-caption block">全局 Bot API 地址（可选）</label>
+              <input
+                v-model="tgForm.botApiBaseUrl"
+                type="text"
+                class="md-field md-field-sm font-mono"
+                :placeholder="tgGlobalMeta?.envBotApiBaseUrl ? `留空回落环境变量：${tgGlobalMeta.envBotApiBaseUrl}` : `留空默认：${tgGlobalMeta?.defaultBotApiBaseUrl || 'https://api.telegram.org'}`"
+              />
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <div class="md-caption">
+              环境变量：<code class="font-mono">XBOT_TG_API_ID</code> / <code class="font-mono">XBOT_TG_API_HASH</code> / <code class="font-mono">XBOT_TG_PROXY_URL</code>（个人号仅支持 <code class="font-mono">socks5://</code>）
+            </div>
+
+            <div class="flex items-center gap-2">
+              <button
+                v-if="tgGlobalMeta && (tgGlobalMeta.apiId > 0 || tgGlobalMeta.hasApiHash || tgGlobalMeta.proxyUrl || tgGlobalMeta.botApiBaseUrl)"
+                type="button"
+                class="md-btn-text md-btn-sm"
+                :disabled="savingGlobalTg"
+                @click="resetGlobalTgSettings"
+              >
+                恢复默认
+              </button>
+              <button
+                type="submit"
+                class="md-btn-filled md-btn-sm"
+                :disabled="savingGlobalTg"
+              >
+                <Save class="w-3.5 h-3.5" />
+                <span>{{ savingGlobalTg ? '保存中...' : '保存 Telegram 配置' }}</span>
               </button>
             </div>
           </div>
