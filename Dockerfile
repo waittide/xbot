@@ -84,3 +84,4 @@ EXPOSE 5099
 USER xbot
 
 ENTRYPOINT ["/usr/local/bin/xbot"]
+CMD ["serve"]

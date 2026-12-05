@@ -127,10 +127,11 @@ cd ..
 XBOT_WEB_PASSWORD="YourStrongPassword123!" \
 XBOT_HOST="127.0.0.1" \
 XBOT_PORT="5099" \
-cargo run --release -- --host 127.0.0.1 --port 5099 --data-dir . --web-dist web/dist
+cargo run --release -- serve --host 127.0.0.1 --port 5099 --data-dir . --web-dist web/dist
 ```
 
-常用 CLI 参数与环境变量说明（可执行 `cargo run -- --help` 查看完整帮助）：
+常用 CLI 子命令、参数与环境变量说明（可执行 `cargo run -- --help` 查看完整帮助）：
+- `serve`：启动 XBot 网关与 Web 控制台（省略子命令时默认等价于 `serve`）
 - `--host <ADDR>` / `XBOT_HOST`：Web 控制台监听地址（默认 `127.0.0.1`）
 - `--port <PORT>` / `XBOT_PORT`：Web 控制台监听端口（默认 `5099`）
 - `--data-dir <PATH>`（别名 `--dir`）/ `XBOT_DATA_DIR`：工作数据根目录（包含 `config/` 与 `data/`，默认 `.`）

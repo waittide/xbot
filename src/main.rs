@@ -3,7 +3,10 @@ use std::path::PathBuf;
 use xbot_server::ServerOptions;
 
 fn usage_text() -> &'static str {
-    "Usage: xbot [OPTIONS]
+    "Usage: xbot [COMMAND] [OPTIONS]
+
+Commands:
+  serve                     Start the XBot gateway server (default when omitted)
 
 Options:
   --host <HOST>             Bind host address [env: XBOT_HOST] [default: 127.0.0.1]
@@ -44,7 +47,10 @@ where
     let mut work_dir = default_work_dir;
     let mut web_dist = default_web_dist;
 
-    let mut iter = args.into_iter();
+    let mut iter = args.into_iter().peekable();
+    if iter.peek().is_some_and(|arg| arg == "serve") {
+        let _ = iter.next();
+    }
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(CliAction::Help),
@@ -285,12 +291,40 @@ mod tests {
         assert!(
             parse_cli(
                 vec!["--port".to_string(), "not_a_port".to_string()],
-                h,
+                h.clone(),
                 p,
-                d,
-                w
+                d.clone(),
+                w.clone()
             )
             .is_err()
+        );
+
+        let serve_res = parse_cli(
+            vec![
+                "serve".to_string(),
+                "--host".to_string(),
+                "0.0.0.0".to_string(),
+                "--port".to_string(),
+                "6200".to_string(),
+            ],
+            h.clone(),
+            p,
+            d.clone(),
+            w.clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            serve_res,
+            CliAction::Run(CliParsedOpts {
+                host: "0.0.0.0".to_string(),
+                port: 6200,
+                work_dir: PathBuf::from("."),
+                web_dist: PathBuf::from("web/dist"),
+            })
+        );
+        assert_eq!(
+            parse_cli(vec!["serve".to_string(), "--help".to_string()], h, p, d, w),
+            Ok(CliAction::Help)
         );
     }
 }
